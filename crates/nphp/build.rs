@@ -140,14 +140,17 @@ fn build_runtime_piece(
         let (measured_text, rare_text) = split_used_text(&used_text);
         let rare_lines =
             list_used_functions(rare_text).map(|symbol_name| format!("{symbol_name},minsize\n"));
-        let reading_lines = list_used_functions(measured_text)
-            .filter(|symbol_name| {
-                READING_MODULES
-                    .iter()
-                    .any(|module_name| symbol_name.contains(module_name))
-            })
-            .map(|symbol_name| format!("{symbol_name},optsize\n"));
-        let size_lines: String = rare_lines.chain(reading_lines).collect();
+        // The compiler shares what several functions have in common
+        // ([`SMALL_PIECE_FLAGS`]), but not of those a loop runs: a call for
+        // a few instructions takes longer than they do.
+        let measured_lines = list_used_functions(measured_text).map(|symbol_name| {
+            let is_reading = READING_MODULES
+                .iter()
+                .any(|module_name| symbol_name.contains(module_name));
+            let attribute_name = if is_reading { "minsize" } else { "nooutline" };
+            format!("{symbol_name},{attribute_name}\n")
+        });
+        let size_lines: String = rare_lines.chain(measured_lines).collect();
         std::fs::write(&size_path, size_lines).expect("OUT_DIR is writable");
         library_command.arg("-C").arg(format!(
             "llvm-args=-forceattrs-csv-path={}",
@@ -250,22 +253,28 @@ fn watch_source_files(source_list_path: &Path, output_folder: &Path) {
 
 /// The modules of the piece for `eval` that read and compile code, as the
 /// names of their functions have them.
-const READING_MODULES: [&str; 5] = [
+const READING_MODULES: [&str; 7] = [
     "eval_runtime12source_lexer",
     "eval_runtime12direct_lexer",
     "eval_runtime13script_reader",
     "eval_runtime14script_program",
     "eval_runtime15script_bytecode",
+    "eval_runtime16shared_variables",
+    "eval_runtime12program_walk",
 ];
 
 /// More for the pieces for `eval` and for names, which are most of a
 /// compiled program with `eval`, and in CI all their code is in its
 /// memory: a function isn't copied to where the code seldom runs, and
-/// loops start where they fall. In the piece for names only small
+/// loops start where they fall, and instructions that several functions
+/// have in common are there once (`machine-outliner`, 70 KiB less with
+/// `eval`, in functions no measured loop runs). In the piece for names only small
 /// functions are copied into their callers, and those marked `#[inline]`:
 /// PHP's messages and settings take about 4% longer with it
 /// (`script-epic-16.php`), and a program with `eval` is 60 KiB smaller.
-const SMALL_PIECE_FLAGS: [&str; 2] = [
+const SMALL_PIECE_FLAGS: [&str; 4] = [
+    "-Cllvm-args=-enable-machine-outliner=always",
+    "-Cllvm-args=-machine-outliner-reruns=2",
     "-Cllvm-args=-inline-cold-callsite-threshold=0",
     "-Cllvm-args=-align-loops=1",
 ];

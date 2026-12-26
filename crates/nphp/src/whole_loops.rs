@@ -128,7 +128,7 @@ fn find_slot_effect(
         | CodeInstruction::StopUnmatched { .. }
         | CodeInstruction::RefuseReference { .. }
         | CodeInstruction::RefuseArgument { .. }
-        | CodeInstruction::RefuseUnbuilt
+        | CodeInstruction::RefuseUnbuilt { .. }
         | CodeInstruction::WriteGlobal { .. }
         | CodeInstruction::UnsetGlobal { .. }
         | CodeInstruction::SilenceEnd { .. }

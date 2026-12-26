@@ -500,7 +500,9 @@ fn share_found_values(
                 !sharing_calls
                     .sharing_functions
                     .iter()
-                    .any(|(_, function_name, _)| is_same_name(name_bytes, function_name))
+                    .map(|(_, function_name, _)| function_name.as_str())
+                    .chain(CALLING_NAMES)
+                    .any(|function_name| is_same_name(name_bytes, function_name))
             }),
             None => true,
         };
@@ -613,11 +615,11 @@ fn share_found_arguments(
         if sharing_items.is_empty() {
             continue;
         }
-        if *find_kind != FindKind::UserCall {
-            if matches!(argument_value, ScriptExpression::ShareElement { .. }) {
-                refuse_call(REFUSED_PART);
-                return;
-            }
+        if *find_kind != FindKind::UserCall
+            && matches!(argument_value, ScriptExpression::ShareElement { .. })
+        {
+            refuse_call(REFUSED_PART);
+            return;
         }
         let is_unbuilt = *find_kind != FindKind::UserCall
             && is_variable_part(argument_value)

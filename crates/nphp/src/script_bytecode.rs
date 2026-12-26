@@ -35,13 +35,13 @@ use crate::value_rules::{
     ARRAY_CALL_FUNCTION, ArithmeticOperator, COUNT_ARGUMENTS_FUNCTION, COUNT_FUNCTION, CastKind,
     ComparisonOperator, FindKind, INI_ALTER_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION,
     KeyUse, LIST_ARGUMENTS_FUNCTION, MERSENNE_RAND_FUNCTION, NumberValue, OWN_FUNCTION_ITEMS,
-    OffsetReadKind, ParameterPlace, PointerUse, READ_ARGUMENT_FUNCTION, SIZE_FUNCTION,
-    SPREAD_ARRAY_CALL, SPREAD_CALL, ScopeUse, StepDirection, TIME_LIMIT_FUNCTION,
-    USER_CALL_FUNCTION, ValueBuffer, ValueView, cast_value, check_own_count, combine_text_bytes,
-    compare_values, compute_arithmetic, find_array_key, find_given_name, find_named_number,
-    find_own_default, find_own_name, find_own_place, format_value, is_integer_range,
-    is_number_function, is_text_operation, measure_text_operation, reads_values_late,
-    test_condition,
+    OffsetReadKind, ParameterPlace, PointerUse, READ_ARGUMENT_FUNCTION, REGISTER_SHUTDOWN_FUNCTION,
+    SET_HANDLER_FUNCTION, SIZE_FUNCTION, SPREAD_ARRAY_CALL, SPREAD_CALL, ScopeUse, StepDirection,
+    TIME_LIMIT_FUNCTION, USER_CALL_FUNCTION, ValueBuffer, ValueView, cast_value, check_own_count,
+    combine_text_bytes, compare_values, compute_arithmetic, find_array_key, find_given_name,
+    find_named_number, find_own_default, find_own_name, find_own_place, format_value,
+    is_integer_range, is_number_function, is_text_operation, measure_text_operation,
+    reads_values_late, test_condition,
 };
 pub use crate::value_rules::{CallFailure, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH};
 use crate::value_types::{StrictRule, TypeSet};
@@ -610,8 +610,11 @@ pub enum CodeInstruction {
         function_index: u32,
         parameter_index: u32,
     },
-    /// The same of a variable nphp can't give so yet.
-    RefuseUnbuilt,
+    /// The same of a variable nphp can't give so yet, or (`is_call`) of a
+    /// function that calls another.
+    RefuseUnbuilt {
+        is_call: bool,
+    },
     /// The start of a `foreach` over `source`: the array, or `[]` with
     /// PHP's warning for any other value, goes into `list_slot`, and the
     /// first place to look at into the slot after it.
@@ -1386,6 +1389,11 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         .iter()
         .filter_map(|script_function| script_function.function_body.as_ref())
         .any(FunctionBody::has_types);
+    block_compiler.has_references = script_program
+        .function_items
+        .iter()
+        .filter_map(|script_function| script_function.function_body.as_ref())
+        .any(FunctionBody::has_references);
     let mut looked_items = list_looked_bodies(script_program);
     block_compiler.call_target_items = script_program
         .function_items
@@ -1446,18 +1454,26 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         })
         .collect();
     block_compiler.global_slot_items = script_program.global_slot_items.clone();
+    if let Some(shared_scope) = shared_slot_map.find_scope(None) {
+        block_compiler.shared_global_slots = script_program
+            .global_slot_items
+            .iter()
+            .copied()
+            .filter(|&global_slot| shared_scope.may_share(global_slot as usize))
+            .collect();
+    }
     block_compiler.named_read_slots = script_program.changes_named_items.then(Vec::new);
     // The bodies are not the script's frame, though they have its index.
     block_compiler.is_arriving_code = true;
     block_compiler.inline_body_items =
         find_inline_bodies(script_program, &shared_slot_map, &mut block_compiler);
-    for (&scope_function, shared_scope) in &mut shared_slot_map {
+    for (scope_function, shared_scope) in shared_slot_map.list_scopes() {
         let copies_calls = shared_scope.settle_calls(|function_index, argument_count| {
             block_compiler.copies_sharing_call(function_index, argument_count)
         });
         // A copy changes the variables where they are.
         if copies_calls {
-            let unset_scope = match scope_function {
+            let unset_scope = match *scope_function {
                 Some(function_index) => script_program.function_items[function_index as usize]
                     .function_body
                     .as_mut()
@@ -1488,9 +1504,9 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         0,
         &mut file_block_items,
     );
-    let name_store_slot = script_program
-        .finds_variables_by_name
-        .then(|| block_compiler.allocate_temporary());
+    let name_store_slot = (script_program.finds_variables_by_name
+        || !block_compiler.shared_global_slots.is_empty())
+    .then(|| block_compiler.allocate_temporary());
     let mut frame_items = vec![FrameLayout {
         variable_count,
         slot_count: block_compiler.slot_count,
@@ -2094,6 +2110,8 @@ struct BlockCompiler {
     global_name_items: Vec<(CompiledValue, Option<KnownPlace>)>,
     /// [`ScriptProgram::global_slot_items`].
     global_slot_items: Vec<u32>,
+    /// Those of them that are used with `&`, or may be.
+    shared_global_slots: Vec<u32>,
     /// Whether code of another scope may change the variables of the frame
     /// 0: by `$GLOBALS`, or in code that arrives.
     changes_outside: bool,
@@ -2109,6 +2127,8 @@ struct BlockCompiler {
     /// Whether code that arrives while the script runs can call its
     /// functions.
     uses_eval: bool,
+    /// Whether some function has a parameter by reference.
+    has_references: bool,
     /// What a call with `...` that is compiled next takes by reference
     /// ([`SpreadCall`](crate::script_program::SpreadCall)).
     spread_sharing: Option<(SharingTexts, bool)>,
@@ -2211,9 +2231,11 @@ impl KnownTypes {
 /// How many slots the turns of a [`CodeInstruction::StartPlainWalk`] read
 /// at most, and how many instructions each has.
 pub const MAX_PLAIN_READS: usize = 5;
+#[cfg(not(nphp_runtime))]
 const MAX_PLAIN_LENGTH: usize = 32;
 
 /// What [`copy_plain_body`] makes of a loop's body.
+#[cfg(not(nphp_runtime))]
 struct PlainBody {
     /// Each with the place in the body it comes from; a jump goes to the
     /// place in this list.
@@ -2228,6 +2250,7 @@ struct PlainBody {
 /// numbers. With numbers to start with, nothing it does can give a warning
 /// or run other code, so nothing sees that the variable is no reference.
 /// Its jumps go forward, to its own instructions or its end.
+#[cfg(not(nphp_runtime))]
 #[cold]
 #[inline(never)]
 fn copy_plain_body(
@@ -2392,6 +2415,7 @@ fn copy_plain_body(
 }
 
 /// The values an instruction of a [`PlainBody`] reads.
+#[cfg(not(nphp_runtime))]
 fn list_plain_operands(code_instruction: CodeInstruction) -> [Option<ValueOperand>; 2] {
     match code_instruction {
         CodeInstruction::ArithmeticValue {
@@ -3049,7 +3073,7 @@ fn find_inline_bodies(
             // and no others used with `&`.
             let parameter_items = &function_body.parameter_items;
             let has_others = shared_slot_map
-                .get(&Some(function_index as u32))
+                .find_scope(Some(function_index as u32))
                 .is_some_and(|shared_scope| !shared_scope.is_only_shared(parameter_items));
             if function_body.is_rest_reference
                 || (function_body.gives_reference && !gives_returned_value(function_body))
@@ -4095,7 +4119,6 @@ impl CopiedCall {
 /// An instruction of a copied body, with its slots moved
 /// ([`CopiedCall`]); `func_num_args()` is a number known here.
 fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> CodeInstruction {
-    let slot_offset = copied_call.slot_offset;
     let move_operand = |value_operand| copied_call.move_operand(value_operand);
     let move_stored = |stored_operand| copied_call.move_stored(stored_operand);
     // A whole number given to the call is a constant of the program here.
@@ -6015,7 +6038,7 @@ impl BlockCompiler {
             | CodeInstruction::EnterBody { .. }
             | CodeInstruction::RefuseReference { .. }
             | CodeInstruction::RefuseArgument { .. }
-            | CodeInstruction::RefuseUnbuilt
+            | CodeInstruction::RefuseUnbuilt { .. }
             // What was worked out stays in the parameter.
             | CodeInstruction::KeepDefault { .. } => None,
             CodeInstruction::CopyValue {
@@ -7494,8 +7517,51 @@ impl BlockCompiler {
                 },
                 create_place(line_number, [name_compiled.read_line, 0]),
             );
+            self.refuse_found_callers(callee_slot, line_number);
         }
         callee_slot
+    }
+
+    /// Stops where the function found in `callee_slot` is one of PHP's that
+    /// call another, in a script with parameters by reference: PHP warns
+    /// of each value such a one gives a function by them.
+    fn refuse_found_callers(&mut self, callee_slot: u32, line_number: u32) {
+        if !self.has_references {
+            return;
+        }
+        // PHP's own functions are below the others.
+        let mut emit_jump = |comparison_operator, compared_number| {
+            self.emit_instruction(
+                CodeInstruction::JumpIfCompare {
+                    comparison_operator,
+                    jump_when: true,
+                    left_operand: ValueOperand::SlotValue(callee_slot),
+                    right_operand: ValueOperand::ConstantValue(compared_number),
+                    target_index: 0,
+                },
+                InstructionPlace::default(),
+            )
+        };
+        let own_jump = emit_jump(ComparisonOperator::IsGreater, -1);
+        let refuse_jumps = [
+            USER_CALL_FUNCTION,
+            ARRAY_CALL_FUNCTION,
+            SET_HANDLER_FUNCTION,
+            REGISTER_SHUTDOWN_FUNCTION,
+        ]
+        .map(|own_number| emit_jump(ComparisonOperator::IsIdentical, own_number));
+        let other_jump = self.emit_jump();
+        let refuse_index = self.find_next_index();
+        for refuse_jump in refuse_jumps {
+            self.patch_jump(refuse_jump, refuse_index);
+        }
+        self.emit_instruction(
+            CodeInstruction::RefuseUnbuilt { is_call: true },
+            create_place(line_number, [0, 0]),
+        );
+        let next_index = self.find_next_index();
+        self.patch_jump(own_jump, next_index);
+        self.patch_jump(other_jump, next_index);
     }
 
     /// The instructions of a body with jumps, or a `return` before its
@@ -7635,9 +7701,10 @@ impl BlockCompiler {
             surely_set_slots: Vec::new(),
             unset_scope: UnsetScope::default(),
             written_names: None,
-            shared_slot_map: SharedSlotMap::new(),
+            shared_slot_map: SharedSlotMap::create_empty(),
             strict_file_items: Vec::new(),
             uses_eval: false,
+            has_references: false,
             spread_sharing: None,
             returned_check: None,
             known_types: KnownTypes::default(),
@@ -7651,6 +7718,7 @@ impl BlockCompiler {
             extension_needs: crate::extension_needs::ExtensionNeeds::default(),
             global_name_items: Vec::new(),
             global_slot_items: Vec::new(),
+            shared_global_slots: Vec::new(),
             changes_outside: false,
             is_arriving_code: false,
             named_read_slots: None,
@@ -7964,7 +8032,11 @@ impl BlockCompiler {
         name_value: &ScriptExpression,
         global_index: Option<usize>,
     ) -> CompiledValue {
-        let known_slot = global_index.map(|global_index| self.global_slot_items[global_index]);
+        // One used with `&` is found by its name, which leaves what shares
+        // its value as it is.
+        let known_slot = global_index
+            .map(|global_index| self.global_slot_items[global_index])
+            .filter(|global_slot| !self.shared_global_slots.contains(global_slot));
         let inner_name = match known_slot {
             Some(_) => CompiledValue {
                 value_operand: ValueOperand::ConstantValue(0),
@@ -10456,6 +10528,7 @@ impl BlockCompiler {
                     },
                     create_place(line_number, [name_compiled.read_line, 0]),
                 );
+                self.refuse_found_callers(callee_slot, line_number);
             }
             None => {
                 self.emit_instruction(
@@ -10604,6 +10677,8 @@ impl BlockCompiler {
         };
         let next_jump = self.emit_instruction(next_instruction, next_place);
         self.aim_back_jumps([next_jump], body_index, line_number);
+        // Code from `eval` in a compiled program keeps to the ordinary turns.
+        #[cfg(not(nphp_runtime))]
         if is_shared_walk && key_slot == NO_RESULT_SLOT && walked_slot != list_slot {
             self.add_plain_walk(
                 [list_slot, walked_slot, value_slot],
@@ -10620,6 +10695,7 @@ impl BlockCompiler {
     /// loop starts there, and goes on in the ordinary turns, from its
     /// [`CodeInstruction::WalkShared`] at `walk_index`, at the first
     /// element that is no number.
+    #[cfg(not(nphp_runtime))]
     #[cold]
     #[inline(never)]
     fn add_plain_walk(
@@ -10666,7 +10742,7 @@ impl BlockCompiler {
         for (code_instruction, source_index) in plain_body.instruction_items {
             let copied_index = self.emit_instruction(
                 code_instruction,
-                self.place_items[body_index + source_index].clone(),
+                self.place_items[body_index + source_index],
             );
             if let Some(target_index) = find_jump_target(code_instruction) {
                 self.patch_jump(copied_index, plain_start + target_index);
@@ -12917,7 +12993,7 @@ impl BlockCompiler {
     /// Whether the variable of the scope being compiled is used with `&`.
     fn is_shared_slot(&self, variable_slot: usize) -> bool {
         self.shared_slot_map
-            .get(&self.current_function)
+            .find_scope(self.current_function)
             .is_some_and(|shared_scope| shared_scope.is_shared(variable_slot))
     }
 
@@ -13832,7 +13908,7 @@ impl BlockCompiler {
                 self.emit_function_look(callee_slot, sharing_function.function_index, false);
             if *is_unbuilt {
                 self.emit_instruction(
-                    CodeInstruction::RefuseUnbuilt,
+                    CodeInstruction::RefuseUnbuilt { is_call: false },
                     create_place(*line_number, [0, 0]),
                 );
             } else if let Some(user_warning) = &sharing_function.user_warning {

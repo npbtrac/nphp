@@ -87,19 +87,17 @@ fn hide_test_folder(run_answer: RunAnswer, folder_text: &str) -> RunAnswer {
     }
 }
 
-/// `&` in a scope whose variables something else reaches by their names is
-/// refused before the script runs: it would change the wrong value.
+/// `&` beside code nphp can't see yet, and with a variable found by its
+/// name, is refused before the script runs: it would change the wrong value.
 #[test]
 fn refuse_beside_named_variables() {
     for (test_name, script_line) in [
-        ("name", "$n = 'a'; $$n = 2;"),
-        ("globals", "function f() { $GLOBALS['a'] = 2; } f();"),
+        ("name", "$n = 'a'; $c = &$$n;"),
+        ("name-target", "$n = 'a'; $$n = &$b;"),
+        ("globals", "$c = &$GLOBALS['a'];"),
         ("eval", "eval('$a = 2;');"),
         ("eval-function", "function f() { eval('$x = 2;'); } f();"),
         ("path", "$p = 'none.php'; include $p;"),
-        ("compact", "$l = compact('a');"),
-        ("extract", "extract(['a' => 2]);"),
-        ("variables", "$l = get_defined_vars();"),
     ] {
         let script_text = format!("<?php echo 'ran';\n$a = 1; $b = &$a; {script_line}\n");
         let run_answer = run_both_modes(test_name, &[("main.php", &script_text)]);
@@ -112,6 +110,34 @@ fn refuse_beside_named_variables() {
                 && run_answer.error_text.ends_with(" in main.php on line 2\n"),
             "{test_name}: {run_answer:?}"
         );
+    }
+}
+
+/// What finds a variable by its name finds the value it shares.
+#[test]
+fn find_shared_names() {
+    for (test_name, script_line, output_text) in [
+        ("found-name", "$n = 'a'; $$n = 2; echo $a, $b;", "22"),
+        (
+            "found-globals",
+            "function f() { $GLOBALS['a'] = 2; $GLOBALS['b']++; } f(); echo $a, $b;",
+            "33",
+        ),
+        ("compact", "$l = compact('a'); $b = 5; echo $l['a'];", "1"),
+        ("extract", "extract(['a' => 2]); echo $b;", "2"),
+        (
+            "variables",
+            "$l = get_defined_vars(); $b = 5; echo $l['a'], $l['b'];",
+            "55",
+        ),
+    ] {
+        let script_text = format!("<?php $a = 1; $b = &$a; {script_line}\n");
+        let run_answer = run_both_modes(test_name, &[("main.php", &script_text)]);
+        assert_eq!(
+            run_answer.output_text, output_text,
+            "{test_name}: {run_answer:?}"
+        );
+        assert_eq!(run_answer.exit_code, Some(0), "{test_name}");
     }
 }
 
@@ -182,22 +208,13 @@ echo g(7);
 #[test]
 fn refuse_unbuilt_parameters() {
     for (test_name, script_line) in [
-        ("handler", "set_error_handler('f');"),
-        ("array-call", "call_user_func_array('f', [$a]);"),
-        (
-            "found-array-call",
-            "$n = 'f'; call_user_func_array($n, [$a]);",
-        ),
-        ("spread", "f(...[$a]);"),
-        ("found-spread", "$n = 'f'; $n(...[$a]);"),
-        ("found-element", "$n = 'f'; $n($a[0]);"),
-        ("element", "f($a[0]);"),
-        ("eval", "eval('f($a);');"),
-        ("path", "$p = 'none.php'; include $p;"),
-        ("scope-name", "$n = 'a'; $$n = 2; f($a);"),
-        ("compact", "$l = compact('a'); f($a);"),
-        ("globals", "f($a); echo $GLOBALS['a'];"),
-        ("rest", "function g(&...$x) {}"),
+        ("direct-handler", "set_error_handler('f');"),
+        ("direct-shutdown", "register_shutdown_function('f', $a);"),
+        ("spread-call", "$l = ['f', $a]; call_user_func(...$l);"),
+        ("direct-twice", "call_user_func('call_user_func', 'f', $a);"),
+        ("argument-name", "$n = 'a'; f($$n);"),
+        ("argument-eval", "eval('f($a);');"),
+        ("argument-path", "$p = 'none.php'; include $p;"),
     ] {
         let script_text =
             format!("<?php echo 'ran'; function f(&$p) {{ return $p; }}\n$a = 1; {script_line}\n");
@@ -206,7 +223,54 @@ fn refuse_unbuilt_parameters() {
         assert_eq!(run_answer.output_text, "", "{test_name}: {run_answer:?}");
         assert!(
             run_answer.error_text.starts_with("nphp: not supported: ")
-                && run_answer.error_text.contains("reference"),
+                && ["reference", "\"&\""]
+                    .iter()
+                    .any(|named_part| run_answer.error_text.contains(named_part)),
+            "{test_name}: {run_answer:?}"
+        );
+    }
+}
+
+/// A function of PHP's that calls another, found by a name in a variable:
+/// what it would call may take a parameter by reference, so it stops there.
+#[test]
+fn stop_found_callers() {
+    for (test_name, script_line) in [
+        ("user-call", "$n = 'call_user_func'; $n('f', $a);"),
+        (
+            "named-value",
+            "$n = 'call_user_func'; $n(callback: 'f', p: $a);",
+        ),
+        ("array-call", "$n = 'Call_User_Func_Array'; $n('f', [$a]);"),
+        ("handler", "$n = 'set_error_handler'; $n('f');"),
+        (
+            "shutdown",
+            "$n = 'register_shutdown_function'; $n('f', $a);",
+        ),
+        (
+            "call-twice",
+            "$n = '\\call_user_func'; call_user_func($n, 'f', $a);",
+        ),
+        (
+            "spread",
+            "$n = 'call_user_func'; $l = ['f', $a]; $n(...$l);",
+        ),
+        (
+            "array-twice",
+            "$n = 'call_user_func'; call_user_func_array($n, ['f', $a]);",
+        ),
+    ] {
+        let script_text = format!(
+            "<?php function f(&$p) {{ $p = 9; }}\n$a = 1; $c = 'count'; echo $c([1]); {script_line}\n"
+        );
+        let run_answer = run_both_modes(test_name, &[("main.php", &script_text)]);
+        assert_eq!(run_answer.exit_code, Some(FAILURE_EXIT_CODE), "{test_name}");
+        assert_eq!(run_answer.output_text, "1", "{test_name}: {run_answer:?}");
+        assert!(
+            run_answer
+                .error_text
+                .starts_with("nphp: error: nphp can't call a function that calls another")
+                && run_answer.error_text.ends_with(" in main.php on line 2\n"),
             "{test_name}: {run_answer:?}"
         );
     }

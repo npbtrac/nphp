@@ -712,9 +712,17 @@ pub struct FunctionParameter {
     pub line_number: u32,
 }
 
-/// What nphp says of a [`FoundArgument::is_unbuilt`].
-pub const UNBUILT_ARGUMENT: &str = "nphp can't give a variable by its name, or an element of what a \
-                                    call gives, to a parameter by reference (\"&\") yet";
+/// What nphp says of a [`FoundArgument::is_unbuilt`], or (`is_call`) of a
+/// function of PHP's that calls another, itself found by a name.
+pub const fn find_unbuilt_text(is_call: bool) -> &'static str {
+    if is_call {
+        "nphp can't call a function that calls another by a name worked out while the script runs, \
+         in a script with a parameter by reference (\"&\"), yet"
+    } else {
+        "nphp can't give a variable by its name, or an element of what a call gives, to a \
+         parameter by reference (\"&\") yet"
+    }
+}
 
 /// PHP's error for a value that is no variable given to a parameter
 /// `&$name`.

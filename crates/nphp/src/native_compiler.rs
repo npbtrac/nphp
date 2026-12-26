@@ -64,7 +64,7 @@ use crate::script_bytecode::{
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{
-    NameMap, ScriptConstant, ScriptProgram, UNBUILT_ARGUMENT, describe_shared_argument,
+    NameMap, ScriptConstant, ScriptProgram, describe_shared_argument, find_unbuilt_text,
 };
 use crate::script_reader::is_php_function;
 use crate::seeded_source::{NEXT_INDEX_OFFSET, READY_WORD_COUNT, READY_WORDS_OFFSET};
@@ -5168,11 +5168,11 @@ impl NativeCompiler<'_> {
                     .emit_load_constant(RDI_REGISTER, pointer_use as i64);
                 self.emit_offset_call(NPHP_REFUSE_REFERENCE_ADDRESS, block_index, instruction_line);
             }
-            CodeInstruction::RefuseUnbuilt => {
+            CodeInstruction::RefuseUnbuilt { is_call } => {
                 let stub_label = self.add_static_stub(
                     (block_index, instruction_line),
                     (OWN_LIMIT_KIND, 0),
-                    UNBUILT_ARGUMENT,
+                    find_unbuilt_text(is_call),
                     "",
                 );
                 self.code_assembler.emit_jump(stub_label);
@@ -14172,7 +14172,7 @@ pub(crate) fn list_read_slots(
         | CodeInstruction::LoadPlacePath { .. }
         | CodeInstruction::RefuseReference { .. }
         | CodeInstruction::RefuseArgument { .. }
-        | CodeInstruction::RefuseUnbuilt
+        | CodeInstruction::RefuseUnbuilt { .. }
         | CodeInstruction::ListArguments { .. }
         | CodeInstruction::CountArguments { .. } => (None, None, None),
         // The array a `foreach` goes over, and the place it is at.

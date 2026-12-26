@@ -70,8 +70,8 @@ use crate::script_bytecode::{
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{
-    FunctionBody, IncludeKind, NameMap, ScriptConstant, ScriptProgram, UNBUILT_ARGUMENT,
-    describe_shared_argument,
+    FunctionBody, IncludeKind, NameMap, ScriptConstant, ScriptProgram, describe_shared_argument,
+    find_unbuilt_text,
 };
 use crate::script_reader::{
     is_php_bit_function, is_php_constant, is_php_function, is_php_lower_function,
@@ -138,12 +138,14 @@ use item_steps::{
 #[path = "number_steps.rs"]
 mod number_steps;
 #[cfg(not(nphp_runtime))]
+#[path = "quick_shared.rs"]
+mod quick_shared;
 #[path = "shared_steps.rs"]
 mod shared_steps;
 use direct_calls::{MOST_OPERANDS, NumberPlace, NumberRoutine, PackedOperand};
 use number_steps::{NumberProgramList, WholeCastPlace, mark_number_loops, run_number_steps};
 #[cfg(not(nphp_runtime))]
-use shared_steps::{
+use quick_shared::{
     change_shared_number, compute_shared_numbers, join_shared_changes, read_shared_number,
     take_shared_element, turn_plain_walk, write_shared_number,
 };
@@ -11042,9 +11044,9 @@ impl<'run> ScriptInterpreter<'run> {
             CodeInstruction::RefuseReference { pointer_use } => {
                 return Err(OperationFailure::ValueByReference(pointer_use.find_spot()).into());
             }
-            CodeInstruction::RefuseUnbuilt => {
+            CodeInstruction::RefuseUnbuilt { is_call } => {
                 return Err(InstructionFailure::DescribedFailure(String::from(
-                    UNBUILT_ARGUMENT,
+                    find_unbuilt_text(is_call),
                 )));
             }
             CodeInstruction::RefuseArgument {
@@ -11412,9 +11414,6 @@ impl<'run> ScriptInterpreter<'run> {
             | CodeInstruction::StartPlainWalk { .. }
             | CodeInstruction::TurnPlainWalk { .. }
             | CodeInstruction::EndSharedWalk { .. } => {
-                #[cfg(nphp_runtime)]
-                unreachable!("code from eval has no reference");
-                #[cfg(not(nphp_runtime))]
                 self.run_shared_step(code_instruction, instruction_index)
             }
             CodeInstruction::ListGlobals { target_slot } => self.list_globals(target_slot),

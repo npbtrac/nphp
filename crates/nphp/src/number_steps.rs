@@ -9413,7 +9413,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 body_index,
             } if IS_WIDE => {
                 check_time!();
-                if !super::shared_steps::turn_plain_walk(
+                if !super::quick_shared::turn_plain_walk(
                     slot_cells,
                     [list_slot.into(), walked_slot.into(), plain_slot.into()],
                 ) {
@@ -9435,7 +9435,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 } else {
                     read_whole!(right_slot)
                 };
-                if !super::shared_steps::change_shared_number(
+                if !super::quick_shared::change_shared_number(
                     slot_cells,
                     arithmetic_operator,
                     [shared_slot.into(), NO_RESULT_SLOT],
@@ -9451,7 +9451,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 target_slot,
                 shared_slot,
             } if IS_WIDE => {
-                let shared_number = unwrap_number!(super::shared_steps::read_shared_number(
+                let shared_number = unwrap_number!(super::quick_shared::read_shared_number(
                     slot_cells,
                     shared_slot.into()
                 ));
@@ -9462,7 +9462,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 shared_slot,
                 source_slot,
             } if IS_WIDE => {
-                if !super::shared_steps::write_shared_number(
+                if !super::quick_shared::write_shared_number(
                     slot_cells,
                     shared_slot.into(),
                     source_slot.into(),
