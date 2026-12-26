@@ -3225,7 +3225,7 @@ each. The parts are new; nphp refused each of them before.
 |---|---|---|---|
 | `global` variables in small functions (`global-variables.php`) | 216.4 ms, 23,344 KiB | 49.8 ms (23.0%), 2,640 KiB (11.3%) | 14.7 ms (6.8%), 200 KiB (0.9%) |
 | `static` variables, with a value written or worked out (`static-variables.php`) | 141.1 ms, 23,264 KiB | 27.0 ms (19.1%), 2,836 KiB (12.2%) | 8.0 ms (5.7%), 200 KiB (0.9%) |
-| both given to `&` parameters, kept as arrays and strings (`linked-variables.php`) | 140.1 ms, 23,344 KiB | 43.0 ms (30.7%), 2,836 KiB (12.1%) | 11.3 ms (8.1%), 196 KiB (0.8%) |
+| both in branches, and passed by reference (`linked-variables.php`) | 140.1 ms, 23,344 KiB | 43.0 ms (30.7%), 2,836 KiB (12.1%) | 11.3 ms (8.1%), 196 KiB (0.8%) |
 | the epic's script, with this story's lines (`script-epic-19.php`) | 1,190.1 ms, 23,304 KiB | 390.1 ms (32.8%), 3,224 KiB (13.8%) | 165.2 ms (13.9%), 556 KiB (2.4%) |
 
 What uses neither takes what it took with story 3's build (time against
