@@ -14,6 +14,7 @@ use core::cell::Cell;
 #[cfg(not(nphp_runtime))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 
 use crate::array_blocks::ArrayValue;
@@ -25,22 +26,229 @@ use crate::value_rules::{
     ValueView, format_float, format_integer, pack_long_number, pack_short_number,
 };
 
-/// A variable's or a temporary value's value.
-#[derive(Debug, Clone, Default)]
+/// A variable's or a temporary value's value. Its type is its first byte,
+/// and what it holds the second of its two halves of 8 bytes, but for
+/// `false` and `true`, in the byte after the type: the `put_` ways below
+/// write the halves themselves.
+#[derive(Debug, Default)]
+#[repr(u8)]
 pub enum ScriptValue {
     /// A variable that has not been given a value yet.
     #[default]
-    NoValue,
-    NullValue,
-    BooleanValue(bool),
-    IntegerNumber(i64),
-    FloatNumber(f64),
-    TextString(TextValue),
+    NoValue = 0,
+    NullValue = 1,
+    BooleanValue(bool) = 2,
+    IntegerNumber(i64) = 3,
+    FloatNumber(f64) = 4,
+    TextString(TextValue) = 5,
     /// An array (epic 18), shared as a string is.
-    ArrayItems(ArrayValue),
+    ArrayItems(ArrayValue) = 6,
     /// A value other variables or elements have too (`&`, epic 19): in a
     /// variable or an element only, never in a temporary value.
-    SharedValue(ReferenceValue),
+    SharedValue(ReferenceValue) = 7,
+}
+
+impl Clone for ScriptValue {
+    /// The value's two halves, each loaded alone. Put together again of
+    /// its type and what it holds, a value was often written to the stack
+    /// in parts and read from there at once whole, for which the processor
+    /// waits until every part is in its cache; one load of both halves
+    /// waits just so for a number written right before.
+    #[inline(always)]
+    fn clone(&self) -> ScriptValue {
+        self.count_use();
+        // Safety: the use of its block that the copy is was counted.
+        unsafe { core::mem::transmute::<ValueHalves, ScriptValue>(self.read_halves()) }
+    }
+}
+
+/// The two halves of a [`ScriptValue`], some bytes of which may have no
+/// value.
+type ValueHalves = [MaybeUninit<u64>; 2];
+const _: () = assert!(size_of::<ScriptValue>() == 16 && align_of::<ScriptValue>() == 8);
+
+/// A new value in the place of another. The usual way, `*slot = value`,
+/// may make the value on the stack, in parts, while the old one is let go
+/// of, and then read it whole, for which the processor waits: about as long
+/// as a step of the interpreter takes. These write the two halves from its
+/// registers, and let go of the old value last.
+impl ScriptValue {
+    #[cfg_attr(not(nphp_runtime), inline(always))]
+    #[cfg_attr(nphp_runtime, inline(never))]
+    pub fn put_unset(&mut self) {
+        self.put_halves([MaybeUninit::new(0); 2]);
+    }
+
+    #[cfg_attr(not(nphp_runtime), inline(always))]
+    #[cfg_attr(nphp_runtime, inline(never))]
+    pub fn put_null(&mut self) {
+        self.put_halves([MaybeUninit::new(1), MaybeUninit::new(0)]);
+    }
+
+    #[cfg_attr(not(nphp_runtime), inline(always))]
+    #[cfg_attr(nphp_runtime, inline(never))]
+    pub fn put_boolean(&mut self, boolean_value: bool) {
+        let type_half = 2 | u64::from(boolean_value) << 8;
+        self.put_halves([MaybeUninit::new(type_half), MaybeUninit::new(0)]);
+    }
+
+    /// Over another whole number, which most are written over, only its 8
+    /// bytes.
+    #[inline(always)]
+    pub fn put_whole(&mut self, whole_number: i64) {
+        if let ScriptValue::IntegerNumber(held_number) = self {
+            *held_number = whole_number;
+            return;
+        }
+        self.put_halves([MaybeUninit::new(3), MaybeUninit::new(whole_number as u64)]);
+    }
+
+    #[inline(always)]
+    pub fn put_float(&mut self, float_value: f64) {
+        if let ScriptValue::FloatNumber(held_float) = self {
+            *held_float = float_value;
+            return;
+        }
+        self.put_halves([MaybeUninit::new(4), MaybeUninit::new(float_value.to_bits())]);
+    }
+
+    #[cfg_attr(not(nphp_runtime), inline(always))]
+    #[cfg_attr(nphp_runtime, inline(never))]
+    pub fn put_text(&mut self, text_value: TextValue) {
+        let block_address = text_value.0.as_ptr() as u64;
+        core::mem::forget(text_value);
+        self.put_halves([MaybeUninit::new(5), MaybeUninit::new(block_address)]);
+    }
+
+    #[cfg_attr(not(nphp_runtime), inline(always))]
+    #[cfg_attr(nphp_runtime, inline(never))]
+    pub fn put_array(&mut self, array_value: ArrayValue) {
+        let block_address = array_value.into_address();
+        self.put_halves([MaybeUninit::new(6), MaybeUninit::new(block_address)]);
+    }
+
+    /// Any value.
+    #[cfg_attr(not(nphp_runtime), inline(always))]
+    #[cfg_attr(nphp_runtime, inline(never))]
+    pub fn write_over(&mut self, new_value: ScriptValue) {
+        match new_value {
+            ScriptValue::IntegerNumber(whole_number) => self.put_whole(whole_number),
+            ScriptValue::FloatNumber(float_value) => self.put_float(float_value),
+            _ => {
+                let new_halves = new_value.read_halves();
+                core::mem::forget(new_value);
+                self.put_halves(new_halves);
+            }
+        }
+    }
+
+    /// One use more of its block, when it has one: that of a copy of its
+    /// bytes.
+    #[inline(always)]
+    pub fn count_use(&self) {
+        match self {
+            ScriptValue::TextString(text_value) => core::mem::forget(text_value.clone()),
+            ScriptValue::ArrayItems(array_value) => core::mem::forget(array_value.clone()),
+            ScriptValue::SharedValue(shared_value) => core::mem::forget(shared_value.clone()),
+            ScriptValue::NoValue
+            | ScriptValue::NullValue
+            | ScriptValue::BooleanValue(_)
+            | ScriptValue::IntegerNumber(_)
+            | ScriptValue::FloatNumber(_) => {}
+        }
+    }
+
+    /// The value at a place, which is read no more.
+    ///
+    /// # Safety
+    /// The place holds a value, whose use of its block goes with it.
+    #[inline(always)]
+    pub unsafe fn take_from(value_place: *const ScriptValue) -> ScriptValue {
+        // Safety: the caller's promise.
+        unsafe { core::mem::transmute::<ValueHalves, ScriptValue>((*value_place).read_halves()) }
+    }
+
+    /// The value, with [`ScriptValue::NoValue`] left in its place.
+    #[cfg_attr(not(nphp_runtime), inline(always))]
+    #[cfg_attr(nphp_runtime, inline(never))]
+    pub fn take_value(&mut self) -> ScriptValue {
+        let value_halves = self.read_halves();
+        // Safety: the type is the first byte, and this value's block goes
+        // with the halves.
+        unsafe {
+            core::ptr::from_mut(self).cast::<u8>().write(0);
+            core::mem::transmute::<ValueHalves, ScriptValue>(value_halves)
+        }
+    }
+
+    /// The value where there is none yet: in halves too.
+    ///
+    /// # Safety
+    /// The place is the caller's to write, and what it holds needs no
+    /// letting go of.
+    #[inline(always)]
+    pub unsafe fn write_new(self, value_place: *mut ScriptValue) {
+        let value_halves = self.read_halves();
+        core::mem::forget(self);
+        // Safety: the caller's promise.
+        unsafe { value_place.cast::<ValueHalves>().write(value_halves) };
+    }
+
+    /// A copy of another value: one use more of its block.
+    #[cfg_attr(not(nphp_runtime), inline(always))]
+    #[cfg_attr(nphp_runtime, inline(never))]
+    pub fn put_copy(&mut self, source_value: &ScriptValue) {
+        source_value.count_use();
+        self.put_halves(source_value.read_halves());
+    }
+
+    /// Its halves, the type loaded as the byte it is: one written just now
+    /// may have been written as that byte or as a half, and a load of the
+    /// byte waits for neither. Volatile only keeps the compiler from making
+    /// one load of the two.
+    #[inline(always)]
+    fn read_halves(&self) -> ValueHalves {
+        let value_start = core::ptr::from_ref(self);
+        // Safety: the type is the first byte (`repr(u8)`), and the second
+        // half may be read as bytes that may have no value.
+        let (type_byte, second_half) = unsafe {
+            (
+                value_start.cast::<u8>().read(),
+                value_start
+                    .cast::<MaybeUninit<u64>>()
+                    .add(1)
+                    .read_volatile(),
+            )
+        };
+        let type_half = match self {
+            ScriptValue::BooleanValue(boolean_value) => {
+                u64::from(type_byte) | u64::from(*boolean_value) << 8
+            }
+            _ => u64::from(type_byte),
+        };
+        [MaybeUninit::new(type_half), second_half]
+    }
+
+    /// The halves are a value's, one use of whose block is the caller's to
+    /// give.
+    #[inline(always)]
+    fn put_halves(&mut self, new_halves: ValueHalves) {
+        let is_counted = matches!(
+            self,
+            ScriptValue::TextString(_) | ScriptValue::ArrayItems(_) | ScriptValue::SharedValue(_)
+        );
+        let old_halves = is_counted.then(|| self.read_halves());
+        // Safety: the place is this value's, whose own bytes are let go of
+        // when it counts, once, after the new ones took their place.
+        unsafe {
+            core::ptr::from_mut(self)
+                .cast::<ValueHalves>()
+                .write(new_halves);
+            if let Some(old_halves) = old_halves {
+                drop(core::mem::transmute::<ValueHalves, ScriptValue>(old_halves));
+            }
+        }
+    }
 }
 
 /// nphp doesn't build when a value of a script could be handed to another
@@ -304,12 +512,13 @@ impl TextValue {
 
     /// Frees the block its last use let go of. A function of its own:
     /// in the code of every place that lets go of a value, it made the
-    /// interpreter's loops longer and slower.
+    /// interpreter's loops longer and slower. It never unwinds, as the one
+    /// that frees an array doesn't.
     ///
     /// # Safety
     /// Nothing uses the block, which is freed once.
     #[inline(never)]
-    unsafe fn free_text_block(text_head: NonNull<TextHead>) {
+    unsafe extern "C" fn free_text_block(text_head: NonNull<TextHead>) {
         // Safety: the caller's promise; the block was taken for the
         // length it says.
         unsafe {

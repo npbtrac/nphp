@@ -104,6 +104,7 @@ impl ItemValue {
         matches!(read_tag(&self.0), INTEGER_TAG | FLOAT_TAG)
     }
 
+    #[inline(always)]
     pub fn view_reference(&self) -> Option<&ReferenceValue> {
         // Safety: the tag says the payload is a reference's address, which
         // a [`ReferenceValue`] is and nothing else.
@@ -182,6 +183,34 @@ impl ItemValue {
             cell_payload: array_value.into_address(),
             cell_tag: u64::from(ARRAY_TAG),
         })
+    }
+
+    /// One use more of its block, when it has one: that of a copy of its
+    /// bytes.
+    #[inline(always)]
+    pub fn count_use(&self) {
+        core::mem::forget(self.clone());
+    }
+
+    /// The value at a place, which is read no more.
+    ///
+    /// # Safety
+    /// The place holds a value, whose use of its block goes with it.
+    #[inline(always)]
+    pub unsafe fn take_from(value_place: *const ItemValue) -> ItemValue {
+        // Safety: the caller's promise.
+        unsafe { value_place.read() }
+    }
+
+    /// The value where there is none yet.
+    ///
+    /// # Safety
+    /// The place is the caller's to write, and what it holds needs no
+    /// letting go of.
+    #[inline(always)]
+    pub unsafe fn write_new(self, value_place: *mut ItemValue) {
+        // Safety: the caller's promise.
+        unsafe { value_place.write(self) };
     }
 
     /// Takes another value's place.

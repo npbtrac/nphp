@@ -23,7 +23,7 @@ use crate::array_blocks::{ArrayFailure, ArrayKey, ArrayValue, ArrayView};
 use crate::array_items::ItemValue;
 #[cfg(not(nphp_runtime))]
 use crate::array_items::{
-    ItemValue, create_item, create_key_text, read_item, read_key_text, take_item,
+    ItemValue, create_item, create_key_text, put_item, read_item, read_key_text, take_item,
 };
 use crate::array_items::{KeyText, create_text_key};
 use crate::array_paths::{PathAction, add_arrays, add_to_array, cast_to_array, find_read_item};
@@ -37,7 +37,9 @@ use crate::extension_registry::{
 };
 use crate::included_code::{IncludedCode, IncludedPlace};
 #[cfg(nphp_runtime)]
-use crate::item_crossing::{create_item, create_key_text, read_item, read_key_text, take_item};
+use crate::item_crossing::{
+    create_item, create_key_text, put_item, read_item, read_key_text, take_item,
+};
 use crate::number_functions::{
     GivenNumber, NumberCall, call_number_function, convert_shown_value, pick_extreme,
     pick_plain_number, write_digits,
@@ -2942,29 +2944,24 @@ struct ExtractPlaceList {
 }
 
 impl ExtractPlaceList {
-    /// The slot each place of the array goes to, when it is a table with
-    /// a value in every place, whose keys are each the one kept for its
-    /// place, and none goes to `own_slot`, the array's.
+    /// The key and the slot each place of the array goes to, when it is a
+    /// table with a value in every place, whose keys are each the one kept
+    /// for its place, and none goes to `own_slot`, the array's.
     #[inline(always)]
     fn find_places(
         &self,
         array_view: ArrayView<'_>,
         own_slot: u32,
-    ) -> Option<[u16; EXTRACT_PLACE_COUNT]> {
-        let place_count = array_view.count_places();
-        if place_count > EXTRACT_PLACE_COUNT {
-            return None;
-        }
-        let mut slot_items = [0; EXTRACT_PLACE_COUNT];
-        for (place_index, slot_item) in slot_items.iter_mut().enumerate().take(place_count) {
-            let (kept_key, variable_slot) = self.entry_items[place_index].as_ref()?;
+    ) -> Option<&[Option<(KeyText, u16)>]> {
+        let slot_items = self.entry_items.get(..array_view.count_places())?;
+        for (place_index, slot_item) in slot_items.iter().enumerate() {
+            let (kept_key, variable_slot) = slot_item.as_ref()?;
             let (_, place_key) = array_view.find_keyed_value(place_index)?;
             if kept_key.read_word() != place_key.read_word()
                 || u32::from(*variable_slot) == own_slot
             {
                 return None;
             }
-            *slot_item = *variable_slot;
         }
         Some(slot_items)
     }
@@ -3592,7 +3589,7 @@ fn release_given_value(slot_cell: &mut ScriptValue) {
         _ => false,
     };
     if has_memory {
-        *slot_cell = ScriptValue::NoValue;
+        slot_cell.put_unset();
     }
 }
 
@@ -5422,7 +5419,7 @@ impl TurningEnd {
         if !add_to_slot(slot_cells, other_slot, other_number) {
             return false;
         }
-        slot_cells[loop_slot] = ScriptValue::IntegerNumber(next_number);
+        slot_cells[loop_slot].put_whole(next_number);
         true
     }
 
@@ -6010,7 +6007,7 @@ impl<'run> ScriptInterpreter<'run> {
 
     #[inline(always)]
     fn write_slot(&mut self, slot_index: u32, slot_value: ScriptValue) {
-        self.slot_cells[slot_index as usize] = slot_value;
+        self.slot_cells[slot_index as usize].write_over(slot_value);
     }
 
     #[inline(always)]
@@ -6023,30 +6020,39 @@ impl<'run> ScriptInterpreter<'run> {
         }
     }
 
-    /// A whole number, over the one there when the slot holds one already,
-    /// as most do in a loop: only its 8 bytes are written. A whole value
-    /// may wait on the stack, which is read as one after two writes: the
-    /// processor waits for both.
     #[inline(always)]
-    fn write_integer(&mut self, slot_index: u32, whole_number: i64) {
-        if let ScriptValue::IntegerNumber(target_number) = &mut self.slot_cells[slot_index as usize]
-        {
-            *target_number = whole_number;
-        } else {
-            self.write_slot(slot_index, ScriptValue::IntegerNumber(whole_number));
-        }
+    fn write_unset(&mut self, slot_index: u32) {
+        self.slot_cells[slot_index as usize].put_unset();
     }
 
-    /// A float worked out, over the one there when the slot holds a float
-    /// already, as most do in a loop: only its bits are written. The usual
-    /// way may let go of a string, for which the float waits on the stack.
+    #[inline(always)]
+    fn write_null(&mut self, slot_index: u32) {
+        self.slot_cells[slot_index as usize].put_null();
+    }
+
+    #[inline(always)]
+    fn write_boolean(&mut self, slot_index: u32, boolean_value: bool) {
+        self.slot_cells[slot_index as usize].put_boolean(boolean_value);
+    }
+
+    #[inline(always)]
+    fn write_integer(&mut self, slot_index: u32, whole_number: i64) {
+        self.slot_cells[slot_index as usize].put_whole(whole_number);
+    }
+
     #[inline(always)]
     fn write_float(&mut self, slot_index: u32, float_value: f64) {
-        if let ScriptValue::FloatNumber(target_float) = &mut self.slot_cells[slot_index as usize] {
-            *target_float = float_value;
-        } else {
-            self.write_slot(slot_index, ScriptValue::FloatNumber(float_value));
-        }
+        self.slot_cells[slot_index as usize].put_float(float_value);
+    }
+
+    #[inline(always)]
+    fn write_text(&mut self, slot_index: u32, text_value: TextValue) {
+        self.slot_cells[slot_index as usize].put_text(text_value);
+    }
+
+    #[inline(always)]
+    fn write_array(&mut self, slot_index: u32, array_value: ArrayValue) {
+        self.slot_cells[slot_index as usize].put_array(array_value);
     }
 
     /// The byte of a slot's string at an offset, from the end when it is
@@ -6098,7 +6104,7 @@ impl<'run> ScriptInterpreter<'run> {
         }
         let text_value = TextValue::create_joined(&[text_byte], b"")
             .ok_or_else(crate::script_memory::find_text_failure)?;
-        self.write_slot(slot_index, ScriptValue::TextString(text_value));
+        self.write_text(slot_index, text_value);
         Ok(())
     }
 
@@ -6113,7 +6119,7 @@ impl<'run> ScriptInterpreter<'run> {
         {
             return false;
         }
-        let mut left_value = core::mem::take(target_cell);
+        let mut left_value = target_cell.take_value();
         let mut is_appended = false;
         if let ScriptValue::TextString(left_text) = &mut left_value
             // The other types may have a warning, which comes once: from the
@@ -6126,7 +6132,7 @@ impl<'run> ScriptInterpreter<'run> {
             let right_text = format_value(right_view, &mut right_buffer, &self.notice_list);
             is_appended = left_text.append_bytes(right_text);
         }
-        self.slot_cells[target_slot as usize] = left_value;
+        self.slot_cells[target_slot as usize].write_over(left_value);
         is_appended
     }
 
@@ -6185,7 +6191,7 @@ impl<'run> ScriptInterpreter<'run> {
         let text_items = &text_items[..part_count];
         let text_value = TextValue::create_from_parts(text_items, joined_length)
             .ok_or_else(create_text_failure)?;
-        self.write_slot(target_slot, ScriptValue::TextString(text_value));
+        self.write_text(target_slot, text_value);
         Ok(())
     }
 
@@ -6327,16 +6333,16 @@ impl<'run> ScriptInterpreter<'run> {
                 kind_number @ (SLOT_KIND | MOVED_KIND) => {
                     match self.slot_cells[argument_number as usize] {
                         ScriptValue::IntegerNumber(integer_value) => {
-                            *callee_cell = ScriptValue::IntegerNumber(integer_value);
+                            callee_cell.put_whole(integer_value);
                         }
                         ref mut moved_value if kind_number == MOVED_KIND => {
-                            *callee_cell = core::mem::replace(moved_value, ScriptValue::NoValue);
+                            callee_cell.write_over(moved_value.take_value());
                         }
                         ref other_value => *callee_cell = other_value.clone(),
                     }
                 }
                 NUMBER_KIND => {
-                    *callee_cell = ScriptValue::IntegerNumber(i64::from(argument_number as i32));
+                    callee_cell.put_whole(i64::from(argument_number as i32));
                 }
                 _ => *callee_cell = copy_constant_value(self.constant_values, argument_number),
             }
@@ -6449,8 +6455,7 @@ impl<'run> ScriptInterpreter<'run> {
                     callee_cells[cell_index] = ScriptValue::NullValue;
                 }
                 moved_value if is_moved => {
-                    callee_cells[cell_index] =
-                        core::mem::replace(moved_value, ScriptValue::NoValue);
+                    callee_cells[cell_index] = moved_value.take_value();
                 }
                 argument_value => callee_cells[cell_index] = argument_value.clone(),
             }
@@ -6668,7 +6673,7 @@ impl<'run> ScriptInterpreter<'run> {
             if let Some(argument_value) =
                 array_view.find_call_value(place_index).and_then(read_item)
             {
-                *callee_cell = argument_value;
+                callee_cell.write_over(argument_value);
             }
         }
         drop(value_array);
@@ -7126,7 +7131,7 @@ impl<'run> ScriptInterpreter<'run> {
     fn keep_spare_frame(&mut self, mut slot_cells: Vec<ScriptValue>) {
         if self.spare_frame_items.len() < MAX_SPARE_FRAMES {
             for slot_cell in &mut slot_cells {
-                *slot_cell = ScriptValue::NoValue;
+                slot_cell.put_unset();
             }
             self.spare_frame_items.push(slot_cells);
         }
@@ -8358,7 +8363,7 @@ impl<'run> ScriptInterpreter<'run> {
                     };
                     match is_false {
                         Some(not_result) => {
-                            self.write_slot(target_slot, ScriptValue::BooleanValue(not_result));
+                            self.write_boolean(target_slot, not_result);
                             go_next!()
                         }
                         None => go_to_found!(self.run_general_step(
@@ -8532,10 +8537,7 @@ impl<'run> ScriptInterpreter<'run> {
                     )),
                 },
                 RunInstruction::ReturnSlot { return_slot } => {
-                    match core::mem::replace(
-                        &mut self.slot_cells[return_slot as usize],
-                        ScriptValue::NoValue,
-                    ) {
+                    match self.slot_cells[return_slot as usize].take_value() {
                         ScriptValue::NoValue => Err(InstructionFailure::UnsetOperand(0)),
                         // The frame ends now: its value moves, and the
                         // caller goes on in the same loop.
@@ -8557,7 +8559,7 @@ impl<'run> ScriptInterpreter<'run> {
                     if find_kind_bit(return_cell) & kind_mask == 0 {
                         go_to_found!(self.run_check_step(find_next_index!()))
                     } else {
-                        let return_value = core::mem::replace(return_cell, ScriptValue::NoValue);
+                        let return_value = return_cell.take_value();
                         let return_index;
                         (block_index, run_instruction_items, return_index) =
                             self.leave_function(return_value);
@@ -8638,13 +8640,9 @@ impl<'run> ScriptInterpreter<'run> {
                     right_number,
                 } => match self.read_integer(left_slot) {
                     Some(left_number) => {
-                        self.write_slot(
+                        self.write_boolean(
                             target_slot,
-                            ScriptValue::BooleanValue(is_jump_taken(
-                                true_mask,
-                                left_number,
-                                right_number,
-                            )),
+                            is_jump_taken(true_mask, left_number, right_number),
                         );
                         go_next!()
                     }
@@ -9027,7 +9025,7 @@ impl<'run> ScriptInterpreter<'run> {
                 ) {
                     Some((left_number, right_number)) => {
                         let is_true = is_jump_taken(true_mask, left_number, right_number);
-                        self.write_slot(target_slot, ScriptValue::BooleanValue(is_true));
+                        self.write_boolean(target_slot, is_true);
                         go_next!()
                     }
                     None if let Some(is_true) = compare_present_cells(
@@ -9036,13 +9034,13 @@ impl<'run> ScriptInterpreter<'run> {
                         &self.slot_cells[right_slot as usize],
                     ) =>
                     {
-                        self.write_slot(target_slot, ScriptValue::BooleanValue(is_true));
+                        self.write_boolean(target_slot, is_true);
                         go_next!()
                     }
                     None => self
                         .compare_slots(comparison_operator, left_slot, right_slot)
                         .map(|is_true| {
-                            self.write_slot(target_slot, ScriptValue::BooleanValue(is_true));
+                            self.write_boolean(target_slot, is_true);
                         }),
                 },
                 RunInstruction::ChoosePresentItem {
@@ -9221,7 +9219,7 @@ impl<'run> ScriptInterpreter<'run> {
                         // A float and the whole number: a float, as PHP adds them.
                         ScriptValue::FloatNumber(left_float) => {
                             let float_sum = left_float + convert_whole(picked_number);
-                            self.write_slot(target_slot, ScriptValue::FloatNumber(float_sum));
+                            self.write_float(target_slot, float_sum);
                             skip_steps!(1);
                         }
                         _ => go_next!(),
@@ -9349,7 +9347,7 @@ impl<'run> ScriptInterpreter<'run> {
                     // `fast_long_add_function` gives it.
                     &ScriptValue::IntegerNumber(left_number) => {
                         let float_sum = convert_whole(left_number) + convert_whole(right_number);
-                        self.write_slot(target_slot, ScriptValue::FloatNumber(float_sum));
+                        self.write_float(target_slot, float_sum);
                         go_next!()
                     }
                     left_value
@@ -9988,7 +9986,7 @@ impl<'run> ScriptInterpreter<'run> {
                 }
                 RunInstruction::RestoreHandlerInto { target_slot } => {
                     self.shared_world.borrow_mut().restore_error_handler();
-                    self.write_slot(target_slot, ScriptValue::BooleanValue(true));
+                    self.write_boolean(target_slot, true);
                     go_next!()
                 }
                 RunInstruction::ListFilesInto {
@@ -9999,7 +9997,7 @@ impl<'run> ScriptInterpreter<'run> {
                     let kept_list = self.shared_world.borrow().find_kept_files();
                     match kept_list {
                         Some(path_list) => {
-                            self.write_slot(target_slot, ScriptValue::ArrayItems(path_list));
+                            self.write_array(target_slot, path_list);
                             skip_steps!(1)
                         }
                         None => {
@@ -10383,7 +10381,7 @@ impl<'run> ScriptInterpreter<'run> {
                 let mut target_value = if target_slot == right_slot {
                     ScriptValue::NullValue
                 } else {
-                    core::mem::take(&mut self.slot_cells[target_slot as usize])
+                    self.slot_cells[target_slot as usize].take_value()
                 };
                 let text_pair = match (
                     &self.constant_values[constant_index as usize],
@@ -10644,7 +10642,7 @@ impl<'run> ScriptInterpreter<'run> {
                 let (left_view, right_view) =
                     self.view_operand_pair(left_operand, right_operand)?;
                 let compare_result = compare_values(comparison_operator, left_view, right_view);
-                self.write_slot(target_slot, ScriptValue::BooleanValue(compare_result));
+                self.write_boolean(target_slot, compare_result);
                 Ok(())
             }
             CodeInstruction::NotValue {
@@ -10655,7 +10653,7 @@ impl<'run> ScriptInterpreter<'run> {
                     return Err(InstructionFailure::UnsetOperand(0));
                 };
                 let not_result = !test_condition(source_view, &self.notice_list);
-                self.write_slot(target_slot, ScriptValue::BooleanValue(not_result));
+                self.write_boolean(target_slot, not_result);
                 self.check_notices()
             }
             CodeInstruction::CastValue {
@@ -10824,7 +10822,7 @@ impl<'run> ScriptInterpreter<'run> {
                     && !matches!(container_view, ValueView::ArrayItems(_))
                 {
                     warn_other_source(container_view, &self.notice_list);
-                    self.write_slot(target_slot, ScriptValue::NullValue);
+                    self.write_null(target_slot);
                     self.check_notices()?;
                     return Ok(next_index);
                 }
@@ -10835,7 +10833,7 @@ impl<'run> ScriptInterpreter<'run> {
                             read_kind.is_quiet(),
                             &self.notice_list,
                         );
-                        self.write_slot(target_slot, ScriptValue::NullValue);
+                        self.write_null(target_slot);
                         self.check_notices()?;
                         return Ok(next_index);
                     };
@@ -10856,7 +10854,7 @@ impl<'run> ScriptInterpreter<'run> {
                 };
                 let Some(text_offset) = find_text_offset(key_view, read_kind, &self.notice_list)?
                 else {
-                    self.write_slot(target_slot, ScriptValue::NullValue);
+                    self.write_null(target_slot);
                     return Ok(next_index);
                 };
                 let found_byte = text_offset
@@ -10870,15 +10868,13 @@ impl<'run> ScriptInterpreter<'run> {
                 }
                 match found_byte {
                     Some(text_byte) => self.write_character(target_slot, text_byte)?,
-                    None if read_kind.is_quiet() => {
-                        self.write_slot(target_slot, ScriptValue::NullValue)
-                    }
+                    None if read_kind.is_quiet() => self.write_null(target_slot),
                     None => {
                         self.notice_list
                             .add_notice(ValueNotice::UninitializedOffset(offset_value));
                         let empty_text =
                             TextValue::create_joined(b"", b"").expect("no byte is always allowed");
-                        self.write_slot(target_slot, ScriptValue::TextString(empty_text));
+                        self.write_text(target_slot, empty_text);
                     }
                 }
                 self.check_messages()
@@ -10956,7 +10952,7 @@ impl<'run> ScriptInterpreter<'run> {
             } => {
                 let array_value = ArrayValue::create_with_room(has_keys, element_count as usize)
                     .ok_or_else(create_text_failure)?;
-                self.write_slot(target_slot, ScriptValue::ArrayItems(array_value));
+                self.write_array(target_slot, array_value);
                 Ok(())
             }
             CodeInstruction::SetPlace {
@@ -11161,7 +11157,7 @@ impl<'run> ScriptInterpreter<'run> {
                         &self.slot_cells[right_slot as usize]
                 {
                     let shared_value = right_value.clone();
-                    self.write_slot(target_slot, ScriptValue::TextString(shared_value));
+                    self.write_text(target_slot, shared_value);
                     return self.check_notices().map(|_| next_index);
                 }
                 // The bytes are counted, and refused past the limit, before
@@ -11172,7 +11168,7 @@ impl<'run> ScriptInterpreter<'run> {
                             crate::script_memory::find_text_failure(),
                         )
                     })?;
-                self.write_slot(target_slot, ScriptValue::TextString(text_value));
+                self.write_text(target_slot, text_value);
                 self.check_notices()
             }
             CodeInstruction::JoinParts {
@@ -11760,7 +11756,7 @@ impl<'run> ScriptInterpreter<'run> {
                                 return Err(InstructionFailure::UnsetOperand(0));
                             }
                             // The frame ends now: its value moves.
-                            slot_value => core::mem::replace(slot_value, ScriptValue::NoValue),
+                            slot_value => slot_value.take_value(),
                         }
                     }
                 };
@@ -11910,7 +11906,7 @@ impl<'run> ScriptInterpreter<'run> {
                 )
             }
         };
-        self.write_slot(target_slot, ScriptValue::ArrayItems(array_value));
+        self.write_array(target_slot, array_value);
         add_result?;
         self.check_notices()
     }
@@ -11934,10 +11930,7 @@ impl<'run> ScriptInterpreter<'run> {
     /// The value of a slot, which has none after.
     #[inline(always)]
     fn take_slot(&mut self, slot_index: u32) -> ScriptValue {
-        core::mem::replace(
-            &mut self.slot_cells[slot_index as usize],
-            ScriptValue::NoValue,
-        )
+        self.slot_cells[slot_index as usize].take_value()
     }
 
     /// Lets go of a temporary value that was read for the last time.
@@ -12133,7 +12126,7 @@ impl<'run> ScriptInterpreter<'run> {
                 else {
                     return false;
                 };
-                *named_value = source_value;
+                named_value.write_over(source_value);
             }
         }
         true
@@ -12416,7 +12409,7 @@ impl<'run> ScriptInterpreter<'run> {
             self.join_short_name(constant_index, right_slot, &mut name_buffer)
             && let Some(is_found) = self.check_short_bytes(&mut name_buffer[..name_length])
         {
-            self.write_slot(target_slot, ScriptValue::BooleanValue(is_found));
+            self.write_boolean(target_slot, is_found);
             return Ok(next_index + 1);
         }
         self.run_text_step(
@@ -12547,14 +12540,14 @@ impl<'run> ScriptInterpreter<'run> {
             .find_frame_names(frame_index)
             .find_slot_by_bytes(name_bytes)
         {
-            self.write_slot(variable_slot, ScriptValue::NoValue);
+            self.write_unset(variable_slot);
         } else if let Some(named_value) = self
             .named_scope_items
             .last_mut()
             .filter(|named_scope| named_scope.call_depth == self.call_depth)
             .and_then(|named_scope| named_scope.variable_map.get_mut(name_bytes))
         {
-            *named_value = ScriptValue::NoValue;
+            named_value.put_unset();
         }
         Ok(())
     }
@@ -12604,7 +12597,7 @@ impl<'run> ScriptInterpreter<'run> {
             .variable_map;
         // A variable made before keeps its name: no memory is taken for it.
         if let Some(named_value) = variable_map.get_mut_by_key(name_bytes, name_key) {
-            *named_value = source_value;
+            named_value.write_over(source_value);
             return Ok(());
         }
         if variable_map.count_items() >= MAX_NAMED_VARIABLES {
@@ -12856,7 +12849,7 @@ impl<'run> ScriptInterpreter<'run> {
                 globals_array.mark_references();
             }
         }
-        self.write_slot(target_slot, ScriptValue::ArrayItems(globals_array));
+        self.write_array(target_slot, globals_array);
         Ok(())
     }
 
@@ -12967,15 +12960,13 @@ impl<'run> ScriptInterpreter<'run> {
             .and_then(|place_list| place_list.find_places(array_view, array_slot));
         if let Some(slot_items) = kept_items {
             let mut variable_count = 0;
-            for (place_index, &variable_slot) in slot_items
-                .iter()
-                .enumerate()
-                .take(array_view.count_places())
-            {
-                let Some((item_value, _)) = array_view.find_keyed_value(place_index) else {
+            for (place_index, slot_item) in slot_items.iter().enumerate() {
+                let (Some((_, variable_slot)), Some((item_value, _))) =
+                    (slot_item, array_view.find_keyed_value(place_index))
+                else {
                     continue;
                 };
-                let variable_cell = &mut self.slot_cells[usize::from(variable_slot)];
+                let variable_cell = &mut self.slot_cells[usize::from(*variable_slot)];
                 let has_value = !matches!(variable_cell, ScriptValue::NoValue);
                 // `EXTR_SKIP` and `EXTR_IF_EXISTS`; the other flags write.
                 let is_written = match extract_flags {
@@ -12983,8 +12974,7 @@ impl<'run> ScriptInterpreter<'run> {
                     6 => has_value,
                     _ => true,
                 };
-                if is_written && let Some(new_value) = read_item(item_value) {
-                    *variable_cell.see_through_mut() = new_value;
+                if is_written && put_item(variable_cell.see_through_mut(), item_value) {
                     variable_count += 1;
                 }
             }
@@ -13136,7 +13126,7 @@ impl<'run> ScriptInterpreter<'run> {
         {
             let mut plain_values = [const { ScriptValue::NoValue }; 3];
             for (plain_value, given_cell) in plain_values.iter_mut().zip(given_cells) {
-                *plain_value = core::mem::replace(given_cell, ScriptValue::NoValue);
+                *plain_value = given_cell.take_value();
             }
             let [
                 ScriptValue::ArrayItems(extract_array),
@@ -13178,14 +13168,14 @@ impl<'run> ScriptInterpreter<'run> {
             &mut self.slot_cells[argument_slot as usize..(argument_slot + argument_count) as usize];
         let argument_values: &[ScriptValue] = if given_cells.len() <= short_values.len() {
             for (argument_value, given_cell) in short_values.iter_mut().zip(&mut *given_cells) {
-                *argument_value = core::mem::replace(given_cell, ScriptValue::NoValue);
+                *argument_value = given_cell.take_value();
             }
             &short_values[..given_cells.len()]
         } else {
             long_values.extend(
                 given_cells
                     .iter_mut()
-                    .map(|given_cell| core::mem::replace(given_cell, ScriptValue::NoValue)),
+                    .map(|given_cell| given_cell.take_value()),
             );
             &long_values
         };
@@ -13205,7 +13195,7 @@ impl<'run> ScriptInterpreter<'run> {
                     && named_scope.is_none()
                     && let Some(listed_array) = fill_name_template(name_template, &self.slot_cells)
                 {
-                    self.write_slot(target_slot, ScriptValue::ArrayItems(listed_array));
+                    self.write_array(target_slot, listed_array);
                     return self.check_messages();
                 }
                 let mut result_array = ArrayValue::create_empty();
@@ -13870,7 +13860,7 @@ impl<'run> ScriptInterpreter<'run> {
         find_kind: FindKind,
     ) -> Result<(), InstructionFailure> {
         if let Some(is_found) = self.check_short_name(checked_operand) {
-            self.write_slot(target_slot, ScriptValue::BooleanValue(is_found));
+            self.write_boolean(target_slot, is_found);
             return Ok(());
         }
         let checked_value = self.read_operand_value(checked_operand)?;
@@ -13884,7 +13874,7 @@ impl<'run> ScriptInterpreter<'run> {
             return self.give_call_result(target_slot, own_value);
         }
         let is_found = self.check_function(view_argument(&checked_value), find_kind)?;
-        self.write_slot(target_slot, ScriptValue::BooleanValue(is_found));
+        self.write_boolean(target_slot, is_found);
         Ok(())
     }
 
@@ -14147,7 +14137,7 @@ impl<'run> ScriptInterpreter<'run> {
                 let kept_list = self.shared_world.borrow_mut().list_file_array();
                 match kept_list {
                     Some(path_list) => {
-                        self.write_slot(target_slot, ScriptValue::ArrayItems(path_list));
+                        self.write_array(target_slot, path_list);
                         true
                     }
                     None => false,
@@ -14534,10 +14524,7 @@ impl<'run> ScriptInterpreter<'run> {
             if extension_step.next_jump != NextJump::NoJump {
                 return Ok(Some(is_true));
             }
-            self.write_slot(
-                extension_step.target_slot,
-                ScriptValue::BooleanValue(is_true),
-            );
+            self.write_boolean(extension_step.target_slot, is_true);
             return Ok(None);
         }
         core::hint::cold_path();
@@ -14651,7 +14638,7 @@ impl<'run> ScriptInterpreter<'run> {
         let argument_values = self.slot_cells
             [argument_slot as usize..(argument_slot + argument_count) as usize]
             .iter_mut()
-            .map(|argument_cell| core::mem::replace(argument_cell, ScriptValue::NoValue))
+            .map(|argument_cell| argument_cell.take_value())
             .collect();
         let given_value = self.call_extension_values(function_index, argument_values, is_strict)?;
         self.write_slot(target_slot, given_value);
@@ -14994,7 +14981,7 @@ impl<'run> ScriptInterpreter<'run> {
         if keeps_references {
             value_list.note_references();
         }
-        self.write_slot(target_slot, ScriptValue::ArrayItems(value_list));
+        self.write_array(target_slot, value_list);
         Ok(())
     }
 
@@ -16406,12 +16393,12 @@ impl<'run> ScriptInterpreter<'run> {
                     unreachable!("the left side is an array")
                 };
                 let add_result = add_to_array(&mut left_array, right_array.find_view());
-                self.write_slot(target_slot, ScriptValue::ArrayItems(left_array));
+                self.write_array(target_slot, left_array);
                 add_result.map_err(OperationFailure::from)?;
                 return Ok(());
             }
             let sum_array = add_arrays(left_array, right_array).map_err(OperationFailure::from)?;
-            self.write_slot(target_slot, ScriptValue::ArrayItems(sum_array));
+            self.write_array(target_slot, sum_array);
             return Ok(());
         }
         if let Some(number_value) =
@@ -16444,7 +16431,7 @@ impl<'run> ScriptInterpreter<'run> {
             let text_value = TextValue::create_text(result_bytes).ok_or_else(|| {
                 InstructionFailure::OperationFailed(crate::script_memory::find_text_failure())
             })?;
-            self.write_slot(target_slot, ScriptValue::TextString(text_value));
+            self.write_text(target_slot, text_value);
             return Ok(());
         }
         let number_value = compute_arithmetic(
@@ -16594,7 +16581,7 @@ impl<'run> ScriptInterpreter<'run> {
                         return Err(InstructionFailure::ThrownError(thrown_error));
                     }
                     if let CodeInstruction::CallFound { target_slot, .. } = code_instruction {
-                        self.write_slot(target_slot, ScriptValue::BooleanValue(true));
+                        self.write_boolean(target_slot, true);
                     }
                     return Ok(instruction_index);
                 }
@@ -16622,7 +16609,7 @@ impl<'run> ScriptInterpreter<'run> {
                 InstructionFailure::UnsetStep => {
                     self.warn_unset_operand(block_index, failed_index, usize::MAX)
                         .map_err(InstructionFailure::RunStopped)?;
-                    self.slot_cells[find_step_slot(code_instruction)] = ScriptValue::NullValue;
+                    self.slot_cells[find_step_slot(code_instruction)].put_null();
                 }
                 other_failure => return Err(other_failure),
             }
@@ -18472,7 +18459,7 @@ fn split_left_values(
         None
     };
     for (slot_index, variable_name) in script_program.variable_names.list_own_names() {
-        let left_value = core::mem::replace(&mut left_cells[slot_index], ScriptValue::NoValue);
+        let left_value = left_cells[slot_index].take_value();
         if !matches!(left_value, ScriptValue::NoValue)
             || given_slots.binary_search(&slot_index).is_ok()
         {
@@ -19296,10 +19283,9 @@ fn give_number_value(
         GivenNumber::NullValue => ScriptValue::NullValue,
         GivenNumber::BooleanValue(boolean_value) => ScriptValue::BooleanValue(boolean_value),
         GivenNumber::NumberValue(number_value) => create_number_value(number_value),
-        GivenNumber::ArgumentValue(argument_index) => core::mem::replace(
-            &mut argument_cells[argument_index as usize],
-            ScriptValue::NoValue,
-        ),
+        GivenNumber::ArgumentValue(argument_index) => {
+            argument_cells[argument_index as usize].take_value()
+        }
         GivenNumber::ElementValue(place_index) => match &argument_cells[0] {
             ScriptValue::ArrayItems(array_value) => array_value
                 .find_view()
@@ -19321,7 +19307,7 @@ fn give_number_value(
             argument_cell,
             ScriptValue::TextString(_) | ScriptValue::ArrayItems(_)
         ) {
-            *argument_cell = ScriptValue::NoValue;
+            argument_cell.put_unset();
         }
     }
     Ok(given_value)
@@ -19514,7 +19500,7 @@ fn write_digit_text(
     }
     match create_digit_text(digit_number, base_number) {
         Some(text_value) => {
-            *target_cell = ScriptValue::TextString(text_value);
+            target_cell.put_text(text_value);
             true
         }
         None => false,
@@ -19668,7 +19654,7 @@ fn join_other_parts(
     let mut target_value = if is_target_read {
         ScriptValue::NullValue
     } else {
-        core::mem::take(&mut slot_cells[target_slot as usize])
+        slot_cells[target_slot as usize].take_value()
     };
     let mut number_buffers =
         [const { core::mem::MaybeUninit::<[u8; 32]>::uninit() }; JOINED_PART_COUNT];
@@ -19719,7 +19705,7 @@ fn join_other_parts(
             joined_length,
         );
     if is_joined || !is_target_read {
-        slot_cells[target_slot as usize] = target_value;
+        slot_cells[target_slot as usize].write_over(target_value);
     }
     is_joined
 }
@@ -19737,7 +19723,7 @@ fn append_known_part(
     if matches!(target_cell, ScriptValue::TextString(target_text) if target_text.is_long_text())
         && part_operand.find_slot() != Some(target_slot)
     {
-        let mut target_value = core::mem::take(target_cell);
+        let mut target_value = target_cell.take_value();
         let part_value = match part_operand.find_slot() {
             Some(slot_index) => slot_cells.get(slot_index as usize),
             None => constant_values.get(part_operand.find_constant_index()),
@@ -19752,7 +19738,7 @@ fn append_known_part(
             ) => target_text.append_bytes(format_integer(whole_number, &mut [0; 20])),
             _ => false,
         };
-        slot_cells[target_slot as usize] = target_value;
+        slot_cells[target_slot as usize].write_over(target_value);
         if is_appended {
             return true;
         }
@@ -19803,7 +19789,7 @@ fn replace_with_packed(target_value: &mut ScriptValue, packed_text: PackedText) 
     let Some(text_value) = packed_text.create_text() else {
         return false;
     };
-    *target_value = ScriptValue::TextString(text_value);
+    target_value.put_text(text_value);
     true
 }
 
@@ -19814,7 +19800,7 @@ fn replace_with_gathered(target_value: &mut ScriptValue, joined_bytes: &[u8]) ->
     let Some(text_value) = TextValue::create_joined(joined_bytes, b"") else {
         return false;
     };
-    *target_value = ScriptValue::TextString(text_value);
+    target_value.put_text(text_value);
     true
 }
 
@@ -19925,7 +19911,7 @@ fn read_character_into(
     let Some(text_value) = TextValue::create_joined(&[text_byte], b"") else {
         return false;
     };
-    *target_value = ScriptValue::TextString(text_value);
+    target_value.put_text(text_value);
     true
 }
 
@@ -19986,7 +19972,7 @@ fn copy_constant_into(
     {
         return;
     }
-    *target_cell = copied_value.clone();
+    target_cell.put_copy(copied_value);
 }
 
 /// [`CodeInstruction::UnsetSlot`].
@@ -19998,7 +19984,7 @@ fn unset_slot_value(slot_cell: &mut ScriptValue, keeps_room: bool) {
     {
         return;
     }
-    *slot_cell = ScriptValue::NoValue;
+    slot_cell.put_unset();
 }
 
 /// `'<text>' . $number <operator> '<text>'`, with no string made; `None`
@@ -20053,7 +20039,7 @@ fn write_joined_text(
     let Some(text_value) = TextValue::create_from_parts(text_items, joined_length) else {
         return false;
     };
-    *target_value = ScriptValue::TextString(text_value);
+    target_value.put_text(text_value);
     true
 }
 
@@ -20256,7 +20242,7 @@ fn divide_over_text(
     divisor_number: u32,
     divisor_magic: u64,
 ) -> bool {
-    *target_cell = ScriptValue::NullValue;
+    target_cell.put_null();
     divide_into(target_cell, left_number, divisor_number, divisor_magic)
 }
 
@@ -22876,7 +22862,7 @@ fn convert_slot_value(
     let target_value = &mut slot_cells[target_slot as usize];
     match plain_conversion {
         PlainConversion::BecomesNumber(number_value) => {
-            *target_value = create_number_value(number_value);
+            target_value.write_over(create_number_value(number_value));
             true
         }
         PlainConversion::BecomesDigits(whole_number) => {

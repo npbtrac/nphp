@@ -2069,9 +2069,12 @@ unsafe fn find_count_place(
 
 /// Frees an array nothing uses any more, with all it held. The arrays
 /// inside it that nothing else uses wait in a chain (their `next_key`), so
-/// no depth of arrays takes the stack.
+/// no depth of arrays takes the stack. It never unwinds (`extern "C"`):
+/// where a value is written over an array, the new one would have to wait
+/// on the stack for that, written there in parts and read whole, which the
+/// processor is slow at.
 #[inline(never)]
-unsafe fn release_block(first_header: *mut ArrayHeader) {
+unsafe extern "C" fn release_block(first_header: *mut ArrayHeader) {
     // Safety: a block with no use left is ours, with its one value,
     // which is taken once.
     unsafe {
@@ -2087,7 +2090,10 @@ unsafe fn release_block(first_header: *mut ArrayHeader) {
             let item_address = array_view.find_items();
             let mut inner_header = core::ptr::null_mut();
             if (*item_address).is_block() {
-                match item_address.read().settle_reference().take_array() {
+                match ItemValue::take_from(item_address)
+                    .settle_reference()
+                    .take_array()
+                {
                     Ok(inner_array) if (*inner_array.header_address.as_ptr()).use_count == 1 => {
                         inner_header = inner_array.header_address.as_ptr();
                         core::mem::forget(inner_array);
@@ -2131,7 +2137,7 @@ unsafe fn release_block_chain(first_header: *mut ArrayHeader) {
                     continue;
                 }
                 // With the array of a reference only this one used.
-                let item_value = item_address.read().settle_reference();
+                let item_value = ItemValue::take_from(item_address).settle_reference();
                 match item_value.take_array() {
                     Ok(inner_array) => {
                         let inner_header = inner_array.header_address.as_ptr();
@@ -2292,7 +2298,7 @@ unsafe fn fill_kept_block(
             pointer_place: 0,
             next_key,
         });
-        kept_view.find_items().write(item_value);
+        item_value.write_new(kept_view.find_items());
         if is_table {
             // The index as a new table of this key has it.
             forget_last_miss();
@@ -2690,7 +2696,7 @@ impl ArrayValue {
             if let Some(added_item) = added_item
                 && written_count < room_count
             {
-                item_start.add(written_count as usize).write(added_item);
+                added_item.write_new(item_start.add(written_count as usize));
                 new_count += 1;
                 done_count = 2;
             }
@@ -2716,7 +2722,7 @@ impl ArrayValue {
             if (*array_header).room_count == 0 || !self.empty_list() {
                 return false;
             }
-            self.find_view().find_items().write(item_value);
+            item_value.write_new(self.find_view().find_items());
             (*array_header).used_count = 1;
             (*array_header).element_count = 1;
             (*array_header).next_key = 1;
@@ -2888,7 +2894,7 @@ impl ArrayValue {
             // The read that follows a write finds it at once.
             array_view.write_text_hint(ByteKey::create_key(key_text.find_bytes()), place_index);
             let item_address = array_view.find_items().add(place_index);
-            item_address.write(item_value);
+            item_value.write_new(item_address);
             *array_view.find_keys().add(place_index) = key_text.into_word();
             *array_view.find_hashes().add(place_index) = missed_key.key_hash;
             write_index_place(
@@ -3396,10 +3402,7 @@ impl ArrayValue {
                 // A list whose last elements were taken off may have another.
                 && (*array_header).next_key & NEXT_KEY_BITS == i64::from(used_count)
             {
-                self.find_view()
-                    .find_items()
-                    .add(used_count as usize)
-                    .write(item_value);
+                item_value.write_new(self.find_view().find_items().add(used_count as usize));
                 (*array_header).used_count = used_count + 1;
                 (*array_header).element_count += 1;
                 (*array_header).next_key = i64::from(used_count) + 1;
@@ -4415,7 +4418,7 @@ impl ArrayValue {
                     0
                 }
             };
-            array_view.find_items().add(place_index).write(item_value);
+            item_value.write_new(array_view.find_items().add(place_index));
             *array_view.find_keys().add(place_index) = key_number;
             *array_view.find_hashes().add(place_index) = key_hash;
             let room_count = (*array_header).room_count;
@@ -4480,7 +4483,7 @@ impl ArrayValue {
         unsafe {
             let new_header = new_array.header_address.as_ptr();
             let new_view = new_array.find_view();
-            new_view.find_items().write(item_value);
+            item_value.write_new(new_view.find_items());
             (*new_header).used_count = 1;
             (*new_header).element_count = 1;
             (*new_header).next_key = next_key;
@@ -4801,8 +4804,12 @@ impl ArrayValue {
                 for place_index in 0..old_header.used_count as usize {
                     let item_address = new_view.find_items().add(place_index);
                     if (*item_address).is_block() {
-                        item_address.write((*item_address).copy_item());
-                        has_reference |= (*item_address).is_reference();
+                        if (*item_address).is_reference() {
+                            item_address.write((*item_address).copy_item());
+                            has_reference |= (*item_address).is_reference();
+                        } else {
+                            (*item_address).count_use();
+                        }
                     }
                     if is_table
                         && *new_view.find_hashes().add(place_index) & TEXT_KEY_FLAG != 0
@@ -4837,8 +4844,12 @@ impl ArrayValue {
             for place_index in 0..used_count {
                 let item_address = item_start.add(place_index);
                 if (*item_address).is_block() {
-                    item_address.write((*item_address).copy_item());
-                    has_reference |= (*item_address).is_reference();
+                    if (*item_address).is_reference() {
+                        item_address.write((*item_address).copy_item());
+                        has_reference |= (*item_address).is_reference();
+                    } else {
+                        (*item_address).count_use();
+                    }
                 }
             }
             if is_table {

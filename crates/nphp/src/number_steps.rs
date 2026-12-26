@@ -1669,9 +1669,7 @@ fn refill_slot_array(
     let ScriptValue::ArrayItems(_) = kept_cell else {
         return false;
     };
-    let ScriptValue::ArrayItems(mut kept_array) =
-        core::mem::replace(kept_cell, ScriptValue::NoValue)
-    else {
+    let ScriptValue::ArrayItems(mut kept_array) = kept_cell.take_value() else {
         unreachable!("an array, as above");
     };
     let is_refilled = match kept_array.find_refilled_items(written_view) {
@@ -1712,7 +1710,7 @@ fn refill_slot_array(
                     {
                         core::mem::swap(filled_item, source_cell);
                     } else {
-                        *filled_item = core::mem::replace(source_cell, ScriptValue::NoValue);
+                        *filled_item = source_cell.take_value();
                     }
                 } else {
                     write_value_over(filled_item, source_cell);
@@ -1798,9 +1796,7 @@ fn write_changed_copy(
     let ScriptValue::ArrayItems(_) = kept_cell else {
         return false;
     };
-    let ScriptValue::ArrayItems(mut kept_array) =
-        core::mem::replace(kept_cell, ScriptValue::NoValue)
-    else {
+    let ScriptValue::ArrayItems(mut kept_array) = kept_cell.take_value() else {
         unreachable!("an array, as above");
     };
     let is_written = (|| {
@@ -1843,7 +1839,7 @@ fn write_changed_copy(
         }
         true
     })();
-    slot_cells[usize::from(kept_slot)] = ScriptValue::ArrayItems(kept_array);
+    slot_cells[usize::from(kept_slot)].put_array(kept_array);
     is_written
 }
 
@@ -3944,8 +3940,8 @@ fn start_slot_walk(slot_cells: &mut [ScriptValue], list_slot: u16, source_slot: 
     let Some([list_cell, place_cell]) = slot_cells.get_mut(list_index..list_index + 2) else {
         return false;
     };
-    *list_cell = ScriptValue::ArrayItems(walked_array);
-    *place_cell = ScriptValue::IntegerNumber(0);
+    list_cell.put_array(walked_array);
+    place_cell.put_whole(0);
     true
 }
 
@@ -5706,14 +5702,14 @@ fn add_number_path(
 #[cold]
 #[inline(never)]
 fn release_text(slot_cell: &mut ScriptValue) {
-    *slot_cell = ScriptValue::NoValue;
+    slot_cell.put_unset();
 }
 
 /// [`replace_value`] by a whole number, given as it is: a value put in
 /// memory in two parts is waited for where it is read as one.
 #[inline(never)]
 fn replace_with_whole(slot_cell: &mut ScriptValue, new_number: i64) {
-    *slot_cell = ScriptValue::IntegerNumber(new_number);
+    slot_cell.put_whole(new_number);
 }
 
 /// A whole number, or `true` and `false` as 1 and 0.
@@ -6045,7 +6041,7 @@ fn run_aside_step(
                 ScriptValue::IntegerNumber(integer_value) => integer_value == 0,
                 _ => return None,
             };
-            slot_cells[target_slot as usize] = ScriptValue::BooleanValue(is_false);
+            slot_cells[target_slot as usize].put_boolean(is_false);
             return Some(step_index + 1);
         }
         // `$target = $left === '<string>'`, and the other comparisons with
@@ -6326,7 +6322,7 @@ fn compute_aside(
         }
         _ => compute_floats(arithmetic_operator, &left_value, &right_value)?,
     };
-    slot_cells[target_slot as usize] = create_number_value(number_value);
+    slot_cells[target_slot as usize].write_over(create_number_value(number_value));
     Some(())
 }
 
@@ -6353,7 +6349,7 @@ fn take_cached(
     {
         return true;
     }
-    *target_cell = cached_value.clone();
+    target_cell.put_copy(cached_value);
     true
 }
 
@@ -6998,7 +6994,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                             && *variable_slot == walk_slots[0]
                             && let Some(list_cell) = slot_cells.get_mut(usize::from(walk_slots[0]))
                         {
-                            *list_cell = ScriptValue::NoValue;
+                            list_cell.put_unset();
                             step_index += 1;
                         }
                         go_on!();
@@ -8296,7 +8292,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     if let Some(own_cell) = slot_cells.get_mut(usize::from(own_slot))
                         && !matches!(own_cell, ScriptValue::NoValue)
                     {
-                        *own_cell = ScriptValue::NoValue;
+                        own_cell.put_unset();
                     }
                     step_index += 3;
                 } else {
@@ -9232,9 +9228,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 else {
                     break;
                 };
-                let ScriptValue::ArrayItems(array_value) =
-                    core::mem::replace(source_cell, ScriptValue::NoValue)
-                else {
+                let ScriptValue::ArrayItems(array_value) = source_cell.take_value() else {
                     break;
                 };
                 write_whole!(target_slot, array_value.find_view().count_elements() as i64);

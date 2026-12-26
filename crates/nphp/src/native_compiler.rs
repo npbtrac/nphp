@@ -1340,6 +1340,7 @@ pub fn compile_native_program(
         code_assembler,
         constant_bytes: Vec::new(),
         script_program,
+        makes_references: bytecode_program.makes_references(),
         slot_base: SLOTS_FIELD,
         frame_variable_count: 0,
         variable_names: &script_program.variable_names,
@@ -1780,6 +1781,10 @@ struct NativeCompiler<'program> {
     /// Texts and messages, after the code in the file.
     constant_bytes: Vec<u8>,
     script_program: &'program ScriptProgram,
+    /// Whether an element may be a reference: with none made
+    /// ([`BytecodeProgram::makes_references`]), the quick ways to read an
+    /// array don't ask.
+    makes_references: bool,
     /// Where the slots of the block being written are:
     /// [`SLOTS_FIELD`] for the script's own, [`FRAME_OFFSET_FLAG`] for a
     /// function's frame.

@@ -31,7 +31,7 @@ impl ScriptInterpreter<'_> {
         {
             Some(first_number) => {
                 self.write_slot(plain_slot, first_number);
-                self.write_slot(list_slot, ScriptValue::IntegerNumber(0));
+                self.write_integer(list_slot, 0);
                 let instruction_items =
                     &self.bytecode_program.block_items[self.running_block].instruction_items;
                 if let Some(whole_body) =
@@ -307,10 +307,10 @@ impl WholeBody {
             if let WholeSource::ReadSlot(slot_index) | WholeSource::MadeSlot(slot_index) =
                 whole_source
             {
-                slot_cells[slot_index as usize] = ScriptValue::IntegerNumber(whole_value);
+                slot_cells[slot_index as usize].put_whole(whole_value);
             }
         }
-        slot_cells[list_slot as usize] = ScriptValue::IntegerNumber(turned_count as i64);
+        slot_cells[list_slot as usize].put_whole(turned_count as i64);
     }
 
     /// Whether the step adds the same number to a variable in each turn,

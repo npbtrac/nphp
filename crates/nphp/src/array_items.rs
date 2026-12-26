@@ -173,6 +173,7 @@ impl ScriptValue {
         Some(self)
     }
 
+    #[inline(always)]
     pub fn view_reference(&self) -> Option<&ReferenceValue> {
         match self {
             ScriptValue::SharedValue(shared_value) => Some(shared_value),
@@ -227,19 +228,6 @@ impl ScriptValue {
             NumberValue::IntegerNumber(integer_value) => ScriptValue::IntegerNumber(integer_value),
             NumberValue::FloatNumber(float_value) => ScriptValue::FloatNumber(float_value),
         }
-    }
-
-    /// Takes another value's place; a whole number over another at once.
-    #[inline(always)]
-    pub fn write_over(&mut self, new_value: ScriptValue) {
-        if let (ScriptValue::IntegerNumber(held_number), ScriptValue::IntegerNumber(new_number)) =
-            (&mut *self, &new_value)
-        {
-            *held_number = *new_number;
-            return;
-        }
-        let old_value = core::mem::replace(self, new_value);
-        drop(old_value);
     }
 
     pub fn create_boolean(boolean_value: bool) -> ScriptValue {
@@ -310,6 +298,14 @@ pub fn take_item(item_value: ItemValue) -> Option<ScriptValue> {
 #[inline(always)]
 pub fn read_item(item_value: &ItemValue) -> Option<ScriptValue> {
     Some(item_value.clone())
+}
+
+/// Puts a copy of an array's element in a slot; `false`, with nothing
+/// done, past a memory limit.
+#[inline(always)]
+pub fn put_item(slot_cell: &mut ScriptValue, item_value: &ItemValue) -> bool {
+    slot_cell.put_copy(item_value);
+    true
 }
 
 /// The key a string of the interpreter's is.

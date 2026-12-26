@@ -1287,6 +1287,24 @@ pub struct BytecodeProgram {
 }
 
 impl BytecodeProgram {
+    /// Whether one of its steps makes a reference (`&`): an element of an
+    /// array can be one only then.
+    #[allow(dead_code)]
+    pub(crate) fn makes_references(&self) -> bool {
+        self.block_items.iter().any(|code_block| {
+            code_block.instruction_items.iter().any(|instruction| {
+                matches!(
+                    instruction,
+                    CodeInstruction::ShareSlot { .. }
+                        | CodeInstruction::ShareSpread { .. }
+                        | CodeInstruction::BindResult { .. }
+                        | CodeInstruction::StartSharedWalk { .. }
+                ) || matches!(instruction, CodeInstruction::ChangePath { path_action, .. }
+                    if path_action.is_sharing())
+            })
+        })
+    }
+
     /// Whether it is `other_program` but for the steps of its blocks.
     pub(crate) fn is_same_beside_steps(&self, other_program: &BytecodeProgram) -> bool {
         self.block_items.len() == other_program.block_items.len()

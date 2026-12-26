@@ -200,35 +200,28 @@ impl ReferenceValue {
 
 /// An array's element that may be a reference.
 impl ItemValue {
-    /// The element's value: that of its reference, when it is one.
+    /// The element's value: that of its reference, when it is one. No call,
+    /// and nothing that could unwind, as many places have a value at hand
+    /// then: it would wait on the stack (see the `Clone` of a reference).
     #[inline(always)]
     pub fn see_through(&self) -> &ItemValue {
-        if !self.is_reference() {
-            return self;
+        match self.view_reference() {
+            Some(shared_value) => shared_value.find_value(),
+            None => self,
         }
-        // Safety: the reference is live as long as the element is.
-        unsafe { &*self.find_held_address() }
     }
 
     /// [`Self::see_through`], to change where it is.
     #[inline(always)]
     pub fn see_through_mut(&mut self) -> &mut ItemValue {
-        if !self.is_reference() {
-            return self;
-        }
+        let held_address = match self.view_reference() {
+            // Safety: only an address is taken.
+            Some(shared_value) => unsafe { shared_value.find_value_mut() as *mut ItemValue },
+            None => return self,
+        };
         // Safety: the reference is live as long as the element is, and the
         // element is the caller's to change.
-        unsafe { &mut *self.find_held_address() }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn find_held_address(&self) -> *mut ItemValue {
-        match self.view_reference() {
-            // Safety: only an address is taken.
-            Some(shared_value) => unsafe { shared_value.find_value_mut() },
-            None => unreachable!("it is a reference"),
-        }
+        unsafe { &mut *held_address }
     }
 
     /// The element as a copy of its array has it: a reference only one
@@ -274,47 +267,59 @@ impl ItemValue {
     }
 }
 
-// Apart, both: a value of any kind is copied and let go of in many
-// places, and few are references.
+// What both do is apart: a value of any kind is copied and let go of in
+// many places, and few are references. Those places give the block in a
+// register, not the address of the value, and the calls never unwind (`extern
+// "C"`): a value would wait on the stack for either, written there in parts
+// and read whole, which the processor is slow at.
 impl Clone for ReferenceValue {
-    #[cold]
-    #[inline(never)]
+    #[inline(always)]
     fn clone(&self) -> ReferenceValue {
-        // Safety: the block is live. The count can't pass its limit: that
-        // takes more places than a script's memory has room for.
-        unsafe { (*self.0.as_ptr()).use_count += 1 };
+        // Safety: the block is live, and the copy is the use counted.
+        unsafe { count_use(self.0) };
         ReferenceValue(self.0)
     }
 }
 
 impl Drop for ReferenceValue {
-    #[cold]
-    #[inline(never)]
+    #[inline(always)]
     fn drop(&mut self) {
-        // Safety: the block is live until its last use ends.
-        unsafe {
-            let use_count = &raw mut (*self.0.as_ptr()).use_count;
-            *use_count -= 1;
-            if *use_count == 0 {
-                release_reference(self.0.as_ptr());
-            }
-        }
+        // Safety: the block is live until its last use ends, and this one
+        // ends here.
+        unsafe { end_use(self.0) };
     }
 }
 
-/// Frees a reference nothing uses, then lets go of its value.
+/// One use more of a reference.
 ///
 /// # Safety
-/// The block has no use left, and is freed once.
+/// The block is live.
+#[cold]
 #[inline(never)]
-unsafe fn release_reference(block_address: *mut ReferenceBlock) {
-    // Safety: the caller's promise.
-    let held_value = unsafe {
-        let held_value = core::ptr::read(&raw const (*block_address).held_value);
-        release_bytes(block_address as *mut u8, REFERENCE_SIZE);
-        held_value
-    };
-    drop(held_value);
+unsafe extern "C" fn count_use(block_address: NonNull<ReferenceBlock>) {
+    // Safety: the caller's promise. The count can't pass its limit: that
+    // takes more places than a script's memory has room for.
+    unsafe { (*block_address.as_ptr()).use_count += 1 };
+}
+
+/// One use less of a reference: with the last, it is freed, then its value
+/// is let go of.
+///
+/// # Safety
+/// The block is live, and the use is the caller's to end.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn end_use(block_address: NonNull<ReferenceBlock>) {
+    let block_address = block_address.as_ptr();
+    // Safety: the caller's promise; a block with no use left is freed once.
+    unsafe {
+        (*block_address).use_count -= 1;
+        if (*block_address).use_count == 0 {
+            let held_value = core::ptr::read(&raw const (*block_address).held_value);
+            release_bytes(block_address as *mut u8, REFERENCE_SIZE);
+            drop(held_value);
+        }
+    }
 }
 
 impl core::fmt::Debug for ReferenceValue {

@@ -1255,6 +1255,8 @@ impl NativeCompiler<'_> {
         assembler.emit_store_memory(find_cell_field(slot_base, value_slot), RAX_REGISTER);
         assembler.emit_store_memory(find_tag_field(slot_base, value_slot), RCX_REGISTER);
         if key_slot != NO_RESULT_SLOT {
+            let makes_references = self.makes_references;
+            let assembler = &mut self.code_assembler;
             let table_label = assembler.create_label();
             assembler.emit_load_memory(RAX_REGISTER, list_field);
             emit_form_compare(assembler);
@@ -1265,16 +1267,18 @@ impl NativeCompiler<'_> {
             assembler.emit_bytes(&[0x48, 0xFF, 0xC8]); // dec rax
             assembler.begin_cold_code();
             assembler.place_label(table_label);
-            // A list with references.
-            const _: () = assert!(LIST_FORM | SHARED_FORM == 0x80);
-            assembler.emit_base_operation(
-                CONSTANT_BYTE,
-                COMPARE_NUMBER,
-                RAX_REGISTER,
-                BLOCK_FORM_OFFSET as u8,
-            );
-            assembler.emit_bytes(&[SHARED_FORM]);
-            assembler.emit_jump_if(EQUAL_CONDITION, list_label);
+            if makes_references {
+                // A list with references.
+                const _: () = assert!(LIST_FORM | SHARED_FORM == 0x80);
+                assembler.emit_base_operation(
+                    CONSTANT_BYTE,
+                    COMPARE_NUMBER,
+                    RAX_REGISTER,
+                    BLOCK_FORM_OFFSET as u8,
+                );
+                assembler.emit_bytes(&[SHARED_FORM]);
+                assembler.emit_jump_if(EQUAL_CONDITION, list_label);
+            }
             let key_labels = TableKeyLabels {
                 number_label: assembler.create_label(),
                 block_label: assembler.create_label(),
@@ -1521,6 +1525,7 @@ impl NativeCompiler<'_> {
     ) {
         let found_label = self.code_assembler.create_label();
         let table_label = self.code_assembler.create_label();
+        let makes_references = self.makes_references;
         match item_key {
             ItemKey::WrittenText(cell_offset) => {
                 self.emit_hinted_search(cell_offset, (found_label, missing_label), is_opening);
@@ -1542,7 +1547,7 @@ impl NativeCompiler<'_> {
                 assembler.begin_cold_code();
                 assembler.place_label(table_label);
                 assembler.emit_load_constant(RSI_REGISTER, key_number);
-                emit_hint_search(assembler, Some(key_number), found_label);
+                emit_hint_search(assembler, Some(key_number), found_label, makes_references);
                 if is_opening {
                     assembler.emit_jump(missing_label);
                 }
@@ -1576,7 +1581,7 @@ impl NativeCompiler<'_> {
                 assembler.emit_bytes(&[0x48, 0x8D, 0x54, 0x30, ARRAY_HEADER_SIZE as u8]); // lea rdx, [rax+rsi+32]
                 assembler.begin_cold_code();
                 assembler.place_label(table_label);
-                emit_hint_search(assembler, None, found_label);
+                emit_hint_search(assembler, None, found_label, makes_references);
                 if is_opening {
                     assembler.emit_jump(missing_label);
                 }
@@ -1623,13 +1628,16 @@ impl NativeCompiler<'_> {
         let search_label = self.code_assembler.create_label();
         let text_offset = self.find_payload_offset(cell_offset);
         let packed_word = self.find_packed_key(text_offset);
+        let makes_references = self.makes_references;
         let assembler = &mut self.code_assembler;
         assembler.emit_load_address(RSI_REGISTER, text_offset);
         emit_form_compare(assembler);
         assembler.emit_jump_if(EQUAL_CONDITION, missing_label);
         // The runtime looks through the elements that are references.
         const _: () = assert!(LIST_FORM == 0 && SHARED_FORM == 0x80);
-        assembler.emit_jump_if(SIGN_CONDITION, search_label);
+        if makes_references {
+            assembler.emit_jump_if(SIGN_CONDITION, search_label);
+        }
         if packed_word != 0 {
             // What a table keeps for a short key: its bytes.
             assembler.emit_load_constant(RSI_REGISTER, packed_word as i64);
@@ -2394,13 +2402,20 @@ fn emit_block_use(
 /// searches write); the code goes on here otherwise, with rax and rsi as
 /// they were. rcx and rdi are used. A key written in the script is
 /// `known_key` too.
-fn emit_hint_search(assembler: &mut CodeAssembler, known_key: Option<i64>, found_label: CodeLabel) {
+fn emit_hint_search(
+    assembler: &mut CodeAssembler,
+    known_key: Option<i64>,
+    found_label: CodeLabel,
+    makes_references: bool,
+) {
     const _: () = assert!(NUMBER_HINT_COUNT == 2048);
     let other_label = assembler.create_label();
     // An array with references, which may be a list, is looked in by the
     // runtime.
-    emit_form_compare(assembler);
-    assembler.emit_jump_if(SIGN_CONDITION, other_label);
+    if makes_references {
+        emit_form_compare(assembler);
+        assembler.emit_jump_if(SIGN_CONDITION, other_label);
+    }
     // A table that uses more places than the kept places are looked at
     // for (`MOST_HINTED_PLACES`) is searched by the runtime.
     // cmp dword [rax+disp8], imm32

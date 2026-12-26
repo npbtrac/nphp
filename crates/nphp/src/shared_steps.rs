@@ -120,7 +120,7 @@ impl ScriptInterpreter<'_> {
                     // Safety: the slot is the loop's, which ends once.
                     unsafe { crate::walk_records::end_walk(record_address as u64) };
                 }
-                self.write_slot(list_slot, ScriptValue::NoValue);
+                self.write_unset(list_slot);
                 Ok(())
             }
             _ => unreachable!("a step of another kind"),
@@ -196,7 +196,7 @@ impl ScriptInterpreter<'_> {
         let shared_value = match source_cell {
             ScriptValue::SharedValue(shared_value) => shared_value.clone(),
             _ => {
-                let held_value = match core::mem::take(source_cell) {
+                let held_value = match source_cell.take_value() {
                     ScriptValue::NoValue => ScriptValue::NullValue,
                     held_value => held_value,
                 };
@@ -230,10 +230,7 @@ impl ScriptInterpreter<'_> {
             }
             let record_address =
                 crate::walk_records::start_walk().ok_or_else(create_text_failure)?;
-            self.write_slot(
-                list_slot + 1,
-                ScriptValue::IntegerNumber(record_address as i64),
-            );
+            self.write_integer(list_slot + 1, record_address as i64);
             return Ok(());
         }
         let walked_value = match self.take_slot(list_slot) {
@@ -253,10 +250,7 @@ impl ScriptInterpreter<'_> {
         };
         let record_address = crate::walk_records::start_walk().ok_or_else(create_text_failure)?;
         self.write_slot(list_slot, ScriptValue::SharedValue(walked_value));
-        self.write_slot(
-            list_slot + 1,
-            ScriptValue::IntegerNumber(record_address as i64),
-        );
+        self.write_integer(list_slot + 1, record_address as i64);
         self.check_messages()
     }
 
@@ -287,7 +281,7 @@ impl ScriptInterpreter<'_> {
                     warning_items.push(warning_text);
                 })
                 .ok_or_else(create_text_failure)?;
-            self.write_slot(array_slot, ScriptValue::ArrayItems(value_array));
+            self.write_array(array_slot, value_array);
             for warning_text in warning_items {
                 self.add_message(E_WARNING, warning_text);
             }

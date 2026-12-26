@@ -43,6 +43,16 @@ pub fn take_item(item_value: ItemValue) -> Option<ScriptValue> {
     }
 }
 
+/// Puts an array's value in a slot of the interpreter's; `false`, with
+/// nothing done, past a memory limit.
+pub fn put_item(slot_cell: &mut ScriptValue, item_value: &ItemValue) -> bool {
+    let Some(new_value) = read_item(item_value) else {
+        return false;
+    };
+    slot_cell.write_over(new_value);
+    true
+}
+
 /// An array's value as the interpreter's own; `None` past a memory limit.
 pub fn read_item(item_value: &ItemValue) -> Option<ScriptValue> {
     if item_value.is_unset() {
