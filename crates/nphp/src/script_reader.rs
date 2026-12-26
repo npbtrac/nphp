@@ -5092,17 +5092,24 @@ impl<'reader> FileParser<'reader> {
     /// compiled program runs in.
     fn create_function_text(&self, line_number: u32) -> ScriptExpression {
         let function_name = self.running_function.as_deref().unwrap_or_default();
-        let path_offset = function_name
-            .find(self.canonical_path)
-            .filter(|_| function_name.starts_with("{closure:"))
-            .filter(|_| !self.program_reader.fixes_place_paths);
+        let path_length = self.canonical_path.len();
+        let path_offset = (path_length != 0
+            && function_name.starts_with("{closure:")
+            && !self.program_reader.fixes_place_paths)
+            .then(|| {
+                function_name
+                    .as_bytes()
+                    .windows(path_length)
+                    .position(|part_bytes| part_bytes == self.canonical_path.as_bytes())
+            })
+            .flatten();
         let Some(path_offset) = path_offset else {
             return create_text_constant(function_name);
         };
-        let (name_head, path_rest) = function_name.split_at(path_offset);
+        let name_head = &function_name[..path_offset];
         let path_text = ScriptExpression::PlacePath {
             place_text: self.canonical_path.to_string(),
-            added_bytes: path_rest[self.canonical_path.len()..].as_bytes().to_vec(),
+            added_bytes: function_name.as_bytes()[path_offset + path_length..].to_vec(),
         };
         join_place_text(create_text_constant(name_head), path_text, line_number)
     }
@@ -5278,7 +5285,9 @@ impl<'reader> FileParser<'reader> {
                 if let Ok(function_name) = core::str::from_utf8(name_bytes)
                     && find_function_name(function_name).is_none()
                     && !WordKind::find_kind(function_name).is_own_call()
-                    && !function_name.contains(['\\', ':']) =>
+                    && !function_name
+                        .bytes()
+                        .any(|name_byte| matches!(name_byte, b'\\' | b':')) =>
             {
                 self.create_function_call(function_name, argument_list)
             }

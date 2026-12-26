@@ -422,33 +422,6 @@ fn refuse_before_running() {
             ),
         ),
         (
-            "callable",
-            "<?php function add_two($a) {}\nadd_two(...$b, );\nadd_two(...);",
-            (
-                FAILURE_EXIT_CODE,
-                "",
-                "nphp: not supported: a function as a value (\"...\") in main.php on line 3\n",
-            ),
-        ),
-        (
-            "closure",
-            "<?php $add_two = function ($a) {};",
-            (
-                FAILURE_EXIT_CODE,
-                "",
-                "nphp: not supported: a function without a name in main.php on line 1\n",
-            ),
-        ),
-        (
-            "arrow",
-            "<?php $add_two = fn ($a) => $a;",
-            (
-                FAILURE_EXIT_CODE,
-                "",
-                "nphp: not supported: a function without a name in main.php on line 1\n",
-            ),
-        ),
-        (
             "keyword-name",
             "<?php function echo() {}",
             (

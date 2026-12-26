@@ -761,7 +761,7 @@ fn refuse_like_interpreter_mode() {
     let test_folder = create_test_folder("refuse");
     std::fs::write(
         test_folder.join("main.php"),
-        "<?php\n$a = 1;\necho $a |> 1;",
+        "<?php\n$a = 1;\necho $a |= new B;",
     )
     .expect("test file");
     let interpreter_output = run_nphp_in(&test_folder, &["main.php"]);
@@ -770,7 +770,7 @@ fn refuse_like_interpreter_mode() {
     assert_eq!(compile_output.stderr, interpreter_output.stderr);
     assert_eq!(
         String::from_utf8_lossy(&compile_output.stderr),
-        "nphp: not supported: the operator \"|>\" in main.php on line 3\n"
+        "nphp: not supported: the keyword \"new\" in main.php on line 3\n"
     );
     assert!(!test_folder.join("main").exists());
     // References to what a call gives and to variables found by their
@@ -791,7 +791,6 @@ fn refuse_like_interpreter_mode() {
         ),
         ("<?php $a = new Foo();", "the keyword \"new\""),
         ("<?php class A {}", "the keyword \"class\""),
-        ("<?php $f = function () {};", "a function without a name"),
         ("<?php $a = 1; echo $a->b;", "the operator \"->\""),
         ("<?php A::b();", "the name \"A\""),
         ("<?php echo PHP_VERSION;", "the constant PHP_VERSION"),

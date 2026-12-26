@@ -2105,11 +2105,11 @@ impl CompiledValue {
 #[derive(Debug, Clone, Copy)]
 enum KnownPlace {
     /// One of the script's own, by its slot there (`$GLOBALS['name']`).
-    GlobalSlot(u32),
+    ScriptGlobal(u32),
     /// One that has a value, and may have a reference (`global`, `static`).
-    LinkedSlot(u32),
+    LinkedVariable(u32),
     /// One of the frame's that is used with `&`.
-    SharedSlot(u32),
+    OwnShared(u32),
 }
 
 struct BlockCompiler {
@@ -7780,49 +7780,38 @@ impl BlockCompiler {
     }
 
     /// Whether working out these values may change the variable that holds
-    /// the function to call: at the top of a file, an error handler may,
-    /// for any value that isn't written out.
+    /// the function to call: at the top of a file, an error handler may.
     fn is_name_changing(&self, argument_items: &[ScriptExpression]) -> bool {
-        argument_items.iter().any(|argument_value| {
-            is_changing_variables(argument_value)
-                || self.current_frame_index == 0
-                    && !matches!(argument_value, ScriptExpression::ConstantValue(_))
-        })
+        if self.current_frame_index == 0 {
+            return !argument_items.is_empty();
+        }
+        argument_items.iter().any(is_changing_variables)
     }
 
-    /// The value a call finds its function by. A closure is kept until the
-    /// call: a value the call works out may give its variable another.
+    /// The value a call finds its function by.
     fn compile_called_value(
         &mut self,
         name_value: &ScriptExpression,
         argument_items: &[ScriptExpression],
     ) -> CompiledValue {
         let name_compiled = self.compile_value(name_value);
-        let ValueOperand::SlotValue(name_slot) = name_compiled.value_operand else {
-            return name_compiled;
-        };
-        if !self.has_closures
-            || name_slot >= self.variable_count
-            || !self.is_name_changing(argument_items)
-        {
-            return name_compiled;
+        if self.is_name_changing(argument_items) {
+            self.keep_called_value(name_compiled)
+        } else {
+            name_compiled
         }
-        match name_compiled.read_line {
-            0 => {
-                let kept_slot = self.allocate_temporary();
-                self.emit_instruction(
-                    CodeInstruction::CopyValue {
-                        target_slot: kept_slot,
-                        source_operand: name_compiled.value_operand,
-                    },
-                    InstructionPlace::default(),
-                );
-                CompiledValue {
-                    value_operand: ValueOperand::SlotValue(kept_slot),
-                    read_line: 0,
-                }
+    }
+
+    /// Keeps the closure a variable holds until its call: a value the call
+    /// works out may give the variable another.
+    fn keep_called_value(&mut self, name_compiled: CompiledValue) -> CompiledValue {
+        match name_compiled.value_operand {
+            ValueOperand::SlotValue(name_slot)
+                if self.has_closures && name_slot < self.variable_count =>
+            {
+                self.copy_read_value(name_compiled, name_compiled.read_line)
             }
-            read_line => self.copy_read_value(name_compiled, read_line),
+            _ => name_compiled,
         }
     }
 
@@ -8262,18 +8251,18 @@ impl BlockCompiler {
         };
         let (inner_name, known_place) = self.global_name_items[name_index];
         let known_slot = match known_place {
-            Some(KnownPlace::SharedSlot(variable_slot)) => {
+            Some(KnownPlace::OwnShared(variable_slot)) => {
                 return (
                     create_shared_step(code_instruction, variable_slot),
                     instruction_place,
                 );
             }
-            Some(KnownPlace::GlobalSlot(global_slot) | KnownPlace::LinkedSlot(global_slot)) => {
-                Some(global_slot)
-            }
+            Some(
+                KnownPlace::ScriptGlobal(global_slot) | KnownPlace::LinkedVariable(global_slot),
+            ) => Some(global_slot),
             None => None,
         };
-        let is_linked = matches!(known_place, Some(KnownPlace::LinkedSlot(_)));
+        let is_linked = matches!(known_place, Some(KnownPlace::LinkedVariable(_)));
         let is_script_frame = self.current_frame_index == 0 && !self.is_arriving_code;
         if known_slot.is_none() {
             instruction_place.operand_lines[0] = inner_name.read_line;
@@ -8360,7 +8349,7 @@ impl BlockCompiler {
             },
             None => self.compile_value(name_value),
         };
-        self.push_known_name(inner_name, known_slot.map(KnownPlace::GlobalSlot))
+        self.push_known_name(inner_name, known_slot.map(KnownPlace::ScriptGlobal))
     }
 
     /// The operand for a name [`Self::create_global_step`] looks up.
@@ -12705,14 +12694,16 @@ impl BlockCompiler {
                     value_operand: ValueOperand::ConstantValue(0),
                     read_line: 0,
                 },
-                Some(KnownPlace::LinkedSlot(self.find_linked_slot(*linked_place))),
+                Some(KnownPlace::LinkedVariable(
+                    self.find_linked_slot(*linked_place),
+                )),
             ),
             ScriptExpression::SharedName { variable_slot } => self.push_known_name(
                 CompiledValue {
                     value_operand: ValueOperand::ConstantValue(0),
                     read_line: 0,
                 },
-                Some(KnownPlace::SharedSlot(*variable_slot as u32)),
+                Some(KnownPlace::OwnShared(*variable_slot as u32)),
             ),
             ScriptExpression::AssignReference {
                 assign_target,
@@ -14277,7 +14268,7 @@ impl BlockCompiler {
     fn find_shared_container(&self, name_operand: Option<ValueOperand>) -> Option<u32> {
         let name_index = find_global_name(name_operand?)?;
         match self.global_name_items[name_index].1 {
-            Some(KnownPlace::SharedSlot(variable_slot)) => Some(variable_slot),
+            Some(KnownPlace::OwnShared(variable_slot)) => Some(variable_slot),
             _ => None,
         }
     }

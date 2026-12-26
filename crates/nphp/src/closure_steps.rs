@@ -235,16 +235,14 @@ impl ScriptInterpreter<'_> {
         let mut shared_world = self.shared_world.borrow_mut();
         let program_mark = shared_world.mark_closure_name(&closure_name);
         let declared_order = shared_world.eval_function_map.len() as u32;
-        if !shared_world.eval_function_map.contains_key(&closure_name) {
-            shared_world.eval_function_map.insert(
-                closure_name,
-                EvalFunction {
-                    prepared_program: Rc::clone(arrived_program),
-                    function_index,
-                    declared_order,
-                },
-            );
-        }
+        shared_world
+            .eval_function_map
+            .entry(closure_name)
+            .or_insert_with(|| EvalFunction {
+                prepared_program: Rc::clone(arrived_program),
+                function_index,
+                declared_order,
+            });
         program_mark
     }
 

@@ -123,7 +123,9 @@ use crate::value_types::{
 
 #[path = "closure_steps.rs"]
 mod closure_steps;
-pub(crate) use closure_steps::{is_hidden_name, read_number_name};
+pub(crate) use closure_steps::is_hidden_name;
+#[cfg(nphp_runtime)]
+pub(crate) use closure_steps::read_number_name;
 #[path = "direct_calls.rs"]
 mod direct_calls;
 

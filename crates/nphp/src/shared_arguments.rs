@@ -496,6 +496,10 @@ fn share_found_values(
         // The function it calls gets values, with a warning for each.
         let calls_other = match argument_items.first() {
             Some(ScriptExpression::ConstantValue(ScriptConstant::NullValue)) => true,
+            Some(ScriptExpression::CreateClosure(closure_creation)) => !sharing_calls
+                .sharing_functions
+                .iter()
+                .any(|&(function_index, ..)| function_index == closure_creation.function_index),
             Some(callback_value) => find_written_name(callback_value).is_some_and(|name_bytes| {
                 !sharing_calls
                     .sharing_functions

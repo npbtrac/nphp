@@ -181,16 +181,19 @@ impl ReferenceValue {
 }
 
 impl ReferenceValue {
-    /// The use of a reference a compiled program's cell has.
+    /// The use of a reference a compiled program's cell has (only compiled
+    /// programs need the two).
     ///
     /// # Safety
     /// The address is a live reference's, of [`Self::into_address`]; the
     /// use is the caller's to give.
+    #[allow(dead_code)]
     pub unsafe fn from_address(block_address: u64) -> ReferenceValue {
         // Safety: the caller's promise.
         ReferenceValue(unsafe { NonNull::new_unchecked(block_address as *mut ReferenceBlock) })
     }
 
+    #[allow(dead_code)]
     pub fn into_address(self) -> u64 {
         let block_address = self.0.as_ptr() as u64;
         core::mem::forget(self);
