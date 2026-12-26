@@ -35,7 +35,16 @@ pub enum PathAction {
     /// `next(...)` and the others that move an array's own pointer: the
     /// result is the element it is at then.
     MovePointer(PointerUse),
+    /// `&$list[...]`: the result is a use of the reference the element is
+    /// made (`null` when there is none).
+    TakeReference,
+    /// `$list[...] = &<other>`: the value is a reference.
+    StoreReference,
 }
+
+/// The number of [`PathAction::TakeReference`], and of
+/// [`PathAction::StoreReference`].
+const REFERENCE_NUMBERS: [u8; 2] = [3, 63];
 
 /// The number of `next` among the actions, after those of the operators.
 const FIRST_POINTER_NUMBER: u8 = 64;
@@ -48,6 +57,8 @@ impl PathAction {
             PathAction::StoreValue => 0,
             PathAction::JoinText => 1,
             PathAction::RemoveItem => 2,
+            PathAction::TakeReference => REFERENCE_NUMBERS[0],
+            PathAction::StoreReference => REFERENCE_NUMBERS[1],
             PathAction::StepValue {
                 step_direction,
                 gives_old,
@@ -63,6 +74,8 @@ impl PathAction {
         match action_number {
             1 => PathAction::JoinText,
             2 => PathAction::RemoveItem,
+            _ if action_number == REFERENCE_NUMBERS[0] => PathAction::TakeReference,
+            _ if action_number == REFERENCE_NUMBERS[1] => PathAction::StoreReference,
             4..=7 => PathAction::StepValue {
                 step_direction: if action_number & 2 == 0 {
                     StepDirection::StepUp
@@ -83,7 +96,9 @@ impl PathAction {
     fn find_refusal(self) -> OffsetRefusal {
         match self {
             PathAction::StepValue { .. } => OffsetRefusal::StepOffset,
-            PathAction::MovePointer(_) => OffsetRefusal::ReferenceOffset,
+            PathAction::MovePointer(_) | PathAction::TakeReference | PathAction::StoreReference => {
+                OffsetRefusal::ReferenceOffset
+            }
             _ => OffsetRefusal::CombineOffset,
         }
     }
@@ -91,7 +106,19 @@ impl PathAction {
     /// Whether the value there is read before it is written, so that a key
     /// that isn't there warns.
     fn is_reading(self) -> bool {
-        !matches!(self, PathAction::StoreValue | PathAction::MovePointer(_))
+        !matches!(
+            self,
+            PathAction::StoreValue
+                | PathAction::MovePointer(_)
+                | PathAction::TakeReference
+                | PathAction::StoreReference
+        )
+    }
+
+    /// Whether it is the element itself that it is about, not its value.
+    #[inline(always)]
+    pub fn is_sharing(self) -> bool {
+        matches!(self, PathAction::TakeReference | PathAction::StoreReference)
     }
 }
 
@@ -226,7 +253,9 @@ pub fn change_path<'value, Reader: PathReader<'value>>(
     if path_action == PathAction::RemoveItem {
         return remove_at_path(root_item, key_count, path_reader);
     }
-    let mut current_item = root_item;
+    // A variable used with `&` is changed where its value is: the path may
+    // come back to it (`$a[0] = &$a; $a[0][0][1] = 2;`).
+    let mut current_item = root_item.see_through_mut();
     for key_index in 0..key_count {
         let is_last = key_index + 1 == key_count;
         if let ValueView::TextBytes(text_bytes) = current_item.view_value() {
@@ -271,6 +300,12 @@ pub fn change_path<'value, Reader: PathReader<'value>>(
                     .append_item(stored_item)
                     .map_err(|array_failure| path_reader.fail_operation(array_failure.into()));
             }
+            if is_last && path_action.is_sharing() {
+                let item_place = current_array
+                    .open_next_place()
+                    .map_err(|array_failure| path_reader.fail_operation(array_failure.into()))?;
+                return share_element((current_array, item_place), path_action, path_reader);
+            }
             current_item = current_array
                 .open_next_item()
                 .map_err(|array_failure| path_reader.fail_operation(array_failure.into()))?;
@@ -305,9 +340,39 @@ pub fn change_path<'value, Reader: PathReader<'value>>(
                     .map_err(|array_failure| path_reader.fail_operation(array_failure.into()))?
             }
         };
+        if is_last && path_action.is_sharing() {
+            return share_element((current_array, item_place), path_action, path_reader);
+        }
         current_item = current_array.find_place_mut(item_place);
     }
     change_item(current_item, path_action, path_reader)
+}
+
+/// Makes an element of an array of the caller's own a reference and gives
+/// one use of it, or puts the reference that is written there.
+#[cold]
+#[inline(never)]
+fn share_element<'value, Reader: PathReader<'value>>(
+    (current_array, item_place): (&mut ArrayValue, usize),
+    path_action: PathAction,
+    path_reader: &mut Reader,
+) -> Result<(), Reader::PathFailure> {
+    if path_action == PathAction::StoreReference {
+        match copy_path_source(path_reader)?.take_reference() {
+            Ok(shared_value) => current_array.write_reference(item_place, shared_value),
+            // What a call gave, for a parameter by reference.
+            Err(source_value) => {
+                current_array
+                    .find_place_mut(item_place)
+                    .write_over(source_value);
+            }
+        }
+        return Ok(());
+    }
+    match current_array.share_place(item_place) {
+        Some(shared_value) => path_reader.give_result(&ItemValue::create_shared(shared_value)),
+        None => Err(path_reader.fail_operation(ArrayFailure::MemoryShortage.into())),
+    }
 }
 
 /// The string an array keeps of a key that is one.
@@ -443,7 +508,11 @@ fn change_item<'value, Reader: PathReader<'value>>(
             path_reader.keep_notices();
             compute_result.map(|_| true)
         }
-        PathAction::StoreValue | PathAction::RemoveItem | PathAction::MovePointer(_) => Ok(false),
+        PathAction::StoreValue
+        | PathAction::RemoveItem
+        | PathAction::MovePointer(_)
+        | PathAction::TakeReference
+        | PathAction::StoreReference => Ok(false),
     };
     match change_result {
         Ok(true) => path_reader.give_result(changed_item),
@@ -574,7 +643,7 @@ fn remove_at_path<'value, Reader: PathReader<'value>>(
     if root_item.is_unset() {
         path_reader.warn_missing_root();
     }
-    let mut current_item = root_item;
+    let mut current_item = root_item.see_through_mut();
     for key_index in 0..key_count {
         let is_last = key_index + 1 == key_count;
         if current_item.view_array().is_none() {

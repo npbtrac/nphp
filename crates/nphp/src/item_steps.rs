@@ -14,12 +14,12 @@ use crate::array_blocks::{ArrayKey, ArrayValue, ArrayView, ByteKey, hash_array_k
 use crate::array_items::{ItemValue, KeyText, create_text_key, find_hash_seed};
 #[cfg(not(nphp_runtime))]
 use crate::array_items::{
-    create_item, create_key_text, is_same_key, read_item, read_key_text, take_item,
+    create_item, create_key_text, is_same_key, put_item, read_item, read_key_text, take_item,
 };
 use crate::array_paths::PathAction;
 #[cfg(nphp_runtime)]
 use crate::item_crossing::{
-    create_item, create_key_text, is_same_key, read_item, read_key_text, take_item,
+    create_item, create_key_text, is_same_key, put_item, read_item, read_key_text, take_item,
 };
 use crate::php_messages::NoticeList;
 use crate::script_bytecode::{CodeInstruction, NO_RESULT_SLOT, StoredOperand, ValueOperand};
@@ -41,7 +41,7 @@ fn keep_array(
     array_value: ArrayValue,
     step_index: usize,
 ) -> usize {
-    slot_cells[target_slot as usize] = ScriptValue::ArrayItems(array_value);
+    slot_cells[target_slot as usize].put_array(array_value);
     step_index
 }
 
@@ -490,9 +490,7 @@ pub(super) fn change_path_quickly<KeyStep>(
             // the keys and the value are read from the slots as they
             // come; a path that uses the array itself finds no value
             // there, and goes the general way.
-            let ScriptValue::ArrayItems(mut root_array) =
-                core::mem::replace(container_cell, ScriptValue::NoValue)
-            else {
+            let ScriptValue::ArrayItems(mut root_array) = container_cell.take_value() else {
                 return false;
             };
             let is_done = change_own_path(
@@ -555,9 +553,7 @@ pub(super) fn add_path_number<KeyStep>(
     };
     // Out of its slot while its path is walked, as in
     // [`change_path_quickly`].
-    let ScriptValue::ArrayItems(mut root_array) =
-        core::mem::replace(container_cell, ScriptValue::NoValue)
-    else {
+    let ScriptValue::ArrayItems(mut root_array) = container_cell.take_value() else {
         return None;
     };
     let held_number = add_own_number(
@@ -691,7 +687,9 @@ fn change_own_path<KeyStep>(
             current_array.is_unshared() && last_key.remove_item(current_array)
         }
         // An array's own pointer is moved the long way.
-        PathAction::MovePointer(_) => false,
+        PathAction::MovePointer(_) | PathAction::TakeReference | PathAction::StoreReference => {
+            false
+        }
         PathAction::ComputeNumber(_) | PathAction::StepValue { .. } => {
             let source_view = match path_action {
                 PathAction::ComputeNumber(_) if stored_operand != StoredOperand::NO_VALUE => {
@@ -1177,7 +1175,7 @@ pub(super) fn write_held_text(
 #[inline(always)]
 fn take_stored_value(stored_value: &mut ScriptValue, is_moved: bool) -> ScriptValue {
     if is_moved && !matches!(stored_value, ScriptValue::IntegerNumber(_)) {
-        core::mem::take(stored_value)
+        stored_value.take_value()
     } else {
         stored_value.clone()
     }
@@ -1577,7 +1575,7 @@ pub(super) fn read_slot_item(
                     ScriptValue::TextString(_) | ScriptValue::ArrayItems(_)
                 )
             {
-                *target_cell = ScriptValue::IntegerNumber(found_number);
+                target_cell.put_whole(found_number);
                 return true;
             }
         } else {
@@ -1590,11 +1588,11 @@ pub(super) fn read_slot_item(
                     _ => true,
                 }
             {
-                *target_cell = ScriptValue::NullValue;
+                target_cell.put_null();
                 // Safety: the list still holds the string: what the target
                 // let go of was no array, and a string with other users.
                 let found_text = unsafe { &*found_text };
-                *target_cell = ScriptValue::TextString(found_text.clone());
+                target_cell.put_text(found_text.clone());
                 return true;
             }
         }
@@ -1775,7 +1773,7 @@ pub(super) fn count_slot_items(
         return false;
     };
     let element_count = array_value.find_view().count_elements() as i64;
-    slot_cells[target_slot as usize] = ScriptValue::IntegerNumber(element_count);
+    slot_cells[target_slot as usize].put_whole(element_count);
     true
 }
 
@@ -1832,7 +1830,7 @@ fn use_array_pointer(
     if let ValueOperand::SlotValue(source_slot) = source_operand
         && is_moved
     {
-        slot_cells[source_slot as usize] = ScriptValue::NoValue;
+        slot_cells[source_slot as usize].put_unset();
     }
     true
 }
@@ -1928,7 +1926,7 @@ pub(super) fn walk_to_next(
         write_found_item(slot_cells, value_slot, found_value);
         write_found_item(slot_cells, key_slot, found_key);
     }
-    slot_cells[list_index + 1] = ScriptValue::IntegerNumber(item_place as i64 + 1);
+    slot_cells[list_index + 1].put_whole(item_place as i64 + 1);
     Some(true)
 }
 
@@ -1993,7 +1991,7 @@ pub(super) fn walk_to_compared(
         .find_walked_place(next_place as usize)
     else {
         if ends_walk {
-            slot_cells[list_index] = ScriptValue::NoValue;
+            slot_cells[list_index].put_unset();
         }
         return Some(ComparedWalk::NoneLeft);
     };
@@ -2041,7 +2039,7 @@ fn read_walked_key(
 fn write_walked_value(slot_cell: &mut ScriptValue, walked_value: Result<i64, ScriptValue>) {
     match walked_value {
         Ok(whole_number) => write_walked_number(slot_cell, whole_number),
-        Err(other_value) => *slot_cell = other_value,
+        Err(other_value) => slot_cell.write_over(other_value),
     }
 }
 
@@ -2050,7 +2048,7 @@ fn write_walked_value(slot_cell: &mut ScriptValue, walked_value: Result<i64, Scr
 fn write_walked_number(slot_cell: &mut ScriptValue, whole_number: i64) {
     match slot_cell {
         ScriptValue::IntegerNumber(held_number) => *held_number = whole_number,
-        slot_cell => *slot_cell = ScriptValue::IntegerNumber(whole_number),
+        slot_cell => slot_cell.put_whole(whole_number),
     }
 }
 
@@ -2159,7 +2157,7 @@ pub(super) fn walk_added_run(
         write_walked_value(&mut slot_cells[key_index], walked_key);
     }
     if ends_walk && matches!(compared_walk, ComparedWalk::NoneLeft) {
-        slot_cells[list_index] = ScriptValue::NoValue;
+        slot_cells[list_index].put_unset();
     }
     Some(compared_walk)
 }
@@ -2204,57 +2202,49 @@ pub(super) fn walk_whole_run(
     {
         return None;
     }
-    let array_view = array_value.find_view();
+    // Kept while the variables are written, one of which may hold it.
+    let walked_array = array_value.clone();
+    let array_view = walked_array.find_view();
     let mut walk_place = 0;
     let mut total_number = first_total;
-    // The last element added: its variables are written at the end.
-    let mut added_item = None;
-    let stopped_item = loop {
+    // The last element walked to, the one before `walk_place`: its
+    // variables are written at the end.
+    let mut last_item = None;
+    let compared_walk = loop {
         let Some((item_place, item_value, place_key)) = array_view.find_walked_place(walk_place)
         else {
-            break None;
+            break ComparedWalk::NoneLeft;
         };
         walk_place = item_place + 1;
+        last_item = Some((item_value, place_key));
         if is_compared_key(place_key, compared_value) {
-            break Some((item_value, place_key));
+            break ComparedWalk::SameKey;
         }
-        let item_number = item_value.read_whole()?;
-        total_number = total_number.checked_add(item_number)?;
-        added_item = Some((item_number, place_key));
+        total_number = total_number.checked_add(item_value.read_whole()?)?;
     };
-    // All of it is read before any of it is written.
-    let (walked_pair, compared_walk) = match stopped_item {
-        None => (
-            match added_item {
-                Some((item_number, place_key)) => {
-                    // It is the element before `walk_place`.
-                    Some((Ok(item_number), read_walked_key(walk_place - 1, place_key)?))
-                }
-                None => None,
-            },
-            ComparedWalk::NoneLeft,
-        ),
-        Some((item_value, place_key)) => (
-            Some((
-                read_walked_value(item_value)?,
-                read_walked_key(walk_place - 1, place_key)?,
-            )),
-            ComparedWalk::SameKey,
-        ),
-    };
-    let kept_array =
-        (!is_break && matches!(compared_walk, ComparedWalk::SameKey)).then(|| array_value.clone());
+    if let Some((item_value, place_key)) = last_item {
+        // What there may be no memory for comes before anything is written.
+        let key_text = match place_key {
+            Ok(_) => None,
+            Err(key_text) => Some(read_key_text(walk_place - 1, key_text)?),
+        };
+        if !put_item(&mut slot_cells[value_index], item_value) {
+            return None;
+        }
+        let key_cell = &mut slot_cells[key_index];
+        match (place_key, key_text) {
+            (_, Some(key_text)) => key_cell.put_text(key_text),
+            (Ok(key_number), None) => key_cell.put_whole(key_number),
+            (Err(_), None) => {}
+        }
+    }
     write_walked_number(&mut slot_cells[total_index], total_number);
-    if let Some(kept_array) = kept_array {
-        slot_cells[list_index] = ScriptValue::ArrayItems(kept_array);
+    if !is_break && matches!(compared_walk, ComparedWalk::SameKey) {
+        slot_cells[list_index].put_array(walked_array);
     } else if !matches!(slot_cells[list_index], ScriptValue::NoValue) {
-        slot_cells[list_index] = ScriptValue::NoValue;
+        slot_cells[list_index].put_unset();
     }
     write_walked_number(&mut slot_cells[list_index + 1], walk_place as i64);
-    if let Some((walked_value, walked_key)) = walked_pair {
-        write_walked_value(&mut slot_cells[value_index], walked_value);
-        write_walked_value(&mut slot_cells[key_index], walked_key);
-    }
     Some(compared_walk)
 }
 
@@ -2423,7 +2413,7 @@ pub(super) fn run_item_quickly(
             }
             CodeInstruction::SetPlace { target_slot, .. } => {
                 let ScriptValue::ArrayItems(array_value) =
-                    core::mem::replace(&mut slot_cells[target_slot as usize], ScriptValue::NoValue)
+                    slot_cells[target_slot as usize].take_value()
                 else {
                     return None;
                 };
@@ -2439,9 +2429,8 @@ pub(super) fn run_item_quickly(
                 target_slot,
                 source_slot,
             } => {
-                let moved_value =
-                    core::mem::replace(&mut slot_cells[source_slot as usize], ScriptValue::NoValue);
-                slot_cells[target_slot as usize] = moved_value;
+                let moved_value = slot_cells[source_slot as usize].take_value();
+                slot_cells[target_slot as usize].write_over(moved_value);
                 true
             }
             CodeInstruction::CountItems {
@@ -2477,14 +2466,14 @@ pub(super) fn run_item_quickly(
                         if !matches!(source_cell, ScriptValue::ArrayItems(_)) {
                             return None;
                         }
-                        core::mem::replace(source_cell, ScriptValue::NoValue)
+                        source_cell.take_value()
                     }
                     _ => ScriptValue::ArrayItems(
                         find_container(slot_cells, constant_values, source_operand)?.clone(),
                     ),
                 };
-                slot_cells[list_slot as usize] = array_value;
-                slot_cells[list_slot as usize + 1] = ScriptValue::IntegerNumber(0);
+                slot_cells[list_slot as usize].write_over(array_value);
+                slot_cells[list_slot as usize + 1].put_whole(0);
                 true
             }
             CodeInstruction::CompareValues {
@@ -2501,7 +2490,7 @@ pub(super) fn run_item_quickly(
                     &slot_cells[left_slot as usize],
                     &constant_values[right_index as usize],
                 )?;
-                slot_cells[target_slot as usize] = ScriptValue::BooleanValue(compare_result);
+                slot_cells[target_slot as usize].put_boolean(compare_result);
                 true
             }
             // `(int)` of what never gives a message.
@@ -2526,7 +2515,7 @@ pub(super) fn run_item_quickly(
                     }
                     _ => return None,
                 };
-                slot_cells[target_slot as usize] = ScriptValue::IntegerNumber(integer_value);
+                slot_cells[target_slot as usize].put_whole(integer_value);
                 true
             }
             // `(array)` of a number or a string: a list of it.
@@ -2543,7 +2532,7 @@ pub(super) fn run_item_quickly(
                 }
                 let mut array_value = ArrayValue::create_with_room(false, 1)?;
                 array_value.append_item(source_item).ok()?;
-                slot_cells[target_slot as usize] = ScriptValue::ArrayItems(array_value);
+                slot_cells[target_slot as usize].put_array(array_value);
                 true
             }
             CodeInstruction::ReadPath {
@@ -2612,7 +2601,7 @@ fn spread_items(
         target_slot,
         source_operand,
         later_count,
-        ..
+        is_call,
     } = code_instruction
     else {
         return false;
@@ -2621,6 +2610,9 @@ fn spread_items(
     else {
         return false;
     };
+    if is_call && source_array.find_view().has_references() {
+        return false;
+    }
     let ScriptValue::ArrayItems(array_value) = &mut slot_cells[target_slot as usize] else {
         return false;
     };
@@ -2712,14 +2704,14 @@ fn make_array(
                 target_slot: moved_target,
                 source_slot,
             } if source_slot == target_slot => {
-                slot_cells[moved_target as usize] = ScriptValue::ArrayItems(array_value);
+                slot_cells[moved_target as usize].put_array(array_value);
                 return step_index + 1;
             }
             _ => break,
         }
         step_index += 1;
     }
-    slot_cells[target_slot as usize] = ScriptValue::ArrayItems(array_value);
+    slot_cells[target_slot as usize].put_array(array_value);
     step_index
 }
 
@@ -2911,7 +2903,7 @@ fn release_moved(slot_cells: &mut [ScriptValue], (operand, is_moved): (ValueOper
         // A whole number holds nothing, and the next one is written over
         // it sooner than over no value.
         if !matches!(moved_cell, ScriptValue::IntegerNumber(_)) {
-            *moved_cell = ScriptValue::NoValue;
+            moved_cell.put_unset();
         }
     }
 }
@@ -3119,7 +3111,7 @@ fn count_items_of(
     };
     let element_count = array_value.find_view().count_elements() as i64;
     release_moved(slot_cells, (source_operand, is_moved));
-    slot_cells[target_slot as usize] = ScriptValue::IntegerNumber(element_count);
+    slot_cells[target_slot as usize].put_whole(element_count);
     true
 }
 
@@ -3156,6 +3148,23 @@ pub(super) fn change_path_at(
             .remove_item(ArrayKey::WholeNumber(key_number))
             .is_ok();
     }
+    if path_action.is_sharing() {
+        // `$name = &$container[<whole number>]`, of an element there.
+        #[cfg(not(nphp_runtime))]
+        if path_action == PathAction::TakeReference
+            && let [path_step] = path_steps
+            && let Some(key_number) = find_step_number(slot_cells, path_step)
+            && let ScriptValue::ArrayItems(array_value) =
+                slot_cells[container_slot as usize].see_through_mut()
+            && let Ok(Some(place_index)) =
+                array_value.find_own_place(ArrayKey::WholeNumber(key_number))
+            && let Some(shared_value) = array_value.share_place(place_index)
+        {
+            slot_cells[result_slot as usize] = ScriptValue::SharedValue(shared_value);
+            return true;
+        }
+        return false;
+    }
     // A variable with no value is made an array by what is stored in it.
     let is_missing = match slot_cells[container_slot as usize] {
         ScriptValue::ArrayItems(_) => false,
@@ -3172,10 +3181,7 @@ pub(super) fn change_path_at(
         }
     };
     // Out of its slot while the keys are read from the others.
-    let root_value = core::mem::replace(
-        &mut slot_cells[container_slot as usize],
-        ScriptValue::NoValue,
-    );
+    let root_value = slot_cells[container_slot as usize].take_value();
     let mut root_item = if is_missing {
         ItemValue::NULL_VALUE
     } else {
@@ -3201,7 +3207,7 @@ pub(super) fn change_path_at(
     if (!is_missing || root_item.view_array().is_some())
         && let Some(root_value) = take_item(root_item)
     {
-        slot_cells[container_slot as usize] = root_value;
+        slot_cells[container_slot as usize].write_over(root_value);
     }
     let Some(result_value) = change_result else {
         return false;
@@ -3210,7 +3216,7 @@ pub(super) fn change_path_at(
         release_moved(slot_cells, (stored_operand.find_operand(), is_moved));
     }
     if takes_result {
-        slot_cells[result_slot as usize] = result_value;
+        slot_cells[result_slot as usize].write_over(result_value);
     }
     true
 }
@@ -3407,7 +3413,11 @@ fn change_item_quickly(
             }
             return Some(ScriptValue::NullValue);
         }
-        PathAction::StoreValue | PathAction::RemoveItem | PathAction::MovePointer(_) => {
+        PathAction::StoreValue
+        | PathAction::RemoveItem
+        | PathAction::MovePointer(_)
+        | PathAction::TakeReference
+        | PathAction::StoreReference => {
             return None;
         }
     };
@@ -3417,6 +3427,6 @@ fn change_item_quickly(
         (true, true) => read_item(changed_item)?,
         (true, false) => read_item(&new_item)?,
     };
-    *changed_item = new_item;
+    changed_item.write_over(new_item);
     Some(result_value)
 }

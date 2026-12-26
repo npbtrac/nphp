@@ -19,7 +19,7 @@ use crate::native_layout::{ARRAY_TAG, INTEGER_TAG, NULL_TAG, STORE_TAG, TEXT_TAG
 use crate::php_messages::{E_WARNING, NoticeList};
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
-    FATAL_KIND, OWN_LIMIT_KIND, ValueCell, allocate_uncounted, copy_cell,
+    FATAL_KIND, OWN_LIMIT_KIND, ValueCell, allocate_uncounted, copy_cell, find_held_cell,
     keep_message, keep_notices, read_tag, release_uncounted, release_value, view_cell,
     write_failure, write_stop,
 };
@@ -356,6 +356,7 @@ pub unsafe extern "C" fn nphp_read_by_name(
             && let Some(found_cell) = find_site_cell(site_cache, site_key, frame_base)
             && read_tag(found_cell) != UNSET_TAG
         {
+            let found_cell = find_held_cell(found_cell);
             if read_flags & TAKEN_FLAG != 0 {
                 take_found_cell(target_cell, found_cell);
             } else {
@@ -439,6 +440,7 @@ unsafe fn read_by_name_slowly(
     // Safety: both are cells with values; `copy_cell` counts the string
     // once more before letting go of the target's, so they may be the same.
     unsafe {
+        let found_cell = find_held_cell(found_cell);
         if read_flags & TAKEN_FLAG != 0 {
             take_found_cell(target_cell, found_cell);
         } else {
@@ -479,7 +481,7 @@ pub unsafe extern "C" fn nphp_read_by_joined_name(
             && let Some(found_cell) = find_number_cell(site_cache, site_key, frame_base)
             && read_tag(found_cell) != UNSET_TAG
         {
-            copy_cell(target_cell, found_cell);
+            copy_cell(target_cell, find_held_cell(found_cell));
             return 0;
         }
         // The left part's length, then its bytes, in constant data.
@@ -512,7 +514,7 @@ unsafe fn read_joined_slowly(
         return 1;
     }
     // Safety: both are cells with values.
-    unsafe { copy_cell(target_cell, found_cell) };
+    unsafe { copy_cell(target_cell, find_held_cell(found_cell)) };
     0
 }
 
@@ -657,7 +659,7 @@ pub unsafe extern "C" fn nphp_write_by_name(
         if let Some(site_key) = read_cell_key(name_cell)
             && let Some(found_cell) = find_site_cell(site_cache, site_key, frame_base)
         {
-            copy_cell(found_cell, source_cell);
+            copy_cell(find_held_cell(found_cell), source_cell);
             return 0;
         }
         write_by_name_slowly(source_cell, name_cell, (frame_base, name_table), site_cache)
@@ -693,7 +695,7 @@ unsafe fn write_by_name_slowly(
             if let Some(site_key) = site_key {
                 keep_site_cell(site_cache, site_key, frame_base, variable_cell);
             }
-            copy_cell(variable_cell, source_cell);
+            copy_cell(find_held_cell(variable_cell), source_cell);
         }
         return 0;
     }

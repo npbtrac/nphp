@@ -57,6 +57,46 @@ enum FloatTest {
 enum NumberStep {
     /// Any step that is not one of these: the interpreter's loop runs it.
     LeaveLoop,
+    /// [`RunInstruction::WalkShared`]: the next turn of a `foreach` by
+    /// reference, or out of the loop for what is not quick.
+    #[cfg(not(nphp_runtime))]
+    WalkShared {
+        list_slot: u16,
+        walked_slot: u16,
+        value_slot: u16,
+        body_index: u32,
+    },
+    /// [`RunInstruction::TurnPlainWalk`]: the next turn, or out of the
+    /// loop, at the step that does nothing but end them: the last
+    /// element has its number.
+    #[cfg(not(nphp_runtime))]
+    TurnPlainWalk {
+        list_slot: u16,
+        walked_slot: u16,
+        plain_slot: u16,
+        body_index: u32,
+    },
+    /// [`RunInstruction::ChangeShared`], or out of the loop.
+    #[cfg(not(nphp_runtime))]
+    ChangeShared {
+        arithmetic_operator: ArithmeticOperator,
+        shared_slot: u16,
+        right_slot: u16,
+        after_index: u32,
+        right_number: i64,
+    },
+    /// `target = $shared`, a whole number, or out of the loop.
+    #[cfg(not(nphp_runtime))]
+    ReadShared {
+        target_slot: u16,
+        shared_slot: u16,
+    },
+    /// `$shared = source`, both whole numbers, or out of the loop.
+    #[cfg(not(nphp_runtime))]
+    WriteShared {
+        shared_slot: u16,
+        source_slot: u16,
+    },
     /// A [`WholeCastPlace`]: the slot's whole number into the target, and
     /// on past the cast after it; out of the loop for a slot that holds
     /// anything else, where the interpreter's loop makes the string as it
@@ -1356,6 +1396,17 @@ fn read_loop_end(run_instruction: &RunInstruction, step_index: usize) -> Option<
             ..
         } => Some((target_index, last_index, turns_numbers)),
         // A `foreach` ends where it looks for its next element.
+        #[cfg(not(nphp_runtime))]
+        RunInstruction::WalkShared {
+            target_index,
+            turns_numbers,
+            ..
+        }
+        | RunInstruction::TurnPlainWalk {
+            target_index,
+            turns_numbers,
+            ..
+        } => Some((target_index, step_index as u32, turns_numbers)),
         RunInstruction::WalkNext {
             target_index,
             turns_numbers,
@@ -1618,9 +1669,7 @@ fn refill_slot_array(
     let ScriptValue::ArrayItems(_) = kept_cell else {
         return false;
     };
-    let ScriptValue::ArrayItems(mut kept_array) =
-        core::mem::replace(kept_cell, ScriptValue::NoValue)
-    else {
+    let ScriptValue::ArrayItems(mut kept_array) = kept_cell.take_value() else {
         unreachable!("an array, as above");
     };
     let is_refilled = match kept_array.find_refilled_items(written_view) {
@@ -1661,7 +1710,7 @@ fn refill_slot_array(
                     {
                         core::mem::swap(filled_item, source_cell);
                     } else {
-                        *filled_item = core::mem::replace(source_cell, ScriptValue::NoValue);
+                        *filled_item = source_cell.take_value();
                     }
                 } else {
                     write_value_over(filled_item, source_cell);
@@ -1747,9 +1796,7 @@ fn write_changed_copy(
     let ScriptValue::ArrayItems(_) = kept_cell else {
         return false;
     };
-    let ScriptValue::ArrayItems(mut kept_array) =
-        core::mem::replace(kept_cell, ScriptValue::NoValue)
-    else {
+    let ScriptValue::ArrayItems(mut kept_array) = kept_cell.take_value() else {
         unreachable!("an array, as above");
     };
     let is_written = (|| {
@@ -1792,7 +1839,7 @@ fn write_changed_copy(
         }
         true
     })();
-    slot_cells[usize::from(kept_slot)] = ScriptValue::ArrayItems(kept_array);
+    slot_cells[usize::from(kept_slot)].put_array(kept_array);
     is_written
 }
 
@@ -2873,6 +2920,88 @@ fn find_number_step(
                 body_index: find_index(target_index),
             }
         }
+        #[cfg(not(nphp_runtime))]
+        RunInstruction::WalkShared {
+            list_slot,
+            walked_slot,
+            value_slot,
+            key_slot: NO_RESULT_SLOT,
+            target_index,
+            ..
+        } => {
+            // The loop's record is in the slot after the list's.
+            let [list_slot, _, walked_slot, value_slot] = find_slots([
+                list_slot,
+                list_slot.checked_add(1)?,
+                walked_slot,
+                value_slot,
+            ])?;
+            NumberStep::WalkShared {
+                list_slot,
+                walked_slot,
+                value_slot,
+                body_index: find_index(target_index),
+            }
+        }
+        #[cfg(not(nphp_runtime))]
+        RunInstruction::TurnPlainWalk {
+            list_slot,
+            walked_slot,
+            plain_slot,
+            target_index,
+            ..
+        } => {
+            let [list_slot, walked_slot, plain_slot] =
+                find_slots([list_slot, walked_slot, plain_slot])?;
+            NumberStep::TurnPlainWalk {
+                list_slot,
+                walked_slot,
+                plain_slot,
+                body_index: find_index(target_index),
+            }
+        }
+        #[cfg(not(nphp_runtime))]
+        RunInstruction::ChangeShared {
+            arithmetic_operator,
+            shared_slot,
+            right_slot,
+            right_number,
+            after_index,
+            ..
+        } => NumberStep::ChangeShared {
+            arithmetic_operator,
+            shared_slot: find_slots([shared_slot])?[0],
+            right_slot: if right_slot == NO_RESULT_SLOT {
+                NO_READ_SLOT
+            } else {
+                find_slots([right_slot]).filter(|&[right_slot]| right_slot != NO_READ_SLOT)?[0]
+            },
+            after_index: find_index(after_index),
+            right_number,
+        },
+        #[cfg(not(nphp_runtime))]
+        RunInstruction::GeneralStep(CodeInstruction::ReadShared {
+            target_slot,
+            variable_slot,
+            ..
+        }) => {
+            let [target_slot, shared_slot] = find_slots([target_slot, variable_slot])?;
+            NumberStep::ReadShared {
+                target_slot,
+                shared_slot,
+            }
+        }
+        #[cfg(not(nphp_runtime))]
+        RunInstruction::GeneralStep(CodeInstruction::WriteShared {
+            variable_slot,
+            source_operand: ValueOperand::SlotValue(source_slot),
+        }) => {
+            let [shared_slot, source_slot] = find_slots([variable_slot, source_slot])?;
+            NumberStep::WriteShared {
+                shared_slot,
+                source_slot,
+            }
+        }
         RunInstruction::SkipStep => NumberStep::GoTo { next_index },
         RunInstruction::JumpIfBelow {
             variable_slot,
@@ -3150,6 +3279,15 @@ fn read_turn_limit(
 /// Whether only the wide loop has a step, among those of one
 /// [`RunInstruction`].
 fn is_wide_step(number_step: &NumberStep) -> bool {
+    #[cfg(not(nphp_runtime))]
+    if let NumberStep::WalkShared { .. }
+    | NumberStep::TurnPlainWalk { .. }
+    | NumberStep::ChangeShared { .. }
+    | NumberStep::ReadShared { .. }
+    | NumberStep::WriteShared { .. } = number_step
+    {
+        return true;
+    }
     matches!(
         number_step,
         NumberStep::CompareText
@@ -3802,8 +3940,8 @@ fn start_slot_walk(slot_cells: &mut [ScriptValue], list_slot: u16, source_slot: 
     let Some([list_cell, place_cell]) = slot_cells.get_mut(list_index..list_index + 2) else {
         return false;
     };
-    *list_cell = ScriptValue::ArrayItems(walked_array);
-    *place_cell = ScriptValue::IntegerNumber(0);
+    list_cell.put_array(walked_array);
+    place_cell.put_whole(0);
     true
 }
 
@@ -5199,6 +5337,25 @@ fn split_joined_steps(
                 },
                 5,
             ),
+            RunInstruction::JumpCompareLoopEnd {
+                comparison_operator,
+                jump_when,
+                jump_mask,
+                variable_slot,
+                right_number,
+                loop_end_index,
+                ..
+            } => (
+                RunInstruction::JumpCompareNumber {
+                    comparison_operator,
+                    jump_when,
+                    jump_mask,
+                    variable_slot,
+                    right_number,
+                    target_index: loop_end_index,
+                },
+                1,
+            ),
             RunInstruction::CallOwnNumber {
                 callee_slot,
                 function_number,
@@ -5239,6 +5396,12 @@ fn mark_loop_ends(step_items: &mut [RunInstruction], joined_range: &core::ops::R
             | RunInstruction::StepThenLoop { turns_numbers, .. }
             | RunInstruction::AddTwiceLoop { turns_numbers, .. }
             | RunInstruction::WalkNext { turns_numbers, .. } = &mut step_items[step_index]
+            {
+                *turns_numbers = is_long;
+            }
+            #[cfg(not(nphp_runtime))]
+            if let RunInstruction::WalkShared { turns_numbers, .. }
+            | RunInstruction::TurnPlainWalk { turns_numbers, .. } = &mut step_items[step_index]
             {
                 *turns_numbers = is_long;
             }
@@ -5308,7 +5471,7 @@ fn starts_with_numbers(
             return true;
         }
         let number_step = create_number_step(step_items, step_index, 0);
-        if number_step == NumberStep::LeaveLoop {
+        if matches!(number_step, NumberStep::LeaveLoop) {
             return number_count >= LEAST_STEPS_TO_LEAVE;
         }
         if number_count >= least_count && !has_slow_steps {
@@ -5324,7 +5487,7 @@ fn starts_with_numbers(
                     | RunInstruction::GeneralStep(CodeInstruction::CheckDeclared { .. })
             )
         );
-        if number_step == NumberStep::RunAside {
+        if matches!(number_step, NumberStep::RunAside) {
             aside_count += usize::from(!is_look);
         } else {
             number_count += 1;
@@ -5375,6 +5538,13 @@ fn starts_with_numbers(
                 other_index,
                 ..
             } => equal_index.min(other_index) as usize,
+            #[cfg(not(nphp_runtime))]
+            NumberStep::WalkShared { .. } | NumberStep::TurnPlainWalk { .. } => {
+                return 2 * aside_count < number_count
+                    && (least_count == LEAST_NUMBER_STEPS || number_count >= least_count);
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::ChangeShared { after_index, .. } => after_index as usize,
             _ => step_index + 1,
         };
     }
@@ -5532,14 +5702,14 @@ fn add_number_path(
 #[cold]
 #[inline(never)]
 fn release_text(slot_cell: &mut ScriptValue) {
-    *slot_cell = ScriptValue::NoValue;
+    slot_cell.put_unset();
 }
 
 /// [`replace_value`] by a whole number, given as it is: a value put in
 /// memory in two parts is waited for where it is read as one.
 #[inline(never)]
 fn replace_with_whole(slot_cell: &mut ScriptValue, new_number: i64) {
-    *slot_cell = ScriptValue::IntegerNumber(new_number);
+    slot_cell.put_whole(new_number);
 }
 
 /// A whole number, or `true` and `false` as 1 and 0.
@@ -5871,7 +6041,7 @@ fn run_aside_step(
                 ScriptValue::IntegerNumber(integer_value) => integer_value == 0,
                 _ => return None,
             };
-            slot_cells[target_slot as usize] = ScriptValue::BooleanValue(is_false);
+            slot_cells[target_slot as usize].put_boolean(is_false);
             return Some(step_index + 1);
         }
         // `$target = $left === '<string>'`, and the other comparisons with
@@ -6152,7 +6322,7 @@ fn compute_aside(
         }
         _ => compute_floats(arithmetic_operator, &left_value, &right_value)?,
     };
-    slot_cells[target_slot as usize] = create_number_value(number_value);
+    slot_cells[target_slot as usize].write_over(create_number_value(number_value));
     Some(())
 }
 
@@ -6179,7 +6349,7 @@ fn take_cached(
     {
         return true;
     }
-    *target_cell = cached_value.clone();
+    target_cell.put_copy(cached_value);
     true
 }
 
@@ -6824,7 +6994,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                             && *variable_slot == walk_slots[0]
                             && let Some(list_cell) = slot_cells.get_mut(usize::from(walk_slots[0]))
                         {
-                            *list_cell = ScriptValue::NoValue;
+                            list_cell.put_unset();
                             step_index += 1;
                         }
                         go_on!();
@@ -8122,7 +8292,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     if let Some(own_cell) = slot_cells.get_mut(usize::from(own_slot))
                         && !matches!(own_cell, ScriptValue::NoValue)
                     {
-                        *own_cell = ScriptValue::NoValue;
+                        own_cell.put_unset();
                     }
                     step_index += 3;
                 } else {
@@ -9058,9 +9228,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 else {
                     break;
                 };
-                let ScriptValue::ArrayItems(array_value) =
-                    core::mem::replace(source_cell, ScriptValue::NoValue)
-                else {
+                let ScriptValue::ArrayItems(array_value) = source_cell.take_value() else {
                     break;
                 };
                 write_whole!(target_slot, array_value.find_view().count_elements() as i64);
@@ -9212,6 +9380,90 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     source_slot
                 )),
             },
+            #[cfg(not(nphp_runtime))]
+            NumberStep::WalkShared {
+                list_slot,
+                walked_slot,
+                value_slot,
+                body_index,
+            } if IS_WIDE => {
+                check_time!();
+                unwrap_number!(super::shared_steps::turn_shared_loop(
+                    slot_cells,
+                    [
+                        u32::from(list_slot) + 1,
+                        walked_slot.into(),
+                        value_slot.into()
+                    ]
+                ));
+                step_index = body_index as usize;
+                go_on!();
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::TurnPlainWalk {
+                list_slot,
+                walked_slot,
+                plain_slot,
+                body_index,
+            } if IS_WIDE => {
+                check_time!();
+                if !super::quick_shared::turn_plain_walk(
+                    slot_cells,
+                    [list_slot.into(), walked_slot.into(), plain_slot.into()],
+                ) {
+                    break 'step_loop;
+                }
+                step_index = body_index as usize;
+                go_on!();
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::ChangeShared {
+                arithmetic_operator,
+                shared_slot,
+                right_slot,
+                after_index,
+                right_number,
+            } if IS_WIDE => {
+                let right_number = if right_slot == NO_READ_SLOT {
+                    right_number
+                } else {
+                    read_whole!(right_slot)
+                };
+                if !super::quick_shared::change_shared_number(
+                    slot_cells,
+                    arithmetic_operator,
+                    [shared_slot.into(), NO_RESULT_SLOT],
+                    right_number,
+                ) {
+                    break 'step_loop;
+                }
+                step_index = after_index as usize;
+                go_on!();
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::ReadShared {
+                target_slot,
+                shared_slot,
+            } if IS_WIDE => {
+                let shared_number = unwrap_number!(super::quick_shared::read_shared_number(
+                    slot_cells,
+                    shared_slot.into()
+                ));
+                write_whole!(target_slot, shared_number);
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::WriteShared {
+                shared_slot,
+                source_slot,
+            } if IS_WIDE => {
+                if !super::quick_shared::write_shared_number(
+                    slot_cells,
+                    shared_slot.into(),
+                    source_slot.into(),
+                ) {
+                    break 'step_loop;
+                }
+            }
             NumberStep::UnsetSlot {
                 keeps_room,
                 variable_slot,

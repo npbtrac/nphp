@@ -52,7 +52,7 @@ use crate::program_settings::{
 };
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
-    FATAL_KIND, UserCall, ValueCell, allocate_uncounted, append_call_frame, copy_cell, find_heap_state, find_stop_kind,
+    FATAL_KIND, UserCall, ValueCell, allocate_uncounted, append_call_frame, copy_cell, find_heap_state, find_held_cell, find_stop_kind,
     keep_message, keep_message_bytes, keep_notices, read_tag, release_uncounted, release_value, view_cell, write_exit_call,
     write_failure, write_stop,
 };
@@ -2072,7 +2072,7 @@ pub unsafe extern "C" fn nphp_read_argument_at(
     // A parameter gives its value now; a value past them is in the list.
     let source_cell = if argument_position < parameter_count {
         // Safety: check_argument_position gives a position below the call's count, and here below the parameters, so a cell of the frame.
-        unsafe { frame_cells.add(argument_position as usize) }
+        unsafe { find_held_cell(frame_cells.add(argument_position as usize)) }
     } else {
         // Safety: a position past the parameters and below the count means
         // the call kept its extra values in the list, `count - parameters`
@@ -2120,6 +2120,8 @@ pub unsafe extern "C" fn nphp_list_arguments(
     // call wrote; the call kept its values past the parameters in the list,
     // or in the frame's room after the list's cell when it made none.
     unsafe {
+        let keeps_references = parameter_count >> 32 != 0;
+        let parameter_count = parameter_count & u64::from(u32::MAX);
         let count_cell = frame_cells.add(count_slot as usize);
         let argument_count = (*count_cell).cell_payload;
         let value_count = argument_count.saturating_sub(first_position);
@@ -2136,6 +2138,11 @@ pub unsafe extern "C" fn nphp_list_arguments(
             } else {
                 extra_cells.add((argument_position - parameter_count) as usize)
             };
+            let source_cell = if keeps_references {
+                source_cell as *const ValueCell
+            } else {
+                find_held_cell(source_cell) as *const ValueCell
+            };
             // A parameter the function took the value of away is `null`.
             if read_tag(source_cell) == UNSET_TAG {
                 ItemValue::NULL_VALUE
@@ -2143,9 +2150,12 @@ pub unsafe extern "C" fn nphp_list_arguments(
                 ItemValue::copy_from(source_cell)
             }
         });
-        let Some(value_list) = value_list else {
+        let Some(mut value_list) = value_list else {
             return write_failure(ArrayFailure::MemoryShortage.into());
         };
+        if keeps_references {
+            value_list.note_references();
+        }
         (*(target_cell as *mut ItemValue)).write_over(ItemValue::create_array(value_list));
     }
     0

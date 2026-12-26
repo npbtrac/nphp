@@ -8,7 +8,7 @@ use crate::array_blocks::{ArrayValue, ArrayView, LastMiss};
 use crate::native_layout::{
     ARRAY_TAG, FALSE_TAG, FLOAT_TAG, HASH_SEED_ADDRESS, INTEGER_TAG, MAX_TEXT_TOTAL, NULL_TAG,
     KEPT_BLOCKS_ADDRESS, KEPT_KEYS_ADDRESS, KEPT_KEYS_SIZE, LAST_MISS_ADDRESS, LAST_MISS_SIZE, NUMBER_HINT_COUNT, NUMBER_HINTS_ADDRESS, RECENT_PLACE_COUNT,
-    RECENT_PLACES_ADDRESS, TEXT_TAG, UNSET_TAG,
+    RECENT_PLACES_ADDRESS, REFERENCE_TAG, TEXT_TAG, UNSET_TAG, WALK_RECORD_ADDRESS,
 };
 pub use crate::native_layout::KEPT_BLOCK_COUNT;
 use crate::key_texts::{KEPT_KEY_COUNT, KeptKey, pack_key_bytes};
@@ -16,7 +16,9 @@ use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
     ValueCell, copy_cell, find_heap_state, read_tag, release_value, view_cell,
 };
+use crate::reference_blocks::ReferenceValue;
 use crate::value_rules::{NumberValue, ValueView};
+use crate::walk_records::WalkRecord;
 
 /// A value in an array: a cell, which holds its string or its array.
 #[repr(transparent)]
@@ -91,6 +93,41 @@ impl ItemValue {
         read_tag(&self.0) >= TEXT_TAG
     }
 
+    #[inline(always)]
+    pub fn is_reference(&self) -> bool {
+        read_tag(&self.0) == REFERENCE_TAG
+    }
+
+    /// Whether it is a whole number or a float.
+    #[inline(always)]
+    pub fn is_number(&self) -> bool {
+        matches!(read_tag(&self.0), INTEGER_TAG | FLOAT_TAG)
+    }
+
+    #[inline(always)]
+    pub fn view_reference(&self) -> Option<&ReferenceValue> {
+        // Safety: the tag says the payload is a reference's address, which
+        // a [`ReferenceValue`] is and nothing else.
+        self.is_reference()
+            .then(|| unsafe { &*(&raw const self.0.cell_payload as *const ReferenceValue) })
+    }
+
+    /// The reference it is; the value itself when it is none.
+    pub fn take_reference(self) -> Result<ReferenceValue, ItemValue> {
+        if !self.is_reference() {
+            return Err(self);
+        }
+        // Safety: as above; the use goes with it.
+        Ok(unsafe { ReferenceValue::from_address(self.into_cell().cell_payload) })
+    }
+
+    pub fn create_shared(shared_value: ReferenceValue) -> ItemValue {
+        ItemValue(ValueCell {
+            cell_payload: shared_value.into_address(),
+            cell_tag: u64::from(REFERENCE_TAG),
+        })
+    }
+
     /// Its whole number, when it is one.
     #[inline(always)]
     pub fn read_whole(&self) -> Option<i64> {
@@ -146,6 +183,34 @@ impl ItemValue {
             cell_payload: array_value.into_address(),
             cell_tag: u64::from(ARRAY_TAG),
         })
+    }
+
+    /// One use more of its block, when it has one: that of a copy of its
+    /// bytes.
+    #[inline(always)]
+    pub fn count_use(&self) {
+        core::mem::forget(self.clone());
+    }
+
+    /// The value at a place, which is read no more.
+    ///
+    /// # Safety
+    /// The place holds a value, whose use of its block goes with it.
+    #[inline(always)]
+    pub unsafe fn take_from(value_place: *const ItemValue) -> ItemValue {
+        // Safety: the caller's promise.
+        unsafe { value_place.read() }
+    }
+
+    /// The value where there is none yet.
+    ///
+    /// # Safety
+    /// The place is the caller's to write, and what it holds needs no
+    /// letting go of.
+    #[inline(always)]
+    pub unsafe fn write_new(self, value_place: *mut ItemValue) {
+        // Safety: the caller's promise.
+        unsafe { value_place.write(self) };
     }
 
     /// Takes another value's place.
@@ -555,6 +620,18 @@ pub fn find_number_hints() -> &'static [AtomicU16; NUMBER_HINT_COUNT] {
 pub fn find_recent_places() -> &'static [AtomicU64; RECENT_PLACE_COUNT] {
     // Safety: as [`find_number_hints`].
     unsafe { &*(RECENT_PLACES_ADDRESS as *const [AtomicU64; RECENT_PLACE_COUNT]) }
+}
+
+/// The last loop by reference started of those that run
+/// (`src/walk_records.rs`); null for none.
+pub fn read_walk_record() -> *mut WalkRecord {
+    // Safety: a field of the program's memory, for this alone.
+    unsafe { *(WALK_RECORD_ADDRESS as *const *mut WalkRecord) }
+}
+
+pub fn write_walk_record(walk_record: *mut WalkRecord) {
+    // Safety: as above.
+    unsafe { *(WALK_RECORD_ADDRESS as *mut *mut WalkRecord) = walk_record };
 }
 
 /// The numbers of the last key a large table was found not to have.

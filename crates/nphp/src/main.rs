@@ -13,6 +13,7 @@ extern crate alloc;
 // Shared with the runtime, which uses other parts of it.
 #[allow(dead_code)]
 mod array_blocks;
+// As above.
 mod array_items;
 mod array_paths;
 mod direct_lexer;
@@ -20,6 +21,11 @@ mod extension_calls;
 mod extension_needs;
 mod extension_pieces;
 mod extension_place;
+mod program_walk;
+#[allow(dead_code)]
+mod reference_blocks;
+mod shared_arguments;
+mod shared_variables;
 // Shared with the runtime, which uses other parts of it.
 #[allow(dead_code)]
 mod extension_registry;
@@ -74,6 +80,7 @@ mod source_words;
 mod text_heap;
 mod value_rules;
 mod value_types;
+mod walk_records;
 mod whole_loops;
 mod x86_assembler;
 

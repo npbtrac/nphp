@@ -2,9 +2,12 @@
 # passes them, and nphp does in both modes (epic 17, story 1). CI runs
 # each of them and fails when one stops passing; a pull request that
 # makes more tests pass adds them. dev-docs/07-php-tests.md says how.
+Zend/tests/array_append_by_reference.phpt
 Zend/tests/array_self_add_globals.phpt
 Zend/tests/bug29890.phpt
 Zend/tests/bug32428.phpt
+Zend/tests/bug33558.phpt
+Zend/tests/bug34137.phpt
 Zend/tests/bug34786.phpt
 Zend/tests/bug36568.phpt
 Zend/tests/bug38211.phpt
@@ -14,16 +17,19 @@ Zend/tests/bug41372.phpt
 Zend/tests/bug43053.phpt
 Zend/tests/bug44913.phpt
 Zend/tests/bug47596.phpt
+Zend/tests/bug49866.phpt
 Zend/tests/bug53632.phpt
 Zend/tests/bug55705.phpt
 Zend/tests/bug67111.phpt
 Zend/tests/bug69755.phpt
 Zend/tests/bug69788.phpt
 Zend/tests/bug70182.phpt
+Zend/tests/bug71470.phpt
 Zend/tests/bug72918.phpt
 Zend/tests/bug72944.phpt
 Zend/tests/bug74947.phpt
 Zend/tests/bug78271.phpt
+Zend/tests/bug79792.phpt
 Zend/tests/bug80255.phpt
 Zend/tests/call_user_functions/bug43426.phpt
 Zend/tests/code_before_loop_var_free.phpt
@@ -36,12 +42,29 @@ Zend/tests/constexpr/constant_expressions_exceptions_001.phpt
 Zend/tests/constexpr/constant_expressions_invalid_offset_type_error.phpt
 Zend/tests/dead_array_type_inference.phpt
 Zend/tests/dynamic_call/bug63173.phpt
+Zend/tests/dynamic_call/bug69167.phpt
+Zend/tests/errmsg/errmsg_022.phpt
+Zend/tests/foreach/bug35106.phpt
+Zend/tests/foreach/bug73792.phpt
+Zend/tests/foreach/bug76800.phpt
+Zend/tests/foreach/foreach_005.phpt
+Zend/tests/foreach/foreach_006.phpt
+Zend/tests/foreach/foreach_007.phpt
+Zend/tests/foreach/foreach_008.phpt
+Zend/tests/foreach/foreach_009.phpt
 Zend/tests/foreach/foreach_over_null.phpt
 Zend/tests/foreach/foreach_undefined.phpt
+Zend/tests/foreach/gh11222.phpt
 Zend/tests/foreach/goto_in_foreach.phpt
 Zend/tests/gc/bug67314.phpt
+Zend/tests/gc/gc_025.phpt
+Zend/tests/gh11244-001.phpt
+Zend/tests/gh11244-002.phpt
+Zend/tests/gh11244-003.phpt
+Zend/tests/gh12826.phpt
 Zend/tests/gh13142.phpt
 Zend/tests/gh15712.phpt
+Zend/tests/gh19613.phpt
 Zend/tests/globals_005.phpt
 Zend/tests/grammar/bug31341.phpt
 Zend/tests/grammar/bug35411.phpt
@@ -66,6 +89,7 @@ Zend/tests/jump/jump05.phpt
 Zend/tests/jump/jump14.phpt
 Zend/tests/list/bug40899.phpt
 Zend/tests/list/list_006.phpt
+Zend/tests/list/list_assign_ref_string_offset_error.phpt
 Zend/tests/loop_free_on_return.phpt
 Zend/tests/match/001.phpt
 Zend/tests/match/002.phpt
@@ -79,7 +103,9 @@ Zend/tests/match/040.phpt
 Zend/tests/match/041.phpt
 Zend/tests/match/047.phpt
 Zend/tests/match/match_of_phi_optimization.phpt
+Zend/tests/named_params/basic.phpt
 Zend/tests/named_params/defaults.phpt
+Zend/tests/named_params/references.phpt
 Zend/tests/namespaces/ns_039.phpt
 Zend/tests/nullable_types/nullable_type_parameters_do_not_have_default_value.phpt
 Zend/tests/oct_overflow_char.phpt
@@ -91,6 +117,7 @@ Zend/tests/oss_fuzz_64209.phpt
 Zend/tests/php_tag_only.phpt
 Zend/tests/remove_predecessor_of_pi_node.phpt
 Zend/tests/replace_pred_pi_node.phpt
+Zend/tests/return_ref_none.phpt
 Zend/tests/return_types/001.phpt
 Zend/tests/return_types/002.phpt
 Zend/tests/return_types/003.phpt
@@ -99,6 +126,8 @@ Zend/tests/return_types/030.phpt
 Zend/tests/return_types/bug71092.phpt
 Zend/tests/return_types/rfc001.phpt
 Zend/tests/return_types/void_allowed.phpt
+Zend/tests/str_offset_002.phpt
+Zend/tests/string_offset_optimization.phpt
 Zend/tests/switch/bug26281.phpt
 Zend/tests/switch/bug26801.phpt
 Zend/tests/switch/bug29944.phpt
@@ -127,6 +156,7 @@ Zend/tests/unset/unset_cv02.phpt
 Zend/tests/unset/unset_cv03.phpt
 Zend/tests/unset/unset_cv04.phpt
 Zend/tests/unset/unset_cv12.phpt
+Zend/tests/variadic/by_ref_error.phpt
 Zend/tests/zend_ini/gh16886.phpt
 Zend/tests/zend_ini/gh16892.phpt
 ext/opcache/tests/bug73654.phpt
@@ -142,6 +172,7 @@ ext/opcache/tests/jit/gh22004.phpt
 ext/opcache/tests/jmp_elim_002.phpt
 ext/opcache/tests/jmpz_jmp_elim.phpt
 ext/opcache/tests/opt/dce_011.phpt
+ext/opcache/tests/opt/dce_013.phpt
 ext/opcache/tests/range_inference_hang.phpt
 ext/opcache/tests/ssa_bug_010.phpt
 ext/opcache/tests/ssa_bug_011.phpt
@@ -203,6 +234,7 @@ tests/lang/bug44654.phpt
 tests/lang/bug55754.phpt
 tests/lang/comments.phpt
 tests/lang/comments2.phpt
+tests/lang/foreachLoop.005.phpt
 tests/lang/foreachLoop.017.phpt
 tests/lang/func_get_arg.001.phpt
 tests/lang/include_variation1.phpt
@@ -223,6 +255,7 @@ tests/lang/operators/operator_notequals_basic.phpt
 tests/lang/operators/operator_notequals_variation_64bit.phpt
 tests/lang/operators/operator_notidentical_variation_64bit.phpt
 tests/lang/operators/operator_spaceship_basic.phpt
+tests/lang/passByReference_009.phpt
 tests/output/ob_001.phpt
 tests/run-test/test001.phpt
 tests/run-test/test002.phpt

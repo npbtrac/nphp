@@ -25,9 +25,11 @@ use crate::array_items::{
 };
 use crate::key_texts::pack_key_bytes;
 use crate::name_hasher::NameHasher;
+use crate::reference_blocks::{ReferenceValue, SpreadSharing};
 #[cfg(not(nphp_runtime))]
 use crate::script_value::TextValue;
 use crate::value_rules::{NumberValue, PointerUse, ValueView};
+use crate::walk_records::move_walk_records;
 
 /// The use count of an array that is never freed: the empty one, and
 /// those written in the script of a compiled program.
@@ -42,6 +44,22 @@ pub const TABLE_FORM: u8 = 1;
 /// ([`WRITTEN_SEED`]), not with the numbers this process picked: they are
 /// worked out again before it gets a key.
 pub const WRITTEN_FORM: u8 = 3;
+/// The bit of the form of an array some elements of which may be
+/// references (`$list[0] = &$value`): a list, a table or a written table
+/// as the bits below it say. So every quick way that looks for one of the
+/// forms above leaves such an array to the ways that look through
+/// references, and an array without any pays for no look. Compiled code
+/// that compares a form with [`LIST_FORM`] sees it as a number below 0.
+pub const SHARED_FORM: u8 = 0x80;
+/// The bits of a form that say a table is one of [`WRITTEN_FORM`].
+const WRITTEN_BIT: u8 = 2;
+/// [`ArrayHeader::collector_marks`] of an array a `foreach` by reference
+/// walks ([`crate::walk_records`]): where its elements are moved, the
+/// walks are told.
+pub const WALKED_MARK: u8 = 1;
+/// The same of one with [`SHARED_FORM`] that has one reference at most:
+/// it is a plain array again once that one is a value again.
+const SOLE_MARK: u8 = 2;
 /// What the hashes of a [`WRITTEN_FORM`] table start from.
 pub const WRITTEN_SEED: (u64, u64) = (0x243F_6A88_85A3_08D3, 0x1319_8A2E_0370_7345);
 
@@ -753,7 +771,19 @@ impl<'array> ArrayView<'array> {
 
     #[inline(always)]
     pub fn is_list(self) -> bool {
-        self.find_header().block_form == LIST_FORM
+        self.find_header().block_form & TABLE_FORM == 0
+    }
+
+    /// Whether its hashes are of [`WRITTEN_SEED`].
+    #[inline(always)]
+    fn is_written(self) -> bool {
+        self.find_header().block_form & WRITTEN_BIT != 0
+    }
+
+    /// Whether some of its elements may be references ([`SHARED_FORM`]).
+    #[inline(always)]
+    pub fn has_references(self) -> bool {
+        self.find_header().block_form & SHARED_FORM != 0
     }
 
     /// Whether it is a list as `[1, 2]` makes one: every place has its
@@ -794,7 +824,30 @@ impl<'array> ArrayView<'array> {
         }
         // Safety: the place is one of those used, which all hold a value.
         let item_value = unsafe { &*self.find_items().add(place_index) };
+        (!item_value.is_unset()).then_some(item_value.see_through())
+    }
+
+    /// The element at a place, a reference when it is one; `None` as
+    /// [`Self::find_place_value`].
+    #[inline(always)]
+    pub fn find_place_element(self, place_index: usize) -> Option<&'array ItemValue> {
+        if place_index >= self.count_places() {
+            return None;
+        }
+        // Safety: as above.
+        let item_value = unsafe { &*self.find_items().add(place_index) };
         (!item_value.is_unset()).then_some(item_value)
+    }
+
+    /// The value a call gets of a place of the array of its values: a
+    /// reference only where [`ArrayValue::settle_arguments`] left one, in a
+    /// list that doesn't say it has any.
+    #[allow(dead_code)]
+    pub fn find_call_value(self, place_index: usize) -> Option<&'array ItemValue> {
+        match self.has_references() {
+            true => self.find_place_value(place_index),
+            false => self.find_place_element(place_index),
+        }
     }
 
     /// The value and the string key of a place of a table: `None` for a
@@ -806,7 +859,7 @@ impl<'array> ArrayView<'array> {
         place_index: usize,
     ) -> Option<(&'array ItemValue, &'array KeyText)> {
         let array_header = self.find_header();
-        if array_header.block_form == LIST_FORM || place_index >= array_header.used_count as usize {
+        if self.is_list() || place_index >= array_header.used_count as usize {
             return None;
         }
         // Safety: the place is one of those used of a table, which hold a
@@ -821,7 +874,7 @@ impl<'array> ArrayView<'array> {
             {
                 return None;
             }
-            Some((item_value, &*(key_address as *const KeyText)))
+            Some((item_value.see_through(), &*(key_address as *const KeyText)))
         }
     }
 
@@ -835,7 +888,7 @@ impl<'array> ArrayView<'array> {
     ) -> Option<(usize, &'array ItemValue, Result<i64, &'array KeyText>)> {
         let array_header = self.find_header();
         let place_count = array_header.used_count as usize;
-        let is_list = array_header.block_form == LIST_FORM;
+        let is_list = self.is_list();
         let mut place_index = place_index;
         // Safety: the places below the count of those used hold values,
         // and in a table their keys and hashes; a key with the flag of a
@@ -849,6 +902,7 @@ impl<'array> ArrayView<'array> {
                 }
                 let item_value = &*item_address.add(place_index);
                 if !item_value.is_unset() {
+                    let item_value = item_value.see_through();
                     if is_list {
                         return Some((place_index, item_value, Ok(place_index as i64)));
                     }
@@ -866,6 +920,14 @@ impl<'array> ArrayView<'array> {
                 place_index += 1;
             }
         }
+    }
+
+    /// How many elements are at the places before one: where that place's
+    /// own goes when the places of those taken out are closed up.
+    fn count_elements_before(self, end_place: usize) -> usize {
+        (0..end_place.min(self.count_places()))
+            .filter(|&place_index| self.find_place_element(place_index).is_some())
+            .count()
     }
 
     /// The first place with a value from `place_index` on.
@@ -899,6 +961,11 @@ impl<'array> ArrayView<'array> {
             .then_some(new_place as usize)
     }
 
+    /// Where the array's own pointer is.
+    pub fn find_pointer_place(self) -> usize {
+        self.find_header().pointer_place as usize
+    }
+
     /// The place of the element the array's own pointer is at: the next one
     /// there is, when its own was taken out.
     #[inline(always)]
@@ -907,10 +974,10 @@ impl<'array> ArrayView<'array> {
     }
 
     /// The first of its values, one after the other, when it is a list; the
-    /// others are at once after it.
+    /// others are at once after it. `None` for one with references.
     #[allow(dead_code)]
     pub fn find_first_item(self) -> Option<*const ItemValue> {
-        (self.is_list() && self.count_places() == self.count_elements())
+        (self.find_header().block_form == LIST_FORM && self.count_places() == self.count_elements())
             .then(|| self.find_items() as *const ItemValue)
     }
 
@@ -991,7 +1058,7 @@ impl<'array> ArrayView<'array> {
     #[inline(always)]
     pub fn find_key_place(self, array_key: ArrayKey<'_>) -> Option<usize> {
         let array_header = self.find_header();
-        if array_header.block_form == LIST_FORM {
+        if self.is_list() {
             let ArrayKey::WholeNumber(key_number) = array_key else {
                 return None;
             };
@@ -1019,7 +1086,7 @@ impl<'array> ArrayView<'array> {
     #[inline(always)]
     pub fn find_text_quickly(self, key_bytes: &[u8]) -> Option<&'array ItemValue> {
         let array_header = self.find_header();
-        if array_header.block_form == LIST_FORM || array_header.element_count == 0 {
+        if self.is_list() || array_header.element_count == 0 {
             return None;
         }
         self.find_quick_text(ByteKey::create_key(key_bytes))
@@ -1031,7 +1098,7 @@ impl<'array> ArrayView<'array> {
     #[inline(always)]
     pub fn find_held_text(self, held_key: HeldKey<'_>) -> Option<&'array ItemValue> {
         let array_header = self.find_header();
-        if array_header.block_form == LIST_FORM || array_header.element_count == 0 {
+        if self.is_list() || array_header.element_count == 0 {
             return None;
         }
         self.find_quick_text(held_key)
@@ -1048,6 +1115,7 @@ impl<'array> ArrayView<'array> {
         let key_bytes = searched_key.key_bytes;
         let array_header = self.find_header();
         if array_header.block_form == LIST_FORM
+            || self.has_references()
             || array_header.key_marks & NUMBER_KEYS_MARK != 0
             || key_bytes.len() > 16
         {
@@ -1203,7 +1271,7 @@ impl<'array> ArrayView<'array> {
                 }
                 return None;
             }
-            if used_count > MOST_HINTED_PLACES as usize {
+            if self.has_references() || used_count > MOST_HINTED_PLACES as usize {
                 return None;
             }
             let hinted_place = self.find_place_hint(key_number).load(Ordering::Relaxed) as usize;
@@ -1234,7 +1302,7 @@ impl<'array> ArrayView<'array> {
             if (*array_header).block_form == LIST_FORM {
                 return None;
             }
-            if (*array_header).used_count > MOST_HINTED_PLACES {
+            if self.has_references() || (*array_header).used_count > MOST_HINTED_PLACES {
                 return None;
             }
             let hinted_place = self
@@ -1264,9 +1332,25 @@ impl<'array> ArrayView<'array> {
         if self.find_header().element_count == 0 {
             return None;
         }
+        if self.has_references() {
+            return self.find_shared_item(ArrayKey::WholeNumber(key_number));
+        }
         let place_index = self.find_hashed_number(key_number)?;
         // Safety: a lookup's place is below the count of those used.
         Some(unsafe { NonNull::new_unchecked(self.find_items().add(place_index)) })
+    }
+
+    /// The address of the value of a key's element, or of its reference's,
+    /// in an array with [`SHARED_FORM`].
+    #[cold]
+    #[inline(never)]
+    fn find_shared_item(self, array_key: ArrayKey<'_>) -> Option<NonNull<ItemValue>> {
+        let place_index = self.find_key_place(array_key)?;
+        // Safety: a lookup's place is below the count of those used.
+        unsafe {
+            let item_address = self.find_items().add(place_index);
+            Some(NonNull::from((*item_address).see_through_mut()))
+        }
     }
 
     /// [`Self::find_text_item`], as an address: on its own, as
@@ -1303,6 +1387,9 @@ impl<'array> ArrayView<'array> {
         let array_header = self.find_header();
         if array_header.element_count == 0 {
             return None;
+        }
+        if self.has_references() {
+            return self.find_shared_item(ArrayKey::TextKey(key_bytes));
         }
         let found_place = if array_header.block_form == WRITTEN_FORM {
             self.find_written_text(key_bytes)
@@ -1342,7 +1429,7 @@ impl<'array> ArrayView<'array> {
     fn read_found_place(self, place_index: usize) -> &'array ItemValue {
         debug_assert!(self.find_place_value(place_index).is_some());
         // Safety: a lookup's place is below the count of those used.
-        unsafe { &*self.find_items().add(place_index) }
+        unsafe { (*self.find_items().add(place_index)).see_through() }
     }
 
     /// The place of a string key whose hash (of this process) is known,
@@ -1355,8 +1442,7 @@ impl<'array> ArrayView<'array> {
         is_same_text: impl Fn(&KeyText) -> bool,
         find_bytes: impl Fn() -> &'key [u8],
     ) -> Option<usize> {
-        let block_form = self.find_header().block_form;
-        if block_form == LIST_FORM {
+        if self.is_list() {
             return None;
         }
         // Where this key was found last in this table, as a whole
@@ -1387,7 +1473,7 @@ impl<'array> ArrayView<'array> {
                 }
             }
         }
-        let found_place = if block_form == WRITTEN_FORM {
+        let found_place = if self.is_written() {
             self.find_table_place(ArrayKey::TextKey(find_bytes()))
         } else {
             self.find_hash_place(key_hash, |key_place| {
@@ -1696,7 +1782,7 @@ impl<'array> ArrayView<'array> {
     #[inline(always)]
     pub fn lacks_text_keys(self) -> bool {
         let array_header = self.find_header();
-        array_header.block_form == LIST_FORM
+        self.is_list()
             || array_header.key_marks & NUMBER_KEYS_MARK != 0
             || array_header.element_count == 0
     }
@@ -1793,7 +1879,7 @@ impl<'array> ArrayView<'array> {
     /// What the hashes of the table's keys start from.
     #[inline(always)]
     fn find_seed(self) -> (u64, u64) {
-        if self.find_header().block_form == WRITTEN_FORM {
+        if self.is_written() {
             WRITTEN_SEED
         } else {
             find_hash_seed()
@@ -1873,7 +1959,7 @@ impl<'array> ArrayView<'array> {
     }
 
     #[inline(always)]
-    fn find_items(self) -> *mut ItemValue {
+    pub(crate) fn find_items(self) -> *mut ItemValue {
         // Safety: the values follow the header.
         unsafe {
             (self.header_address.as_ptr() as *mut u8).add(ARRAY_HEADER_SIZE) as *mut ItemValue
@@ -1983,9 +2069,12 @@ unsafe fn find_count_place(
 
 /// Frees an array nothing uses any more, with all it held. The arrays
 /// inside it that nothing else uses wait in a chain (their `next_key`), so
-/// no depth of arrays takes the stack.
+/// no depth of arrays takes the stack. It never unwinds (`extern "C"`):
+/// where a value is written over an array, the new one would have to wait
+/// on the stack for that, written there in parts and read whole, which the
+/// processor is slow at.
 #[inline(never)]
-unsafe fn release_block(first_header: *mut ArrayHeader) {
+unsafe extern "C" fn release_block(first_header: *mut ArrayHeader) {
     // Safety: a block with no use left is ours, with its one value,
     // which is taken once.
     unsafe {
@@ -2001,7 +2090,10 @@ unsafe fn release_block(first_header: *mut ArrayHeader) {
             let item_address = array_view.find_items();
             let mut inner_header = core::ptr::null_mut();
             if (*item_address).is_block() {
-                match item_address.read().take_array() {
+                match ItemValue::take_from(item_address)
+                    .settle_reference()
+                    .take_array()
+                {
                     Ok(inner_array) if (*inner_array.header_address.as_ptr()).use_count == 1 => {
                         inner_header = inner_array.header_address.as_ptr();
                         core::mem::forget(inner_array);
@@ -2044,7 +2136,8 @@ unsafe fn release_block_chain(first_header: *mut ArrayHeader) {
                 if !(*item_address).is_block() {
                     continue;
                 }
-                let item_value = item_address.read();
+                // With the array of a reference only this one used.
+                let item_value = ItemValue::take_from(item_address).settle_reference();
                 match item_value.take_array() {
                     Ok(inner_array) => {
                         let inner_header = inner_array.header_address.as_ptr();
@@ -2205,7 +2298,7 @@ unsafe fn fill_kept_block(
             pointer_place: 0,
             next_key,
         });
-        kept_view.find_items().write(item_value);
+        item_value.write_new(kept_view.find_items());
         if is_table {
             // The index as a new table of this key has it.
             forget_last_miss();
@@ -2350,6 +2443,9 @@ unsafe fn free_last_places(array_view: ArrayView<'_>) {
         }
         (*array_header).used_count = used_count;
         (*array_header).pointer_place = (*array_header).pointer_place.min(used_count);
+        move_walks(array_view, (array_view, false), |walked_place| {
+            walked_place.min(used_count as usize)
+        });
     }
 }
 
@@ -2492,6 +2588,27 @@ impl ArrayValue {
         self.find_view().find_header().use_count == 1
     }
 
+    /// Whether a `foreach` by reference walks it, or walked it.
+    #[inline(always)]
+    pub fn is_walked(&self) -> bool {
+        self.find_view().find_header().collector_marks & WALKED_MARK != 0
+    }
+
+    /// Says whether a `foreach` by reference walks the array, which is no
+    /// constant.
+    pub fn mark_walked(&mut self, is_walked: bool) {
+        assert!(self.find_view().find_header().use_count != UNCOUNTED_USES);
+        // Safety: the header of an array that can be written.
+        unsafe {
+            let array_header = self.header_address.as_ptr();
+            if is_walked {
+                (*array_header).collector_marks |= WALKED_MARK;
+            } else {
+                (*array_header).collector_marks &= !WALKED_MARK;
+            }
+        }
+    }
+
     /// `$list = []` for a list nothing else uses, with room for
     /// [`MOST_KEPT_ROOM`] values at most: its values are let go of and its
     /// room stays, for the values the script gives it next. `false`, with
@@ -2579,7 +2696,7 @@ impl ArrayValue {
             if let Some(added_item) = added_item
                 && written_count < room_count
             {
-                item_start.add(written_count as usize).write(added_item);
+                added_item.write_new(item_start.add(written_count as usize));
                 new_count += 1;
                 done_count = 2;
             }
@@ -2605,7 +2722,7 @@ impl ArrayValue {
             if (*array_header).room_count == 0 || !self.empty_list() {
                 return false;
             }
-            self.find_view().find_items().write(item_value);
+            item_value.write_new(self.find_view().find_items());
             (*array_header).used_count = 1;
             (*array_header).element_count = 1;
             (*array_header).next_key = 1;
@@ -2657,6 +2774,7 @@ impl ArrayValue {
         let used_count = own_header.used_count as usize;
         if own_header.use_count != 1
             || own_header.block_form != other_header.block_form
+            || own_view.has_references()
             // A list's room in PHP, which a copy has too.
             || (own_header.block_form == LIST_FORM
                 && own_header.key_marks != other_header.key_marks)
@@ -2776,7 +2894,7 @@ impl ArrayValue {
             // The read that follows a write finds it at once.
             array_view.write_text_hint(ByteKey::create_key(key_text.find_bytes()), place_index);
             let item_address = array_view.find_items().add(place_index);
-            item_address.write(item_value);
+            item_value.write_new(item_address);
             *array_view.find_keys().add(place_index) = key_text.into_word();
             *array_view.find_hashes().add(place_index) = missed_key.key_hash;
             write_index_place(
@@ -2884,7 +3002,7 @@ impl ArrayValue {
             return None;
         }
         // Safety: the array is the caller's own, and the place is used.
-        Some(unsafe { &mut *self.find_view().find_items().add(place_index) })
+        Some(unsafe { (*self.find_view().find_items().add(place_index)).see_through_mut() })
     }
 
     /// The value at a place [`Self::find_own_place`] or
@@ -2893,7 +3011,294 @@ impl ArrayValue {
     pub fn find_place_mut(&mut self, place_index: usize) -> &mut ItemValue {
         assert!(self.is_unshared() && place_index < self.find_view().count_places());
         // Safety: the array is the caller's own, and the place is used.
-        unsafe { &mut *self.find_view().find_items().add(place_index) }
+        unsafe { (*self.find_view().find_items().add(place_index)).see_through_mut() }
+    }
+
+    /// Makes the element at a place [`Self::find_own_place`] or
+    /// [`Self::insert_item`] gave a reference, if it is none: one use of
+    /// it more. `None` past a memory limit.
+    pub fn share_place(&mut self, place_index: usize) -> Option<ReferenceValue> {
+        assert!(self.is_unshared());
+        self.share_walked_place(place_index)
+    }
+
+    /// [`Self::share_place`] in an array a `foreach` by reference walks,
+    /// which others may use too: they get the reference with it.
+    pub fn share_walked_place(&mut self, place_index: usize) -> Option<ReferenceValue> {
+        let array_view = self.find_view();
+        assert!(
+            array_view.find_header().use_count != UNCOUNTED_USES
+                && place_index < array_view.count_places()
+        );
+        // Safety: the array is no constant, and the place is used: its
+        // value goes to the reference, which takes its place.
+        unsafe {
+            let item_address = self.find_view().find_items().add(place_index);
+            if let Some(shared_value) = (*item_address).view_reference() {
+                return Some(shared_value.clone());
+            }
+            let held_value = (*item_address).clone();
+            let shared_value = ReferenceValue::create_reference(held_value)?;
+            (*item_address).write_over(ItemValue::create_shared(shared_value.clone()));
+            self.mark_references();
+            Some(shared_value)
+        }
+    }
+
+    /// The number at a place of the array, whole or not; `None` for any
+    /// other value and past the last place.
+    #[inline(always)]
+    pub fn read_place_number(&self, place_index: usize) -> Option<ItemValue> {
+        let array_view = self.find_view();
+        if place_index >= array_view.count_places() {
+            return None;
+        }
+        // Safety: the place is one of the array's.
+        let held_item = unsafe { &*array_view.find_items().add(place_index) };
+        held_item.is_number().then(|| held_item.clone())
+    }
+
+    /// The element at a whole number of a list of the caller's own, when it
+    /// is a reference: one use of it more.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn find_shared_element(&self, key_number: i64) -> Option<ReferenceValue> {
+        let array_view = self.find_view();
+        let array_header = array_view.find_header();
+        if array_header.use_count != 1
+            || array_header.block_form != LIST_FORM | SHARED_FORM
+            || key_number as u64 >= u64::from(array_header.used_count)
+        {
+            return None;
+        }
+        // Safety: the place is one of the list's.
+        unsafe { &*array_view.find_items().add(key_number as usize) }
+            .view_reference()
+            .cloned()
+    }
+
+    /// The places of an array of the caller's own, to change plain values
+    /// in; `None` for one others use.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn find_unshared_items(&mut self) -> Option<&mut [ItemValue]> {
+        let array_view = self.find_view();
+        // Safety: nothing else uses the array, which stays borrowed.
+        (array_view.find_header().use_count == 1).then(|| unsafe {
+            core::slice::from_raw_parts_mut(array_view.find_items(), array_view.count_places())
+        })
+    }
+
+    /// Puts `new_number` over the number at a place of an array of the
+    /// caller's own.
+    #[inline(always)]
+    pub fn write_place_number(&mut self, place_index: usize, new_number: ItemValue) {
+        let array_view = self.find_view();
+        assert!(array_view.find_header().use_count == 1 && place_index < array_view.count_places());
+        // Safety: the array is the caller's own, and the place is one of
+        // its places; a number has nothing to let go of.
+        unsafe {
+            let item_address = array_view.find_items().add(place_index);
+            debug_assert!((*item_address).is_number());
+            item_address.write(new_number);
+        }
+    }
+
+    /// `name(...$list)`: makes those elements references that parameters
+    /// `&$name` take (`shared_parameters`, [`SpreadSharing`]), the first at
+    /// the call's place `first_position`.
+    #[cold]
+    #[inline(never)]
+    pub fn share_elements(
+        &mut self,
+        first_position: usize,
+        spread_sharing: SpreadSharing<'_>,
+    ) -> Result<(), ArrayFailure> {
+        let last_position = first_position + self.find_view().count_elements();
+        if !(first_position..last_position).any(|position| spread_sharing.is_shared(position)) {
+            return Ok(());
+        }
+        self.make_own()?;
+        let mut argument_position = first_position;
+        for place_index in 0..self.find_view().count_places() {
+            if self.find_view().find_place_value(place_index).is_none() {
+                continue;
+            }
+            // The call fails.
+            if self.find_view().find_place_text(place_index).is_some() {
+                break;
+            }
+            if spread_sharing.is_shared(argument_position) {
+                self.share_place(place_index)
+                    .ok_or(ArrayFailure::MemoryShortage)?;
+            }
+            argument_position += 1;
+        }
+        Ok(())
+    }
+
+    /// Adds the elements of another array to a call's values: its
+    /// references too, and those nothing else uses.
+    #[cold]
+    #[inline(never)]
+    pub fn add_arguments(&mut self, other_view: ArrayView<'_>) -> Result<(), ArrayFailure> {
+        // The call fails.
+        if other_view.has_text_keys() {
+            return self.add_spread(other_view, 0);
+        }
+        self.make_own()?;
+        for place_index in 0..other_view.count_places() {
+            let Some(item_value) = other_view.find_place_element(place_index) else {
+                continue;
+            };
+            let own_place = self.open_next_place()?;
+            match item_value.view_reference() {
+                Some(shared_value) => self.write_reference(own_place, shared_value.clone()),
+                None => self
+                    .find_place_mut(own_place)
+                    .write_over(item_value.clone()),
+            }
+        }
+        Ok(())
+    }
+
+    /// The values of a call, as what it calls gets them, in a plain list:
+    /// references for parameters `&$name` alone, where the array has them.
+    /// `give_warning` is told of each other value of such a parameter, by
+    /// its place. An array with strings for keys, which no call takes, is
+    /// given back. `None` past a memory limit.
+    #[cold]
+    #[inline(never)]
+    pub fn settle_arguments(
+        &self,
+        spread_sharing: SpreadSharing<'_>,
+        mut give_warning: impl FnMut(usize),
+    ) -> Option<ArrayValue> {
+        let array_view = self.find_view();
+        if array_view.has_text_keys() {
+            return Some(self.clone());
+        }
+        let mut next_place = 0;
+        ArrayValue::create_list(array_view.count_elements(), |argument_position| {
+            // Can't fail: the array has that many elements.
+            let place_index = array_view
+                .find_next_place(next_place)
+                .expect("one more element");
+            next_place = place_index + 1;
+            // Safety: the place is one of the array's, just found.
+            let held_item = unsafe { &*array_view.find_items().add(place_index) };
+            let is_shared = spread_sharing.is_shared(argument_position);
+            let is_given = is_shared && held_item.is_reference() && !spread_sharing.gives_values();
+            if is_shared && !is_given && spread_sharing.gives_warnings() {
+                give_warning(argument_position);
+            }
+            if is_given {
+                held_item.clone()
+            } else {
+                held_item.see_through().clone()
+            }
+        })
+    }
+
+    /// Looks at whether a list [`Self::create_list`] made has references.
+    pub fn note_references(&mut self) {
+        let array_view = self.find_view();
+        // Safety: every place of such a list has its value, and the list is
+        // the caller's own.
+        unsafe {
+            let has_reference = (0..array_view.count_places())
+                .any(|place_index| (*array_view.find_items().add(place_index)).is_reference());
+            if has_reference {
+                self.write_shared_form(true);
+            }
+        }
+    }
+
+    /// Puts a reference at a place [`Self::share_place`] is for, in the
+    /// place of what it had.
+    pub fn write_reference(&mut self, place_index: usize, shared_value: ReferenceValue) {
+        assert!(self.is_unshared() && place_index < self.find_view().count_places());
+        self.mark_references();
+        // Safety: the array is the caller's own, and the place is used.
+        unsafe {
+            (*self.find_view().find_items().add(place_index))
+                .write_over(ItemValue::create_shared(shared_value));
+        }
+    }
+
+    /// Makes the element at a place a value like any other again, when it
+    /// is a reference nothing else uses. The caller's own array.
+    pub fn settle_place(&mut self, place_index: usize) {
+        if !self.is_unshared() || place_index >= self.find_view().count_places() {
+            return;
+        }
+        // Safety: the array is the caller's own, and the place is used;
+        // its value is taken once, for the one put there.
+        unsafe {
+            let item_address = self.find_view().find_items().add(place_index);
+            if !(*item_address).is_reference() {
+                return;
+            }
+            item_address.write(item_address.read().settle_reference());
+            let array_header = self.header_address.as_ptr();
+            if !(*item_address).is_reference() && (*array_header).collector_marks & SOLE_MARK != 0 {
+                (*array_header).collector_marks &= !SOLE_MARK;
+                (*array_header).block_form &= !SHARED_FORM;
+            }
+        }
+    }
+
+    /// Makes every reference nothing else uses a value like any other
+    /// again, in an array of the caller's own: a plain array again, when
+    /// none is left.
+    pub fn settle_references(&mut self) {
+        if !self.find_view().has_references() || !self.is_unshared() {
+            return;
+        }
+        // Safety: as in [`Self::settle_place`].
+        unsafe {
+            let mut has_reference = false;
+            for place_index in 0..self.find_view().count_places() {
+                let item_address = self.find_view().find_items().add(place_index);
+                if (*item_address).is_reference() {
+                    item_address.write(item_address.read().settle_reference());
+                    has_reference |= (*item_address).is_reference();
+                }
+            }
+            self.write_shared_form(has_reference);
+        }
+    }
+
+    /// Before the array of the caller gets one more reference.
+    pub fn mark_references(&mut self) {
+        // Safety: the header of an array of the caller's own.
+        unsafe {
+            let array_header = self.header_address.as_ptr();
+            if (*array_header).block_form & SHARED_FORM == 0 {
+                (*array_header).block_form |= SHARED_FORM;
+                (*array_header).collector_marks |= SOLE_MARK;
+            } else {
+                (*array_header).collector_marks &= !SOLE_MARK;
+            }
+        }
+    }
+
+    /// Says whether an array of the caller's own has references, once
+    /// they were looked at.
+    ///
+    /// # Safety
+    /// It has none when `has_reference` says so.
+    unsafe fn write_shared_form(&mut self, has_reference: bool) {
+        // Safety: the header of an array of the caller's own.
+        unsafe {
+            let array_header = self.header_address.as_ptr();
+            (*array_header).collector_marks &= !SOLE_MARK;
+            if has_reference {
+                (*array_header).block_form |= SHARED_FORM;
+            } else {
+                (*array_header).block_form &= !SHARED_FORM;
+            }
+        }
     }
 
     /// Makes an array another use of which has its pointer past the end one
@@ -2997,10 +3402,7 @@ impl ArrayValue {
                 // A list whose last elements were taken off may have another.
                 && (*array_header).next_key & NEXT_KEY_BITS == i64::from(used_count)
             {
-                self.find_view()
-                    .find_items()
-                    .add(used_count as usize)
-                    .write(item_value);
+                item_value.write_new(self.find_view().find_items().add(used_count as usize));
                 (*array_header).used_count = used_count + 1;
                 (*array_header).element_count += 1;
                 (*array_header).next_key = i64::from(used_count) + 1;
@@ -3120,9 +3522,14 @@ impl ArrayValue {
 
     /// `$list[][...] = ...`: a new element, `null`, to write.
     pub fn open_next_item(&mut self) -> Result<&mut ItemValue, ArrayFailure> {
-        let place_index = self.append_slowly(ItemValue::NULL_VALUE)?;
+        let place_index = self.open_next_place()?;
         // Safety: the place was just written.
         Ok(unsafe { &mut *self.find_view().find_items().add(place_index) })
+    }
+
+    /// [`Self::open_next_item`]'s place.
+    pub fn open_next_place(&mut self) -> Result<usize, ArrayFailure> {
+        self.append_slowly(ItemValue::NULL_VALUE)
     }
 
     /// A list of `value_count` values, each from `give_value` by its place;
@@ -3179,8 +3586,8 @@ impl ArrayValue {
             unsafe {
                 let mut next_item = self.find_view().find_items().add(used_count as usize);
                 for place_index in 0..other_view.count_places() {
-                    if let Some(item_value) = other_view.find_place_value(place_index) {
-                        next_item.write(item_value.clone());
+                    if let Some(item_value) = other_view.find_place_element(place_index) {
+                        next_item.write(item_value.copy_item());
                         next_item = next_item.add(1);
                     }
                 }
@@ -3189,6 +3596,9 @@ impl ArrayValue {
                 (*array_header).used_count = new_count;
                 (*array_header).element_count += other_count as u32;
                 (*array_header).next_key = i64::from(new_count);
+                if other_view.has_references() {
+                    self.write_shared_form(true);
+                }
             }
             return Ok(());
         }
@@ -3200,9 +3610,13 @@ impl ArrayValue {
         // The hashes of an array written in the script are of another seed.
         let has_hashes = other_view.find_header().block_form == TABLE_FORM;
         for place_index in 0..other_view.count_places() {
-            let Some(item_value) = other_view.find_place_value(place_index) else {
+            let Some(item_value) = other_view.find_place_element(place_index) else {
                 continue;
             };
+            if item_value.is_reference() {
+                self.add_reference(other_view, place_index)?;
+                continue;
+            }
             let Some(key_text) = other_view.find_place_text(place_index) else {
                 self.append_item(item_value.clone())?;
                 continue;
@@ -3239,6 +3653,51 @@ impl ArrayValue {
         Ok(())
     }
 
+    /// Adds, or writes over, the element of [`Self::add_each`] or
+    /// [`Self::add_missing`] that is a reference: the same reference, when
+    /// something else uses it.
+    #[cold]
+    #[inline(never)]
+    fn add_reference(
+        &mut self,
+        other_view: ArrayView<'_>,
+        place_index: usize,
+    ) -> Result<(), ArrayFailure> {
+        let Some(item_value) = other_view.find_place_element(place_index) else {
+            return Ok(());
+        };
+        let own_place = match other_view.find_place_text(place_index) {
+            None => self.append_slowly(ItemValue::NULL_VALUE)?,
+            Some(key_text) => {
+                let array_key = other_view.find_place_key(place_index);
+                match self.find_own_place(array_key)? {
+                    Some(own_place) => own_place,
+                    None => {
+                        self.insert_item(array_key, Some(key_text.clone()), ItemValue::NULL_VALUE)?
+                    }
+                }
+            }
+        };
+        self.write_element(own_place, item_value.copy_item());
+        Ok(())
+    }
+
+    /// Puts an element at a place, in the place of the one it had: a
+    /// reference stays one.
+    fn write_element(&mut self, place_index: usize, item_value: ItemValue) {
+        match item_value.take_reference() {
+            Ok(shared_value) => self.write_reference(place_index, shared_value),
+            Err(item_value) => {
+                assert!(self.is_unshared() && place_index < self.find_view().count_places());
+                // Safety: the array is the caller's own, and the place is
+                // used.
+                unsafe {
+                    (*self.find_view().find_items().add(place_index)).write_over(item_value);
+                }
+            }
+        }
+    }
+
     /// The first elements of an array being made: another one's, whose keys
     /// stay. Alone, it is that array, once more.
     fn take_spread(
@@ -3252,7 +3711,7 @@ impl ArrayValue {
             if room_count as u64 > MOST_ROOM {
                 return Err(ArrayFailure::MemoryShortage);
             }
-            if other_view.find_header().block_form == WRITTEN_FORM {
+            if other_view.is_written() {
                 new_array.rebuild_block(true, room_count as u32)?;
             } else {
                 new_array.copy_block(room_count as u32)?;
@@ -3730,7 +4189,7 @@ impl ArrayValue {
             let array_header = self.header_address.as_ptr();
             let array_view = self.find_view();
             (*array_header).element_count -= 1;
-            let is_table = (*array_header).block_form != LIST_FORM;
+            let is_table = !array_view.is_list();
             if is_table {
                 clear_index_position(array_view, find_index_position(array_view, place_index));
                 release_key(array_view, place_index);
@@ -3768,11 +4227,17 @@ impl ArrayValue {
                     (*array_header).used_count = new_count as u32;
                     (*array_header).pointer_place =
                         (*array_header).pointer_place.min(new_count as u32);
+                    move_walks(array_view, (array_view, false), |walked_place| {
+                        walked_place.min(new_count)
+                    });
                 } else {
                     self.fit_holed_room();
                 }
             } else if place_index == last_place {
                 free_last_places(array_view);
+            }
+            if (*array_header).element_count == 0 {
+                self.write_shared_form(false);
             }
             drop(old_item);
         }
@@ -3800,7 +4265,7 @@ impl ArrayValue {
     /// it ([`Self::fit_holed_room`]).
     pub fn exceeds_php_room(&self) -> bool {
         let array_header = self.find_view().find_header();
-        array_header.block_form == LIST_FORM
+        self.find_view().is_list()
             && u64::from(array_header.room_count) > find_php_room(array_header)
     }
 
@@ -3841,11 +4306,16 @@ impl ArrayValue {
         while let Some(place_index) = other_view.find_next_place(next_place) {
             next_place = place_index + 1;
             let array_key = other_view.find_place_key(place_index);
-            if let Some(item_value) = other_view.find_place_value(place_index)
+            if let Some(item_value) = other_view.find_place_element(place_index)
                 && self.find_view().find_key_place(array_key).is_none()
             {
-                let key_text = other_view.find_place_text(place_index);
-                self.insert_item(array_key, key_text.cloned(), item_value.clone())?;
+                let key_text = other_view.find_place_text(place_index).cloned();
+                if item_value.is_reference() {
+                    let own_place = self.insert_item(array_key, key_text, ItemValue::NULL_VALUE)?;
+                    self.write_element(own_place, item_value.copy_item());
+                } else {
+                    self.insert_item(array_key, key_text, item_value.clone())?;
+                }
             }
         }
         Ok(())
@@ -3948,7 +4418,7 @@ impl ArrayValue {
                     0
                 }
             };
-            array_view.find_items().add(place_index).write(item_value);
+            item_value.write_new(array_view.find_items().add(place_index));
             *array_view.find_keys().add(place_index) = key_number;
             *array_view.find_hashes().add(place_index) = key_hash;
             let room_count = (*array_header).room_count;
@@ -4013,7 +4483,7 @@ impl ArrayValue {
         unsafe {
             let new_header = new_array.header_address.as_ptr();
             let new_view = new_array.find_view();
-            new_view.find_items().write(item_value);
+            item_value.write_new(new_view.find_items());
             (*new_header).used_count = 1;
             (*new_header).element_count = 1;
             (*new_header).next_key = next_key;
@@ -4142,7 +4612,7 @@ impl ArrayValue {
         let array_header = self.find_view().find_header();
         let (used_count, room_count) = (array_header.used_count, array_header.room_count);
         let element_count = array_header.element_count;
-        let is_written = array_header.block_form == WRITTEN_FORM;
+        let is_written = self.find_view().is_written();
         if used_count < room_count && !is_written {
             return if self.is_unshared() {
                 Ok(())
@@ -4193,6 +4663,9 @@ impl ArrayValue {
                 array_view.find_keys(),
                 array_view.find_hashes(),
             );
+            move_walks(array_view, (array_view, false), |walked_place| {
+                array_view.count_elements_before(walked_place)
+            });
             let old_pointer = (*array_header).pointer_place as usize;
             let mut new_pointer = None;
             let mut new_place = 0;
@@ -4326,11 +4799,17 @@ impl ArrayValue {
                 (*new_header.as_ptr()).use_count = 1;
                 (*new_header.as_ptr()).collector_marks = 0;
                 new_array.copy_header_from(old_header);
+                let mut has_reference = false;
                 let new_view = new_array.find_view();
                 for place_index in 0..old_header.used_count as usize {
                     let item_address = new_view.find_items().add(place_index);
                     if (*item_address).is_block() {
-                        core::mem::forget((*item_address).clone());
+                        if (*item_address).is_reference() {
+                            item_address.write((*item_address).copy_item());
+                            has_reference |= (*item_address).is_reference();
+                        } else {
+                            (*item_address).count_use();
+                        }
                     }
                     if is_table
                         && *new_view.find_hashes().add(place_index) & TEXT_KEY_FLAG != 0
@@ -4340,6 +4819,10 @@ impl ArrayValue {
                         core::mem::forget((*key_address).clone());
                     }
                 }
+                new_array.write_shared_form(has_reference);
+                move_walks(old_view, (new_array.find_view(), true), |place_index| {
+                    place_index
+                });
                 *self = new_array;
             }
             return Ok(());
@@ -4357,10 +4840,16 @@ impl ArrayValue {
                 used_count,
             );
             let item_start = new_view.find_items();
+            let mut has_reference = false;
             for place_index in 0..used_count {
                 let item_address = item_start.add(place_index);
                 if (*item_address).is_block() {
-                    core::mem::forget((*item_address).clone());
+                    if (*item_address).is_reference() {
+                        item_address.write((*item_address).copy_item());
+                        has_reference |= (*item_address).is_reference();
+                    } else {
+                        (*item_address).count_use();
+                    }
                 }
             }
             if is_table {
@@ -4391,6 +4880,10 @@ impl ArrayValue {
                 }
             }
             new_array.copy_header_from(old_view.find_header());
+            new_array.write_shared_form(has_reference);
+            move_walks(old_view, (new_array.find_view(), true), |place_index| {
+                place_index
+            });
         }
         *self = new_array;
         Ok(())
@@ -4419,7 +4912,7 @@ impl ArrayValue {
     /// Replaces this use with a table (or a list) of the elements there
     /// are, with none of the places of those taken out.
     fn rebuild_block(&mut self, is_table: bool, room_count: u32) -> Result<(), ArrayFailure> {
-        let new_array = ArrayValue::create_with_room(is_table, room_count as usize)
+        let mut new_array = ArrayValue::create_with_room(is_table, room_count as usize)
             .ok_or(ArrayFailure::MemoryShortage)?;
         let hash_seed = find_hash_seed();
         let old_view = self.find_view();
@@ -4432,17 +4925,19 @@ impl ArrayValue {
             let old_pointer = old_view.find_header().pointer_place as usize;
             let mut new_place = 0;
             let mut new_pointer = None;
+            let mut has_reference = false;
             for place_index in 0..old_view.count_places() {
-                let Some(item_value) = old_view.find_place_value(place_index) else {
+                let Some(item_value) = old_view.find_place_element(place_index) else {
                     continue;
                 };
+                has_reference |= item_value.is_reference();
                 if place_index >= old_pointer && new_pointer.is_none() {
                     new_pointer = Some(new_place);
                 }
                 new_view
                     .find_items()
                     .add(new_place)
-                    .write(item_value.clone());
+                    .write(item_value.copy_item());
                 if is_table {
                     let array_key = old_view.find_place_key(place_index);
                     *new_view.find_hashes().add(new_place) = hash_array_key(hash_seed, array_key);
@@ -4477,6 +4972,12 @@ impl ArrayValue {
                 };
                 new_array.fill_index(new_place);
             }
+            new_array.write_shared_form(has_reference);
+            move_walks(
+                old_view,
+                (new_array.find_view(), !self.is_unshared()),
+                |walked_place| old_view.count_elements_before(walked_place),
+            );
         }
         *self = new_array;
         Ok(())
@@ -4493,8 +4994,15 @@ impl ArrayValue {
             find_block_size(false, old_room),
             find_block_size(false, room_count),
         );
+        let old_address = self.header_address.as_ptr() as u64;
         self.header_address =
             NonNull::new(new_address as *mut ArrayHeader).ok_or(ArrayFailure::MemoryShortage)?;
+        if self.is_walked() {
+            move_walk_records(
+                (old_address, self.find_view().find_address(), false),
+                &|place_index| place_index,
+            );
+        }
         // Safety: the block is ours, and as large as the new room takes.
         unsafe { (*self.header_address.as_ptr()).room_count = room_count };
         Ok(())
@@ -4512,8 +5020,15 @@ impl ArrayValue {
             find_block_size(true, old_room),
             find_block_size(true, room_count),
         );
+        let old_address = self.header_address.as_ptr() as u64;
         self.header_address =
             NonNull::new(new_address as *mut ArrayHeader).ok_or(ArrayFailure::MemoryShortage)?;
+        if self.is_walked() {
+            move_walk_records(
+                (old_address, self.find_view().find_address(), false),
+                &|place_index| place_index,
+            );
+        }
         // Safety: the block is ours, and as large as the new room takes;
         // the hashes, above the keys, move up first.
         unsafe {
@@ -4561,6 +5076,26 @@ impl ArrayValue {
             }
         }
     }
+}
+
+/// Tells the walks of `foreach` by reference over an array that its places
+/// moved: to those of a new array (`is_copy`: the old one stays another's),
+/// each to the place `find_new_place` says.
+#[inline(always)]
+fn move_walks(
+    old_view: ArrayView<'_>,
+    (new_view, is_copy): (ArrayView<'_>, bool),
+    find_new_place: impl Fn(usize) -> usize,
+) {
+    if old_view.find_header().collector_marks & WALKED_MARK == 0 {
+        return;
+    }
+    // Safety: the header of an array of the caller's own.
+    unsafe { (*new_view.header_address.as_ptr()).collector_marks |= WALKED_MARK };
+    move_walk_records(
+        (old_view.find_address(), new_view.find_address(), is_copy),
+        &find_new_place,
+    );
 }
 
 /// The room for one element more than `element_count`: the next power of
@@ -4620,6 +5155,8 @@ pub struct WalkStack<'array> {
     more_pairs: *mut WalkedPair<'array>,
     more_room: usize,
     pair_count: usize,
+    /// Whether one of them may have references.
+    has_references: bool,
 }
 
 const FIRST_PAIR_COUNT: usize = 8;
@@ -4633,6 +5170,7 @@ impl<'array> WalkStack<'array> {
             more_pairs: core::ptr::null_mut(),
             more_room: 0,
             pair_count: 1,
+            has_references: first_pair.left_view.has_references(),
         }
     }
 
@@ -4651,8 +5189,24 @@ impl<'array> WalkStack<'array> {
         }
     }
 
+    /// Whether the walk is in the left array `inner_view` already: only an
+    /// array with references can hold itself, straight or through others.
+    pub fn is_inside(&mut self, inner_view: ArrayView<'array>) -> bool {
+        let mut pair_items = self
+            .first_pairs
+            .iter()
+            .flatten()
+            .take(self.pair_count)
+            .chain((0..self.pair_count.saturating_sub(FIRST_PAIR_COUNT)).map(
+                // Safety: the pairs past the first ones are in this memory.
+                |pair_index| unsafe { &*self.more_pairs.add(pair_index) },
+            ));
+        self.has_references && pair_items.any(|walked_pair| walked_pair.left_view == inner_view)
+    }
+
     /// Goes into a pair: `false` when there is no memory for it.
     pub fn push_pair(&mut self, walked_pair: WalkedPair<'array>) -> bool {
+        self.has_references |= walked_pair.left_view.has_references();
         if self.pair_count < FIRST_PAIR_COUNT {
             self.first_pairs[self.pair_count] = Some(walked_pair);
             self.pair_count += 1;
@@ -4703,8 +5257,9 @@ impl Drop for WalkStack<'_> {
 }
 
 /// How many elements an array has, with those of the arrays inside it
-/// (`count($list, COUNT_RECURSIVE)`).
-pub fn count_all_elements(array_view: ArrayView<'_>) -> usize {
+/// (`count($list, COUNT_RECURSIVE)`). An array inside itself counts as one
+/// element, and `note_recursion` is told.
+pub fn count_all_elements(array_view: ArrayView<'_>, mut note_recursion: impl FnMut()) -> usize {
     let mut element_count = array_view.count_elements();
     let mut walk_stack = WalkStack::create_stack(WalkedPair::create_pair(array_view, array_view));
     while let Some(walked_pair) = walk_stack.find_last() {
@@ -4718,6 +5273,10 @@ pub fn count_all_elements(array_view: ArrayView<'_>) -> usize {
             .find_place_value(place_index)
             .and_then(ItemValue::view_array)
         {
+            if walk_stack.is_inside(inner_view) {
+                note_recursion();
+                continue;
+            }
             element_count += inner_view.count_elements();
             if !walk_stack.push_pair(WalkedPair::create_pair(inner_view, inner_view)) {
                 break;
@@ -5278,7 +5837,10 @@ mod tests {
                 .unwrap();
             outer_array = next_array;
         }
-        assert_eq!(count_all_elements(outer_array.find_view()), 1_000_000);
+        assert_eq!(
+            count_all_elements(outer_array.find_view(), || ()),
+            1_000_000
+        );
         drop(outer_array);
         release_kept_blocks();
         assert_eq!(count_thread_bytes(), bytes_before);

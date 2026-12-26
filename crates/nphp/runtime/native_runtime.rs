@@ -48,6 +48,12 @@ mod error_handlers;
 #[path = "../src/array_blocks.rs"]
 #[allow(dead_code)]
 mod array_blocks;
+#[path = "../src/reference_blocks.rs"]
+#[allow(dead_code)]
+mod reference_blocks;
+#[path = "../src/walk_records.rs"]
+#[allow(dead_code)]
+mod walk_records;
 #[path = "../src/array_paths.rs"]
 #[allow(dead_code)]
 mod array_paths;
@@ -81,7 +87,7 @@ mod stop_reports;
 
 use core::arch::x86_64::{__m128i, _mm_cvtsi128_si64};
 use native_layout::{
-    ARRAY_TAG, FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, SCRATCH_ADDRESS, TEXT_TAG, TRUE_TAG,
+    ARRAY_TAG, FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, REFERENCE_TAG, SCRATCH_ADDRESS, TEXT_TAG, TRUE_TAG,
     UNSET_TAG, WALK_ADDS_KEY, WALK_STEPS_DOWN,
 };
 use array_blocks::{ArrayKey, ArrayValue, ArrayView, ByteKey};
@@ -232,6 +238,168 @@ pub unsafe extern "C" fn nphp_take_value(target_cell: *mut ValueCell, source_cel
         };
         (*source_cell).cell_payload = array_blocks::ArrayValue::create_empty().into_address();
     }
+}
+
+/// `target = $name`, a variable used with `&`: the value its reference
+/// holds, when it has one. An array is moved when `is_taken` isn't 0.
+///
+/// # Safety
+/// As [`nphp_take_value`]'s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_read_shared(
+    target_cell: *mut ValueCell,
+    variable_cell: *mut ValueCell,
+    is_taken: u64,
+) {
+    // Safety: the caller's promise; a reference's value is a cell.
+    unsafe {
+        let held_cell = value_cells::find_held_cell(variable_cell);
+        if is_taken == 0 {
+            copy_cell(target_cell, held_cell);
+        } else {
+            nphp_take_value(target_cell, held_cell);
+        }
+    }
+}
+
+/// `$name = source`, a variable used with `&`.
+///
+/// # Safety
+/// As [`nphp_copy_value`]'s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_write_shared(
+    variable_cell: *mut ValueCell,
+    source_cell: *const ValueCell,
+) {
+    // Safety: the caller's promise; a reference's value is a cell, which
+    // no array this frees can hold, as the variable holds it.
+    unsafe { copy_cell(value_cells::find_held_cell(variable_cell), source_cell) }
+}
+
+/// `$target = &$source`: 0, or the length of the message of why it fails.
+///
+/// # Safety
+/// Both are cells of variables used with `&`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_share_value(
+    target_cell: *mut ValueCell,
+    source_cell: *mut ValueCell,
+) -> u64 {
+    // Safety: the caller's promise; the source's value goes to its
+    // reference, and each use is one cell's.
+    unsafe {
+        if value_cells::read_tag(source_cell) != REFERENCE_TAG {
+            if value_cells::read_tag(source_cell) == UNSET_TAG {
+                (*source_cell).cell_tag = u64::from(NULL_TAG);
+            }
+            let held_value = ItemValue::take_cell(value_cells::read_cell_words(source_cell));
+            (*source_cell).cell_tag = u64::from(UNSET_TAG);
+            let Some(shared_value) = reference_blocks::ReferenceValue::create_reference(held_value)
+            else {
+                return write_failure(script_memory::find_text_failure());
+            };
+            *source_cell = ValueCell {
+                cell_payload: shared_value.into_address(),
+                cell_tag: u64::from(REFERENCE_TAG),
+            };
+        }
+        copy_cell(target_cell, source_cell);
+    }
+    0
+}
+
+/// What a call gave, in `source_cell`: a reference becomes that of
+/// `target_cell`, any other value goes to that variable, after the notice
+/// at `text_bytes`, if any. With no target it stays where it is.
+///
+/// # Safety
+/// The cells are the program's; the target is one of a variable used with
+/// `&`, or null; `text_length` bytes are at `text_bytes`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_bind_result(
+    target_cell: *mut ValueCell,
+    source_cell: *mut ValueCell,
+    text_bytes: *const u8,
+    text_length: u64,
+) {
+    // Safety: the caller's promise.
+    unsafe {
+        let is_reference = value_cells::read_tag(source_cell) == REFERENCE_TAG;
+        if !is_reference && text_length != 0 {
+            let notice_text = core::slice::from_raw_parts(text_bytes, text_length as usize);
+            value_cells::keep_message(crate::php_messages::E_NOTICE, |message_writer| {
+                core::fmt::Write::write_str(
+                    message_writer,
+                    core::str::from_utf8(notice_text).unwrap_or_default(),
+                )
+            });
+        }
+        if target_cell.is_null() {
+            return;
+        }
+        if is_reference {
+            copy_cell(target_cell, source_cell);
+            nphp_release_cell(source_cell);
+        } else {
+            nphp_write_shared(target_cell, source_cell);
+        }
+    }
+}
+
+/// Before `...$name` is read, with `source_cell`: its elements that a call
+/// takes by reference become references; `array_cell` has the call's values
+/// before them, if any. With none: the array of all of them in `array_cell`
+/// gets them as the function takes them. 0, or the length of the message of
+/// why it fails.
+///
+/// # Safety
+/// The cells are the program's, or null; `sharing_length` bytes that
+/// [`reference_blocks::SpreadSharing`] reads are at `sharing_bytes`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_share_spread(
+    array_cell: *mut ValueCell,
+    source_cell: *mut ValueCell,
+    sharing_bytes: *const u8,
+    sharing_length: u64,
+) -> u64 {
+    // Safety: the caller's promise; a cell is an item's.
+    unsafe {
+        let spread_sharing = reference_blocks::SpreadSharing::read_bytes(core::slice::from_raw_parts(
+            sharing_bytes,
+            sharing_length as usize,
+        ));
+        if source_cell.is_null() {
+            if value_cells::read_tag(array_cell) != ARRAY_TAG {
+                return 0;
+            }
+            let value_list = (*(array_cell as *const ArrayValue)).settle_arguments(
+                spread_sharing,
+                |argument_position| {
+                    value_cells::keep_message(E_WARNING, |message_writer| {
+                        spread_sharing.write_warning(argument_position, message_writer)
+                    });
+                },
+            );
+            let Some(value_list) = value_list else {
+                return write_failure(script_memory::find_text_failure());
+            };
+            (*(array_cell as *mut ItemValue)).write_over(ItemValue::create_array(value_list));
+            return 0;
+        }
+        let first_position = if array_cell.is_null() {
+            0
+        } else {
+            ArrayView::from_address((*array_cell).cell_payload).count_elements()
+        };
+        let source_cell = value_cells::find_held_cell(source_cell);
+        if value_cells::read_tag(source_cell) == ARRAY_TAG
+            && let Err(array_failure) = (*(source_cell as *mut ArrayValue))
+                .share_elements(first_position, spread_sharing)
+        {
+            return write_failure(array_failure.into());
+        }
+    }
+    0
 }
 
 /// The numbers of two cells that each hold a whole number, a float or a
@@ -954,6 +1122,10 @@ impl<'value> PathReader<'value> for CellReader {
     fn copy_source(&mut self) -> Option<ItemValue> {
         let source_view = self.view_source();
         Some(match (self.path_cells.find_item(0), source_view) {
+            // Safety: a live reference, in a cell.
+            (Some((source_cell, _)), value_rules::ValueView::NullValue)
+                if value_cells::read_tag(source_cell) == REFERENCE_TAG =>
+            unsafe { ItemValue::copy_from(source_cell) },
             (_, value_rules::ValueView::NullValue) | (None, _) => ItemValue::NULL_VALUE,
             // Safety: the cell has a value.
             (Some((source_cell, _)), _) => unsafe { ItemValue::copy_from(source_cell) },
@@ -1248,6 +1420,228 @@ pub unsafe extern "C" fn nphp_start_walk(list_cell: *mut ValueCell, source_cell:
     }
 }
 
+/// The start of a `foreach` by reference: the reference in `list_cell`,
+/// or one made of the value there, holds an array, or an empty one, with
+/// PHP's warning kept; and the loop's record in the cell after it. 0, or
+/// the length of the message of why it fails.
+///
+/// # Safety
+/// Two cells at `list_cell`, of a loop that starts; `walked_cell` is the
+/// first of them, or a variable's cell, which then has the array.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_start_shared_walk(
+    list_cell: *mut ValueCell,
+    walked_cell: *mut ValueCell,
+) -> u64 {
+    // Safety: the caller's promise; the value goes to its reference, and
+    // each use is one cell's.
+    unsafe {
+        if walked_cell != list_cell {
+            if value_cells::read_tag(walked_cell) != ARRAY_TAG {
+                value_cells::keep_message(E_WARNING, |message_writer| {
+                    value_rules::write_walk_warning(view_cell(walked_cell), message_writer)
+                });
+                return 0;
+            }
+            let Some(record_address) = walk_records::start_walk() else {
+                return write_failure(script_memory::find_text_failure());
+            };
+            *list_cell.add(1) = ValueCell {
+                cell_payload: record_address,
+                cell_tag: u64::from(INTEGER_TAG),
+            };
+            return 0;
+        }
+        let given_item = if value_cells::read_tag(list_cell) == UNSET_TAG {
+            ItemValue::NULL_VALUE
+        } else {
+            ItemValue::take_cell(value_cells::read_cell_words(list_cell))
+        };
+        (*list_cell).cell_tag = u64::from(UNSET_TAG);
+        let mut shared_result = match given_item.take_reference() {
+            Ok(shared_value) => Some(shared_value),
+            Err(walked_item) => reference_blocks::ReferenceValue::create_reference(walked_item),
+        };
+        if let Some(shared_value) = &shared_result
+            && shared_value.find_value().view_array().is_none()
+        {
+            value_cells::keep_message(E_WARNING, |message_writer| {
+                value_rules::write_walk_warning(shared_value.view_value(), message_writer)
+            });
+            shared_result = reference_blocks::ReferenceValue::create_reference(
+                ItemValue::create_array(array_blocks::ArrayValue::create_empty()),
+            );
+        }
+        let (Some(shared_value), Some(record_address)) = (shared_result, walk_records::start_walk())
+        else {
+            return write_failure(script_memory::find_text_failure());
+        };
+        *list_cell = ValueCell {
+            cell_payload: shared_value.into_address(),
+            cell_tag: u64::from(REFERENCE_TAG),
+        };
+        *list_cell.add(1) = ValueCell {
+            cell_payload: record_address,
+            cell_tag: u64::from(INTEGER_TAG),
+        };
+    }
+    0
+}
+
+/// The next turn of a `foreach` by reference: `value_cell` becomes the
+/// element, and `key_cell`, when there is one, gets its key. The record's
+/// cell has no value when there is no turn left. 0, or the length of the
+/// message of why it fails.
+///
+/// # Safety
+/// The cells of a loop [`nphp_start_shared_walk`] started, and two others.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_walk_shared(
+    list_cell: *mut ValueCell,
+    value_cell: *mut ValueCell,
+    key_cell: *mut ValueCell,
+    walked_cell: *mut ValueCell,
+) -> u64 {
+    // Safety: the caller's promise; the array's reference stays in its
+    // cell while this looks at it, or the array in a variable's that is
+    // never a reference: the value's cell is another.
+    unsafe {
+        let record_cell = list_cell.add(1);
+        if value_cells::read_tag(record_cell) != INTEGER_TAG {
+            return 0;
+        }
+        let record_address = (*record_cell).cell_payload;
+        let walked_item = (*(walked_cell as *mut ItemValue)).see_through_mut();
+        let turned_place =
+            walk_records::turn_quickly(record_address, walked_item, &*(value_cell as *const ItemValue));
+        if turned_place.is_some() && key_cell.is_null() {
+            return 0;
+        }
+        let found_element = match turned_place {
+            Some(item_place) => Ok((None, item_place)),
+            None => walk_records::find_next(record_address, walked_item)
+                .map(|(shared_value, item_place)| (Some(shared_value), item_place)),
+        };
+        let (shared_value, item_place) = match found_element {
+            Ok(found_element) => found_element,
+            Err(walk_end) => {
+                walk_records::end_walk(record_address);
+                (*record_cell).cell_tag = u64::from(UNSET_TAG);
+                return match walk_end {
+                    walk_records::WalkEnd::LastElement => 0,
+                    walk_records::WalkEnd::OtherValue => {
+                        value_cells::keep_message(E_WARNING, |message_writer| {
+                            value_rules::write_walk_warning(walked_item.view_value(), message_writer)
+                        });
+                        0
+                    }
+                    walk_records::WalkEnd::ArrayFailed(array_failure) => write_failure(array_failure.into()),
+                };
+            }
+        };
+        if let Some(shared_value) = shared_value {
+            write_item(value_cell, ItemValue::create_shared(shared_value));
+            walk_records::settle_last(record_address, walked_item, item_place);
+        }
+        if !key_cell.is_null()
+            && let Some(array_view) = walked_item.view_array()
+        {
+            let key_item = match array_view.find_place_key(item_place) {
+                ArrayKey::WholeNumber(key_number) => {
+                    Some(ItemValue::create_number(NumberValue::IntegerNumber(key_number)))
+                }
+                ArrayKey::TextKey(key_bytes) => ItemValue::create_filled(key_bytes.len(), |text_bytes| {
+                    text_bytes.copy_from_slice(key_bytes);
+                    key_bytes.len()
+                }),
+            };
+            match key_item {
+                Some(key_item) => write_item(key_cell, key_item),
+                None => return write_failure(script_memory::find_text_failure()),
+            }
+        }
+    }
+    0
+}
+
+/// The start of the turns of a `foreach` by reference that only calculate
+/// with numbers: 1, with the first element in `plain_cell` and its place in
+/// `list_cell`, or 0 for a loop whose turns are the ordinary ones.
+///
+/// # Safety
+/// The cells of a loop [`nphp_start_shared_walk`] started, and one of a
+/// temporary number.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_start_plain_walk(
+    list_cell: *mut ValueCell,
+    walked_cell: *mut ValueCell,
+    plain_cell: *mut ValueCell,
+) -> u64 {
+    // Safety: the caller's promise; a cell is an item's.
+    unsafe {
+        if value_cells::read_tag(list_cell.add(1)) != INTEGER_TAG {
+            return 0;
+        }
+        let Some(first_item) = walk_records::start_plain_walk(&mut *(walked_cell as *mut ItemValue))
+        else {
+            return 0;
+        };
+        write_item(plain_cell, first_item);
+        *list_cell = ValueCell {
+            cell_payload: 0,
+            cell_tag: u64::from(INTEGER_TAG),
+        };
+    }
+    1
+}
+
+/// After the last of those turns, whose place is in `list_cell`: its
+/// element is the reference in `value_cell`. 0, or the length of the
+/// message of why it fails.
+///
+/// # Safety
+/// The cells of a loop [`nphp_start_plain_walk`] started, and its
+/// variable's.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_end_plain_walk(
+    list_cell: *mut ValueCell,
+    walked_cell: *mut ValueCell,
+    value_cell: *mut ValueCell,
+) -> u64 {
+    // Safety: the caller's promise; a cell is an item's.
+    unsafe {
+        let shared_value = walk_records::end_plain_walk(
+            (*list_cell.add(1)).cell_payload,
+            &mut *(walked_cell as *mut ItemValue),
+            (*list_cell).cell_payload as usize,
+        );
+        let Some(shared_value) = shared_value else {
+            return write_failure(script_memory::find_text_failure());
+        };
+        write_item(value_cell, ItemValue::create_shared(shared_value));
+    }
+    0
+}
+
+/// The end of a `foreach` by reference, by any way out of it.
+///
+/// # Safety
+/// The cells of a loop [`nphp_start_shared_walk`] started.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_end_shared_walk(list_cell: *mut ValueCell) {
+    // Safety: the caller's promise; the record's cell has it until the
+    // loop ends.
+    unsafe {
+        let record_cell = list_cell.add(1);
+        if value_cells::read_tag(record_cell) == INTEGER_TAG {
+            walk_records::end_walk((*record_cell).cell_payload);
+            (*record_cell).cell_tag = u64::from(UNSET_TAG);
+        }
+        release_value(list_cell);
+        (*list_cell).cell_tag = u64::from(UNSET_TAG);
+    }
+}
+
 /// `[..., key => source]`: one more element of the array being made in
 /// `target_cell` (`key_cell` null: at the next whole number). 0 (PHP's
 /// warnings for it are kept), or the length of the message of why it fails.
@@ -1320,9 +1714,12 @@ pub unsafe extern "C" fn nphp_spread_array(
                 use_number & 1 != 0,
             ));
         };
-        array_value
-            .add_spread(source_view, (use_number >> 1) as usize)
-            .map_or_else(|array_failure| write_failure(array_failure.into()), |_| 0)
+        let add_result = if use_number & 1 != 0 && source_view.has_references() {
+            array_value.add_arguments(source_view)
+        } else {
+            array_value.add_spread(source_view, (use_number >> 1) as usize)
+        };
+        add_result.map_or_else(|array_failure| write_failure(array_failure.into()), |_| 0)
     }
 }
 

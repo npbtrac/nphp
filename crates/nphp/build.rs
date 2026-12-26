@@ -131,23 +131,27 @@ fn build_runtime_piece(
         .arg(format!("--emit=dep-info={}", source_list_path.display()));
     // The compiler makes the functions no measured script runs small, not
     // fast: more than a third of the code of the piece for `eval` is theirs.
-    // Those that read and compile code run once for each form of code, and
-    // come between the two. Not in
-    // the pieces of extensions: the list is of the runtime's functions, and
-    // one of Rust's library that is rare there may be an extension's hottest.
+    // So does it those that read and compile code, which run once for each
+    // form of code. Not in the pieces of extensions: the list is of the
+    // runtime's functions, and one of Rust's library that is rare there may
+    // be an extension's hottest.
     if source_name != build_extensions::PIECE_SOURCE {
         let size_path = output_folder.join(format!("{piece_name}_small.csv"));
         let (measured_text, rare_text) = split_used_text(&used_text);
         let rare_lines =
             list_used_functions(rare_text).map(|symbol_name| format!("{symbol_name},minsize\n"));
-        let reading_lines = list_used_functions(measured_text)
-            .filter(|symbol_name| {
-                READING_MODULES
-                    .iter()
-                    .any(|module_name| symbol_name.contains(module_name))
-            })
-            .map(|symbol_name| format!("{symbol_name},optsize\n"));
-        let size_lines: String = rare_lines.chain(reading_lines).collect();
+        // The compiler shares what several functions have in common
+        // ([`SMALL_PIECE_FLAGS`]), but not of those a loop runs: a call for
+        // a few instructions takes longer than they do.
+        let measured_lines = list_used_functions(measured_text).map(|symbol_name| {
+            let attribute_name = if reads_code(symbol_name) {
+                "minsize"
+            } else {
+                "nooutline"
+            };
+            format!("{symbol_name},{attribute_name}\n")
+        });
+        let size_lines: String = rare_lines.chain(measured_lines).collect();
         std::fs::write(&size_path, size_lines).expect("OUT_DIR is writable");
         library_command.arg("-C").arg(format!(
             "llvm-args=-forceattrs-csv-path={}",
@@ -248,24 +252,37 @@ fn watch_source_files(source_list_path: &Path, output_folder: &Path) {
     }
 }
 
-/// The modules of the piece for `eval` that read and compile code, as the
-/// names of their functions have them.
-const READING_MODULES: [&str; 5] = [
+/// The modules and functions of the piece for `eval` that read and compile
+/// code, as the names in the compiled code have them.
+const READING_NAMES: [&str; 13] = [
     "eval_runtime12source_lexer",
     "eval_runtime12direct_lexer",
     "eval_runtime13script_reader",
     "eval_runtime14script_program",
     "eval_runtime15script_bytecode",
+    "eval_runtime16shared_variables",
+    "eval_runtime12program_walk",
+    // Of the interpreter, what makes the steps of the code before it runs.
+    "16create_run_block",
+    "16prepare_bytecode",
+    "11choose_loop",
+    "16find_number_step",
+    "17add_light_program",
+    "9PartialEq2eq",
 ];
 
 /// More for the pieces for `eval` and for names, which are most of a
 /// compiled program with `eval`, and in CI all their code is in its
-/// memory: a function isn't copied to where the code seldom runs, and
-/// loops start where they fall. In the piece for names only small
+/// memory: a function isn't copied to where the code seldom runs, loops
+/// start where they fall, and instructions that several functions have in
+/// common are there once (`machine-outliner`, 65 KiB less with `eval`), but
+/// for the functions a measured loop runs. In the piece for names only small
 /// functions are copied into their callers, and those marked `#[inline]`:
 /// PHP's messages and settings take about 4% longer with it
 /// (`script-epic-16.php`), and a program with `eval` is 60 KiB smaller.
-const SMALL_PIECE_FLAGS: [&str; 2] = [
+const SMALL_PIECE_FLAGS: [&str; 4] = [
+    "-Cllvm-args=-enable-machine-outliner=always",
+    "-Cllvm-args=-machine-outliner-reruns=2",
     "-Cllvm-args=-inline-cold-callsite-threshold=0",
     "-Cllvm-args=-align-loops=1",
 ];
@@ -308,6 +325,12 @@ const CODE_START_NAME: &str = "nphp_code_start";
 /// The functions the list has after its line `# rare`, which no measured
 /// loop runs, come after those, one right after the other: they are made
 /// small, and a start on 16 bytes took 7 KiB of the piece for `eval`.
+///
+/// Before them are those the list doesn't have ([`list_new_sections`]).
+///
+/// Between the two, just as close together, are the functions that read and
+/// compile code ([`READING_NAMES`]), made small too, and what functions
+/// have in common ([`SMALL_PIECE_FLAGS`]), most of it a few instructions.
 fn create_linker_script(
     piece_name: &str,
     entry_name: &str,
@@ -316,8 +339,9 @@ fn create_linker_script(
     section_names: &[String],
 ) -> String {
     let (measured_text, rare_text) = split_used_text(used_text);
-    let list_sections = |list_text: &str| -> String {
+    let list_sections = |list_text: &str, takes_name: &dyn Fn(&str) -> bool| -> String {
         list_used_functions(list_text)
+            .filter(|symbol_name| takes_name(symbol_name))
             // One marked cold is in a section of another name. Of two with
             // one name, the compiler numbers one, anew in each build.
             .map(|symbol_name| {
@@ -329,8 +353,13 @@ fn create_linker_script(
             })
             .collect()
     };
-    let used_sections = list_sections(measured_text);
-    let rare_sections = list_sections(rare_text);
+    let used_sections = list_sections(measured_text, &|symbol_name| !reads_code(symbol_name));
+    let reading_sections = list_sections(measured_text, &reads_code);
+    let rare_sections = list_sections(rare_text, &|_| true);
+    let new_sections = match piece_name {
+        "eval_runtime" | "names_runtime" => list_new_sections(section_names, used_text),
+        _ => String::new(),
+    };
     let used_values: String = list_used_functions(measured_text)
         .map(|symbol_name| format!("*(.rodata.{symbol_name}) "))
         .collect();
@@ -355,12 +384,21 @@ SECTIONS {{
   . = ALIGN(4096);
   {CODE_START_NAME} = .;
   .used_text : SUBALIGN({function_unit}) {{ {used_sections}}}
-  .rare_text ALIGN(64) : SUBALIGN(1) {{ {rare_sections}}}
+  .reading_text : SUBALIGN(1) {{ {reading_sections}}}
+  .shared_text : SUBALIGN(1) {{ *(.text.OUTLINED_FUNCTION_*) }}
+  .rare_text ALIGN(64) : SUBALIGN(1) {{ {new_sections}{rare_sections}}}
   .text : {{ *(.text .text.*) }}
   /DISCARD/ : {{ *(.data .data.*) *(.bss .bss.*) *(COMMON) *(.eh_frame*) *(.gcc_except_table*) *(.comment) *(.note*) *(.debug*) }}
 }}
 "
     )
+}
+
+/// Whether a function of the runtime is one of [`READING_NAMES`].
+fn reads_code(symbol_name: &str) -> bool {
+    READING_NAMES
+        .iter()
+        .any(|module_name| symbol_name.contains(module_name))
 }
 
 /// The names of the sections of a library's object files, each once.
@@ -403,6 +441,29 @@ fn list_idle_tables(section_names: &[String], measured_text: &str) -> String {
                     table_name.ends_with("_128")
                         || function_names.contains(table_name)
                             && !used_names.contains(cut_copy_number(table_name))
+                })
+        })
+        .map(|section_name| format!("*({section_name}) "))
+        .collect()
+}
+
+/// The sections of the functions `used_text` doesn't have, in either part:
+/// this build has them and the one the list was written for had not. The
+/// linker would put them after all others, where one that runs holds 64 KiB
+/// more of the program in memory.
+fn list_new_sections(section_names: &[String], used_text: &str) -> String {
+    let listed_names: std::collections::HashSet<&str> = list_used_functions(used_text)
+        .map(cut_copy_number)
+        .collect();
+    section_names
+        .iter()
+        .filter(|section_name| {
+            section_name
+                .strip_prefix(".text.")
+                .map(cut_cold_mark)
+                .is_some_and(|symbol_name| {
+                    !symbol_name.starts_with("OUTLINED_FUNCTION_")
+                        && !listed_names.contains(cut_copy_number(symbol_name))
                 })
         })
         .map(|section_name| format!("*({section_name}) "))

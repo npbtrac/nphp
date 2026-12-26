@@ -127,6 +127,8 @@ fn find_slot_effect(
         | CodeInstruction::ReturnFromFile { .. }
         | CodeInstruction::StopUnmatched { .. }
         | CodeInstruction::RefuseReference { .. }
+        | CodeInstruction::RefuseArgument { .. }
+        | CodeInstruction::RefuseUnbuilt { .. }
         | CodeInstruction::WriteGlobal { .. }
         | CodeInstruction::UnsetGlobal { .. }
         | CodeInstruction::SilenceEnd { .. }
@@ -138,6 +140,22 @@ fn find_slot_effect(
         | CodeInstruction::EnterBody { .. }
         // It writes only a cell of the place's own.
         | CodeInstruction::KeepDefault { .. } => Vec::new(),
+        CodeInstruction::WriteShared { variable_slot, .. } => vec![variable_slot],
+        CodeInstruction::BindResult {
+            target_slot,
+            source_slot,
+            ..
+        } => vec![target_slot, source_slot],
+        CodeInstruction::ShareSpread {
+            array_slot,
+            source_slot,
+            ..
+        } => vec![array_slot, source_slot],
+        // Both hold the reference after it.
+        CodeInstruction::ShareSlot {
+            target_slot,
+            source_slot,
+        } => vec![target_slot, source_slot],
         CodeInstruction::UseScope {
             target_slot,
             scope_use: ScopeUse::CollectNames | ScopeUse::ListVariables,
@@ -165,6 +183,7 @@ fn find_slot_effect(
         | CodeInstruction::LoadPlacePath { target_slot, .. }
         | CodeInstruction::ReadByName { target_slot, .. }
         | CodeInstruction::ReadGlobal { target_slot, .. }
+        | CodeInstruction::ReadShared { target_slot, .. }
         | CodeInstruction::ListGlobals { target_slot }
         | CodeInstruction::CompactSlot { target_slot, .. }
         | CodeInstruction::FindFunction { target_slot, .. }
@@ -244,6 +263,17 @@ fn find_slot_effect(
             }
             written_slots
         }
+        CodeInstruction::StartPlainWalk {
+            list_slot,
+            plain_slot,
+            ..
+        } => vec![list_slot, plain_slot],
+        CodeInstruction::TurnPlainWalk {
+            list_slot,
+            value_slot,
+            plain_slot,
+            ..
+        } => vec![list_slot, value_slot, plain_slot],
         CodeInstruction::StepInto {
             target_slot,
             variable_slot,

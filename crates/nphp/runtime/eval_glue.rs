@@ -1737,6 +1737,11 @@ unsafe fn write_cell_value(
             (text_block as u64, TEXT_TAG)
         }
         ScriptValue::ArrayItems(array_value) => (array_value.clone().into_address(), ARRAY_TAG),
+        ScriptValue::SharedValue(shared_value) => {
+            // Safety: both are cells, and the reference's has a value.
+            unsafe { crate::value_cells::copy_cell(target_cell, shared_value.find_value().find_cell()) };
+            return Ok(());
+        }
     };
     // Safety: the caller passes a cell; its old value is let go of once.
     unsafe {

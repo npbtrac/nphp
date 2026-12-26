@@ -3152,6 +3152,70 @@ compiled, where story 3 alone had 48.6%, 46.5% and 22.7%.
 main (56.7% and 25.8%); its limits are checked in CI, whose PHP takes
 four times as long for that script.
 
+#### Epic 19, story 3: references
+
+Measured on Dec 26, 2026, on a cloud machine of 4 processors against PHP
+8.5.13 of the pinned image (`php -n`), 5 rounds each. The parts are new;
+nphp refused each of them before.
+
+| Part | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| `foreach` by reference over lists and tables (`reference-loops.php`) | 44.3 ms, 23,396 KiB | 20.5 ms (46.1%), 2,852 KiB (12.2%) | 10.7 ms (24.1%), 296 KiB (1.3%) |
+| references to elements, and arrays that hold them (`reference-lists.php`) | 79.5 ms, 23,436 KiB | 24.6 ms (31.0%), 2,784 KiB (11.9%) | 9.3 ms (11.7%), 224 KiB (1.0%) |
+| `&` parameters and functions that give a reference (`reference-parameters.php`) | 61.6 ms, 23,360 KiB | 13.0 ms (21.1%), 2,508 KiB (10.7%) | 3.0 ms (4.8%), 184 KiB (0.8%) |
+| two names for one value (`shared-values.php`) | 122.6 ms, 23,344 KiB | 54.3 ms (44.3%), 3,104 KiB (13.3%) | 23.1 ms (18.8%), 288 KiB (1.2%) |
+| the epic's script (`script-epic-19.php`) | 1,204.9 ms, 23,516 KiB | 407.3 ms (33.8%), 3,436 KiB (14.6%) | 171.9 ms (14.3%), 548 KiB (2.3%) |
+
+`reference-loops.php` compiled is the nearest to its limit: 23.5% to
+25.0% from one run to the next.
+
+A script with no `&` takes what it took. The build of `main` before the
+story and this one, in turns, on `main`'s own scripts:
+
+| Script | Before | After |
+|---|---|---|
+| `script-overall.php` interpreted | 2,339.5 ms (48.9%) | 2,335.0 ms (48.9%) |
+| `script-overall.php` compiled | 1,465.6 ms (30.7%) | 1,495.1 ms (31.3%) |
+| `script-epic-12.php` interpreted | 396.6 ms | 389.7 ms |
+| `script-epic-13.php` interpreted | 929.3 ms | 926.5 ms |
+| `script-epic-14.php` interpreted | 498.7 ms | 488.0 ms |
+| `script-epic-15.php` interpreted | 1,122.4 ms | 1,089.0 ms |
+| `script-epic-16.php` interpreted | 1,495.7 ms | 1,497.4 ms |
+| `script-epic-17.php` interpreted | 1,011.5 ms | 1,002.8 ms |
+| `script-epic-18.php` interpreted | 981.7 ms | 1,012.0 ms |
+
+On this machine's processor both builds miss, by the same, the limits of
+`script-overall.php` compiled, `function-checks.php` (55%, 27%),
+`defined-constants.php` (51% to 54%, 27%), `loop-jumps.php` (62%
+interpreted), and compiled `calls-by-name.php` (28%),
+`variables-by-name.php` (29% to 30%) and `extract-values.php` (27%); the
+machines of the other tables don't.
+
+What it took for the others to pay nothing. The first builds with
+references were up to 18% slower for code that has none:
+
+- **A value read whole just after its parts were written** makes the
+  processor wait about as long as a step of the interpreter takes. A
+  reference counts its uses out of line, and that call took the value's
+  address and could unwind, so the compiler kept every value on the stack
+  in case. Counting now gets the block's address in a register and never
+  unwinds, the type is the first byte of a value (`#[repr(u8)]`), and the
+  `put_` ways of `ScriptValue` write its two halves from registers and
+  let go of the old value last. `extract-values.php`, the worst, waited
+  at 6 places in each turn.
+- **Compiled code looks for references only in a program that makes
+  some**: what gives one is known when compiling.
+- **A list's next key is written once** when an element is added, and a
+  whole number over another in place.
+- **The parts that read a script are built small** in the runtime of
+  compiled `eval` programs, which keeps such a program below its limit
+  of memory (`keep_eval_program`): 1,674,213 bytes mapped to run.
+
+What it still costs: 20 KB of code in every compiled program, of which a
+loop of random numbers holds 16 to 24 KiB (184 KiB in all, 0.8% of
+PHP's), and 200 to 300 KiB in interpreter mode in most parts (from 9% to
+10% of PHP's memory to 10% to 11%).
+
 ### Epic 20, story 6: functions on numbers (`comparison/parts-epic-20/`)
 
 Measured on Dec 25, 2026 on the Xeon, PHP 8.5.13 as `php -n`, 10 rounds,

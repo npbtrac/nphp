@@ -773,12 +773,21 @@ fn refuse_like_interpreter_mode() {
         "nphp: not supported: the operator \"|>\" in main.php on line 3\n"
     );
     assert!(!test_folder.join("main").exists());
-    // Arrays taken apart by reference, objects, classes, user functions, constants and the forms
-    // the list leaves out.
+    // References to what a call gives and to variables found by their
+    // names, objects, classes, constants and the forms the list leaves
+    // out.
     for (script_text, refusal_text) in [
         (
-            "<?php [&$a, $b] = $c;",
-            "taking an array apart by reference",
+            "<?php function f() { return [1]; } [&$a, $b] = f();",
+            "a reference (\"&\") to an element of what a call gives",
+        ),
+        (
+            "<?php $a = 'b'; $c = &$$a;",
+            "a reference (\"&\") to a variable found by its name",
+        ),
+        (
+            "<?php $a = &$b; eval('$a = 1;');",
+            "a reference (\"&\") beside eval, or a file whose name is worked out",
         ),
         ("<?php $a = new Foo();", "the keyword \"new\""),
         ("<?php class A {}", "the keyword \"class\""),
@@ -786,7 +795,6 @@ fn refuse_like_interpreter_mode() {
         ("<?php $a = 1; echo $a->b;", "the operator \"->\""),
         ("<?php A::b();", "the name \"A\""),
         ("<?php echo PHP_VERSION;", "the constant PHP_VERSION"),
-        ("<?php foreach ($a as &$b) { }", "foreach by reference"),
         (
             "<?php echo strlen(1);",
             "the function \"strlen()\" (only rand() and the functions the script declares are)",
@@ -999,7 +1007,13 @@ fn keep_small_program() {
         // messages (8 KB); each way to write a message no longer has a
         // copy of the code that gives it more memory, which takes 12 KB
         // away. With all of these and improvement 18.3 it is 225.9 KB.
-        program_bytes.len() < 236 * 1024,
+        // Epic 19, story 3 adds references (20 KB; 245.9 KB in all):
+        // sharing an element, `foreach` by reference and over an array
+        // written meanwhile, arguments by reference, and a reference seen
+        // through wherever a value of any type is read, compared, copied
+        // or let go of. This script runs none of it; the pages it does
+        // run hold 16 to 24 KB more.
+        program_bytes.len() < 248 * 1024,
         "the file is {} bytes",
         program_bytes.len()
     );
@@ -1055,7 +1069,8 @@ fn keep_small_program() {
         // Improvement 18.3 adds its code named above and, in the fixed
         // memory, the 32 recent places of large tables, the strings of
         // short keys and the last missed key (0.5 KB; 373.1 KB in all).
-        memory_total < 383 * 1024,
+        // Epic 19, story 3 adds its code named above (393 KB in all).
+        memory_total < 395 * 1024,
         "the program asks for {memory_total} bytes"
     );
 }

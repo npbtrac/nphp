@@ -209,7 +209,9 @@ function that falls back changes only how its variables are found.
 
 | Entry | Why it blocks | The way for it | State |
 |---|---|---|---|
-| `&` in every place (`$a = &$b`, `function name(&$parameter)`, `foreach (... as &$value)`, `use (&$variable)`) | two names for one value | the function's variables that have one are general | waits for arrays |
+| `&` in every place (`$a = &$b`, `function name(&$parameter)`, `foreach (... as &$value)`) | two names for one value | only the variables used with `&` are general: every other one, also of the same function, is as fast as before; resolved in epic 19, story 3 (`reference_*.php` in `comparison/same_output/`) | resolved |
+| `use (&$variable)` | as above | as above; comes with closures (epic 19, story 5) | waits for references |
+| `&` beside `eval` or a file whose name is worked out, and `&` of a variable found by its name (`&$$name`) | which variables share a value isn't known when compiling | refused when compiling until then (epic 19) | waits for references |
 | `global`, `static` variables | a variable that lives outside the call | as above | waits for arrays |
 | `eval`, `include`, `$$name` | they can read or write every variable of the function they are in | that function's variables are found by name too | resolved |
 | `extract`, `compact`, `get_defined_vars` | as above | as above | resolved |

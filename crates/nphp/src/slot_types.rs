@@ -1218,6 +1218,7 @@ fn find_target_slot(code_instruction: CodeInstruction) -> Option<u32> {
         | CodeInstruction::LoadPlacePath { target_slot, .. }
         | CodeInstruction::ReadByName { target_slot, .. }
         | CodeInstruction::ReadGlobal { target_slot, .. }
+        | CodeInstruction::ReadShared { target_slot, .. }
         | CodeInstruction::ListGlobals { target_slot }
         | CodeInstruction::CompactSlot { target_slot, .. }
         | CodeInstruction::UseScope { target_slot, .. }

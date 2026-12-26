@@ -55,6 +55,12 @@ mod error_handlers;
 #[path = "../src/array_blocks.rs"]
 #[allow(dead_code)]
 mod array_blocks;
+#[path = "../src/reference_blocks.rs"]
+#[allow(dead_code)]
+mod reference_blocks;
+#[path = "../src/walk_records.rs"]
+#[allow(dead_code)]
+mod walk_records;
 #[path = "../src/scope_rules.rs"]
 #[allow(dead_code)]
 mod scope_rules;
