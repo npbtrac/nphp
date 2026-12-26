@@ -17,6 +17,16 @@ not in a list, or a listed function that is gone, costs only memory.
 
     cargo build --release
     python3 crates/nphp/write_used_functions.py target/release/nphp
+    cargo build --release
+    python3 crates/nphp/write_used_functions.py target/release/nphp --keep-parts
+    cargo build --release
+
+The second part of the list says how a function is compiled, so a new list
+changes which functions the compiler copies into others, and the next
+build has some that no run reached before: a few small ones far from the
+rest held 384 KiB of a program that includes files. `--keep-parts` leaves
+each function of the runtime in its part, and only puts them in order again
+for the build it is given.
 
 runs scripts of comparison/ (the loops of the measured ones cut to a few
 turns) in both modes with a breakpoint at the start of every function,
@@ -174,11 +184,18 @@ def find_piece_functions(binary_path):
     return piece_functions
 
 
-def write_list(list_path, function_items, use_counts, is_in_parts=False):
+def read_loop_names(list_path):
+    """The names the list has before RARE_LINE."""
+    measured_text, _, _ = list_path.read_text().partition("\n# rare")
+    return [name for name in measured_text.splitlines() if not name.startswith("#")]
+
+
+def write_list(list_path, function_items, use_counts, is_in_parts=False, keeps_parts=False):
     """Writes the names of the functions used: what NEAREST_SCRIPT takes
     first, then what most measured scripts take, what only another takes
     last. When the list `is_in_parts`, those no loop takes come after
-    RARE_LINE, and those nothing takes too."""
+    RARE_LINE, and those nothing takes too. When it `keeps_parts`, those
+    before that line are the ones that are there now."""
     header_lines = [
         list_line
         for list_line in list_path.read_text().splitlines()
@@ -191,6 +208,14 @@ def write_list(list_path, function_items, use_counts, is_in_parts=False):
         for file_address, script_count in measured_counts.items()
         if script_count > nearest_counts[file_address]
     }
+    kept_names = read_loop_names(list_path) if keeps_parts else []
+    if keeps_parts:
+        name_items = set(kept_names)
+        looped_items = {
+            file_address
+            for file_address in set(measured_counts) | set(other_counts)
+            if function_items[file_address] in name_items
+        }
     used_items = sorted(
         set(measured_counts) | set(other_counts),
         key=lambda file_address: (
@@ -203,6 +228,11 @@ def write_list(list_path, function_items, use_counts, is_in_parts=False):
     )
     list_lines = header_lines + [function_items[file_address] for file_address in used_items]
     if is_in_parts:
+        # Those no script reached this time stay in their part.
+        looped_names = {function_items[file_address] for file_address in looped_items}
+        left_names = [name for name in kept_names if name not in looped_names]
+        looped_count = len(header_lines) + len(looped_items)
+        list_lines[looped_count:looped_count] = left_names
         list_lines += sorted(
             {
                 function_name
@@ -211,12 +241,12 @@ def write_list(list_path, function_items, use_counts, is_in_parts=False):
             }
             - set(list_lines)
         )
-        list_lines.insert(len(header_lines) + len(looped_items), RARE_LINE)
+        list_lines.insert(looped_count + len(left_names), RARE_LINE)
     list_path.write_text("\n".join(list_lines) + "\n")
     print(f"{list_path.name}: {len(used_items)} functions of {len(function_items)}")
 
 
-def write_used_functions(binary_path):
+def write_used_functions(binary_path, keeps_parts):
     binary_path = str(pathlib.Path(binary_path).resolve())
     function_items = read_function_items(binary_path)
     piece_functions = find_piece_functions(binary_path)
@@ -249,8 +279,8 @@ def write_used_functions(binary_path):
                 for group_number in group_numbers:
                     piece_counts[group_number].update(reached_items)
     write_list(LIST_PATH, function_items, use_counts)
-    write_list(RUNTIME_LIST_PATH, piece_functions, piece_counts, is_in_parts=True)
+    write_list(RUNTIME_LIST_PATH, piece_functions, piece_counts, True, keeps_parts)
 
 
 if __name__ == "__main__":
-    write_used_functions(sys.argv[1])
+    write_used_functions(sys.argv[1], "--keep-parts" in sys.argv[2:])

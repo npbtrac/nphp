@@ -2114,6 +2114,10 @@ struct BlockCompiler {
     /// wait to be made strings: the temporary value each will be in, and
     /// the value it is made from ([`BlockCompiler::compile_steady_name`]).
     waiting_name_items: Vec<(u32, ValueOperand)>,
+    /// The reads of variables used with `&` that wait for the step that
+    /// uses them ([`BlockCompiler::compile_late`]), each with the temporary
+    /// value it is for.
+    late_read_items: Vec<(u32, CodeInstruction, InstructionPlace)>,
     /// Which variables of the scope being compiled can lose their values.
     unset_scope: UnsetScope,
     /// The names of the variables of the scope whose code is compiled,
@@ -4782,6 +4786,12 @@ fn has_spread(argument_items: &[ScriptExpression]) -> bool {
     argument_items
         .iter()
         .any(|argument_value| matches!(argument_value, ScriptExpression::SpreadValue { .. }))
+}
+
+/// Whether it is a variable used with `&`, alone.
+fn is_shared_read(script_expression: &ScriptExpression) -> bool {
+    matches!(script_expression, ScriptExpression::VariableByName { name_value, .. }
+        if matches!(**name_value, ScriptExpression::SharedName { .. }))
 }
 
 /// The slot of a variable used with `&`.
@@ -7716,6 +7726,7 @@ impl BlockCompiler {
             level_items: Vec::new(),
             label_place_map: NameMap::default(),
             waiting_name_items: Vec::new(),
+            late_read_items: Vec::new(),
             surely_set_slots: Vec::new(),
             unset_scope: UnsetScope::default(),
             written_names: None,
@@ -8429,8 +8440,8 @@ impl BlockCompiler {
                 right_value,
                 line_number,
             } if !is_constant_expression(condition_value) => {
-                let left_compiled = self.compile_value(left_value);
-                let right_compiled = self.compile_value(right_value);
+                let (left_compiled, right_compiled) =
+                    self.compile_sides(left_value, right_value, *line_number);
                 vec![self.emit_compare_jump(
                     (*comparison_operator, jump_when),
                     (left_compiled, right_compiled),
@@ -9037,6 +9048,7 @@ impl BlockCompiler {
     fn compile_statement(&mut self, script_statement: &ScriptStatement) {
         let read_count = self.named_read_slots.as_ref().map_or(0, Vec::len);
         self.compile_plain_statement(script_statement);
+        debug_assert!(self.late_read_items.is_empty(), "a read nothing waits for");
         self.release_named_reads(read_count, None);
     }
 
@@ -10895,16 +10907,19 @@ impl BlockCompiler {
         case_items: &[SwitchCase],
         line_number: u32,
     ) {
-        let subject_compiled = self.compile_value(subject_value);
+        let mut subject_compiled = self.compile_value(subject_value);
         let mut branch_start = self.enter_branch();
         let mut case_jumps = Vec::with_capacity(case_items.len());
         for switch_case in case_items {
             case_jumps.push(match &switch_case.case_value {
-                Some(case_value) => self.compile_case(
-                    ComparisonOperator::IsEqual,
-                    (subject_compiled, line_number),
-                    (case_value, switch_case.line_number),
-                ),
+                Some(case_value) => {
+                    self.read_subject_again(subject_value, case_value, &mut subject_compiled);
+                    self.compile_case(
+                        ComparisonOperator::IsEqual,
+                        (subject_compiled, line_number),
+                        (case_value, switch_case.line_number),
+                    )
+                }
                 None => Vec::new(),
             });
         }
@@ -10932,6 +10947,22 @@ impl BlockCompiler {
         self.land_jumps(leave_jumps);
     }
 
+    /// The subject of a `switch` or a `match` that is a variable used with
+    /// `&` is read again once `case_value`, which may change it, is worked
+    /// out; the values after it are compared with what was read then.
+    fn read_subject_again(
+        &mut self,
+        subject_value: &ScriptExpression,
+        case_value: &ScriptExpression,
+        subject_compiled: &mut CompiledValue,
+    ) {
+        if is_changing_variables(case_value)
+            && let Some(late_compiled) = self.compile_late(subject_value, false)
+        {
+            *subject_compiled = late_compiled;
+        }
+    }
+
     /// The jumps taken when `case_value` is equal to the subject of a
     /// `switch` (`==`) or of a `match` (`===`), which is read again for
     /// each, as PHP does.
@@ -10957,6 +10988,7 @@ impl BlockCompiler {
             return jump_items;
         }
         let case_compiled = self.compile_value(case_value);
+        self.settle_late_reads(&[Some(subject_compiled)]);
         self.emit_case_jump(
             comparison_operator,
             subject_compiled,
@@ -11045,6 +11077,7 @@ impl BlockCompiler {
         for match_arm in arm_items {
             let mut jump_items = Vec::new();
             for (condition_value, condition_line) in &match_arm.condition_items {
+                self.read_subject_again(subject_value, condition_value, &mut subject_compiled);
                 jump_items.extend(self.compile_case(
                     ComparisonOperator::IsIdentical,
                     (subject_compiled, subject_line),
@@ -11470,8 +11503,8 @@ impl BlockCompiler {
             | ScriptExpression::CompareValues { .. } => {
                 let (pair_operation, left_value, right_value, line_number) =
                     find_pair_parts(script_expression).expect("a pair");
-                let left_compiled = self.compile_value(left_value);
-                let right_compiled = self.compile_value(right_value);
+                let (left_compiled, right_compiled) =
+                    self.compile_sides(left_value, right_value, line_number);
                 if let Some(folded_operand) = self.fold_pair(
                     pair_operation,
                     left_compiled.value_operand,
@@ -12684,17 +12717,31 @@ impl BlockCompiler {
             container_value = inner_container;
         }
         key_values.reverse();
-        let container_compiled = if read_kind.is_quiet() {
-            CompiledValue {
+        let is_steady = !key_values
+            .iter()
+            .any(|key_value| is_changing_variables(key_value));
+        let late_compiled = match is_steady {
+            true => None,
+            false => self.compile_late(container_value, read_kind.is_quiet()),
+        };
+        let container_compiled = match late_compiled {
+            Some(late_compiled) => late_compiled,
+            None if read_kind.is_quiet() => CompiledValue {
                 value_operand: self.compile_quiet(container_value),
                 read_line: 0,
-            }
-        } else {
-            self.compile_value(container_value)
+            },
+            None => self.compile_value(container_value),
         };
+        let has_shared_key = key_values.iter().any(|key_value| is_shared_read(key_value));
+        let container_compiled = self.settle_warning(container_compiled, has_shared_key, read_line);
         let compiled_items: Vec<Option<CompiledValue>> = key_values
             .into_iter()
-            .map(|key_value| Some(self.compile_value(key_value)))
+            .map(|key_value| {
+                Some(match is_steady {
+                    true => self.compile_value(key_value),
+                    false => self.compile_key(key_value),
+                })
+            })
             .collect();
         self.emit_offset_read(
             container_compiled,
@@ -12712,6 +12759,8 @@ impl BlockCompiler {
         (read_kind, line_number): (OffsetReadKind, u32),
         target_slot: u32,
     ) {
+        self.settle_late_reads(&[Some(container_compiled)]);
+        self.settle_late_reads(compiled_items);
         if let [Some(key_compiled)] = compiled_items {
             self.emit_instruction(
                 CodeInstruction::ReadOffset {
@@ -12797,7 +12846,7 @@ impl BlockCompiler {
             let key_compiled = array_element
                 .key_value
                 .as_ref()
-                .map(|key_value| self.compile_value(key_value));
+                .map(|key_value| self.compile_key(key_value));
             let element_line = array_element.line_number;
             if array_element.element_value.is_shared_element() {
                 let reference_slot = self.allocate_temporary();
@@ -12819,6 +12868,7 @@ impl BlockCompiler {
                 );
                 continue;
             }
+            self.settle_late_reads(&[key_compiled]);
             self.emit_instruction(
                 CodeInstruction::AddElement {
                     target_slot: array_slot,
@@ -13384,7 +13434,21 @@ impl BlockCompiler {
             // A part is read as it is written: what comes after looks at
             // how the script writes it, for the warning of an array.
             let was_keeping = core::mem::replace(&mut self.keeps_known_arrays, false);
-            waiting_items.push(self.compile_value(part_value));
+            // PHP joins two parts once it has both.
+            let late_compiled = match part_items {
+                [_, other_part]
+                    if waiting_items.is_empty()
+                        && is_changing_variables(&other_part.part_value) =>
+                {
+                    self.compile_late(part_value, false)
+                }
+                _ => None,
+            };
+            let part_compiled = match late_compiled {
+                Some(late_compiled) => late_compiled,
+                None => self.compile_value(part_value),
+            };
+            waiting_items.push(part_compiled);
             self.keeps_known_arrays = was_keeping;
             if is_variable || matches!(part_value, ScriptExpression::ReadOffset { .. }) {
                 unsettled_items.push((waiting_items.len() - 1, template_part.line_number));
@@ -13424,6 +13488,7 @@ impl BlockCompiler {
 
     /// Has a waiting part give its warning now, when it is an array.
     fn settle_joined_part(&mut self, part_compiled: &mut CompiledValue, line_number: u32) {
+        self.settle_late_reads(&[Some(*part_compiled)]);
         let settled_slot = self.allocate_temporary();
         self.emit_instruction(
             CodeInstruction::CastValue {
@@ -13457,7 +13522,10 @@ impl BlockCompiler {
         let mut joined_slot = None;
         let mut is_array_first = false;
         let mut waiting_items: Vec<CompiledValue> = Vec::new();
-        for part_value in part_values {
+        let is_second_changing = part_values
+            .get(1)
+            .is_some_and(|second_value| is_changing_variables(second_value));
+        for (part_index, part_value) in part_values.into_iter().enumerate() {
             let is_variable = matches!(part_value, ScriptExpression::VariableRead { .. });
             let is_waiting_variable = waiting_items.iter().any(|waiting_compiled| {
                 matches!(waiting_compiled.value_operand, ValueOperand::SlotValue(_))
@@ -13470,7 +13538,14 @@ impl BlockCompiler {
             {
                 self.flush_join_parts(&mut joined_slot, &mut waiting_items, line_number);
             }
-            let mut part_compiled = self.compile_value(part_value);
+            let late_compiled = match part_index == 0 && is_second_changing {
+                true => self.compile_late(part_value, false),
+                false => None,
+            };
+            let mut part_compiled = match late_compiled {
+                Some(late_compiled) => late_compiled,
+                None => self.compile_value(part_value),
+            };
             // An array written in the script warns before any variable, once
             // PHP has both sides.
             if is_array_first {
@@ -13593,6 +13668,9 @@ impl BlockCompiler {
         waiting_line: Option<u32>,
         is_growing: bool,
     ) -> (CodeInstruction, InstructionPlace) {
+        for &waiting_compiled in waiting_items {
+            self.settle_late_reads(&[Some(waiting_compiled)]);
+        }
         let joined_value = joined_slot.map(|joined_slot| CompiledValue {
             value_operand: ValueOperand::SlotValue(joined_slot),
             read_line: 0,
@@ -13983,7 +14061,7 @@ impl BlockCompiler {
             .map(|key_value| {
                 key_value
                     .as_ref()
-                    .map(|key_value| self.compile_value(key_value))
+                    .map(|key_value| self.compile_key(key_value))
             })
             .collect();
         (name_operand, compiled_items)
@@ -14024,6 +14102,7 @@ impl BlockCompiler {
         (value_compiled, line_number): (CompiledValue, u32),
         result_slot: u32,
     ) {
+        self.settle_late_reads(compiled_items);
         let ([Some(key_compiled)], None) =
             (compiled_items, self.find_shared_container(name_operand))
         else {
@@ -14205,6 +14284,7 @@ impl BlockCompiler {
         (path_action, source_compiled, line_number): (PathAction, Option<CompiledValue>, u32),
         result_slot: u32,
     ) {
+        self.settle_late_reads(compiled_items);
         let shared_target = self
             .find_shared_container(name_operand)
             .map(|variable_slot| AssignTarget::VariableSlot(variable_slot as usize));
@@ -14313,9 +14393,20 @@ impl BlockCompiler {
             InstructionPlace::default(),
         );
         let value_compiled = self.compile_value(filling_value);
+        // PHP reads a key that is a variable again for the write.
+        let written_items: Vec<Option<CompiledValue>> = key_items
+            .iter()
+            .zip(&compiled_items)
+            .map(|(key_value, &key_compiled)| {
+                key_value
+                    .as_ref()
+                    .and_then(|key_value| self.compile_late(key_value, false))
+                    .or(key_compiled)
+            })
+            .collect();
         self.emit_offset_write(
             (base_target, name_operand),
-            &compiled_items,
+            &written_items,
             (value_compiled, line_number),
             target_slot.unwrap_or(NO_RESULT_SLOT),
         );
@@ -14674,6 +14765,119 @@ impl BlockCompiler {
                 self.copy_read_value(name_compiled, name_compiled.read_line)
             }
             _ => name_compiled,
+        }
+    }
+
+    /// The two sides of an operator. PHP reads a variable alone when it
+    /// has both, so the right side may change the left one.
+    fn compile_sides(
+        &mut self,
+        left_value: &ScriptExpression,
+        right_value: &ScriptExpression,
+        line_number: u32,
+    ) -> (CompiledValue, CompiledValue) {
+        let late_compiled = match is_changing_variables(right_value) {
+            true => self.compile_late(left_value, false),
+            false => None,
+        };
+        let mut left_compiled = match late_compiled {
+            Some(late_compiled) => late_compiled,
+            None => self.compile_value(left_value),
+        };
+        left_compiled =
+            self.settle_warning(left_compiled, is_shared_read(right_value), line_number);
+        let right_compiled = self.compile_value(right_value);
+        self.settle_late_reads(&[Some(left_compiled)]);
+        (left_compiled, right_compiled)
+    }
+
+    /// Reads a variable that may have no value now when what comes next
+    /// (`is_shared_next`) is one used with `&`, which warns where it is
+    /// read: the first of the two warns first.
+    fn settle_warning(
+        &mut self,
+        compiled_value: CompiledValue,
+        is_shared_next: bool,
+        line_number: u32,
+    ) -> CompiledValue {
+        let ValueOperand::SlotValue(value_slot) = compiled_value.value_operand else {
+            return compiled_value;
+        };
+        if !is_shared_next
+            || compiled_value.read_line == 0
+            || self.surely_set_slots.contains(&value_slot)
+        {
+            return compiled_value;
+        }
+        let copied_value = self.copy_read_value(compiled_value, line_number);
+        if let (Some(read_slots), ValueOperand::SlotValue(copy_slot)) =
+            (&mut self.named_read_slots, copied_value.value_operand)
+        {
+            read_slots.push(copy_slot);
+        }
+        copied_value
+    }
+
+    /// The key of an element: a variable alone is read by the step that
+    /// uses the key ([`Self::settle_late_reads`]).
+    fn compile_key(&mut self, key_value: &ScriptExpression) -> CompiledValue {
+        match self.compile_late(key_value, false) {
+            Some(late_compiled) => late_compiled,
+            None => self.compile_value(key_value),
+        }
+    }
+
+    /// A variable used with `&` that PHP reads only once it has worked out
+    /// what comes after it: a temporary value, which has the variable's once
+    /// [`Self::settle_late_reads`] is told of it. `None` for any other
+    /// expression.
+    fn compile_late(
+        &mut self,
+        script_expression: &ScriptExpression,
+        is_quiet: bool,
+    ) -> Option<CompiledValue> {
+        let ScriptExpression::VariableByName {
+            name_value,
+            line_number,
+        } = script_expression
+        else {
+            return None;
+        };
+        let ScriptExpression::SharedName { variable_slot } = **name_value else {
+            return None;
+        };
+        let target_slot = self.allocate_temporary();
+        self.late_read_items.push((
+            target_slot,
+            CodeInstruction::ReadShared {
+                target_slot,
+                variable_slot: variable_slot as u32,
+                frame_index: self.current_frame_index,
+                is_quiet,
+                is_taken: false,
+            },
+            create_place(*line_number, [0, 0]),
+        ));
+        Some(CompiledValue {
+            value_operand: ValueOperand::SlotValue(target_slot),
+            read_line: 0,
+        })
+    }
+
+    /// Reads the variables among `compiled_items` that wait for the step
+    /// that comes now, in their order.
+    fn settle_late_reads(&mut self, compiled_items: &[Option<CompiledValue>]) {
+        if self.late_read_items.is_empty() {
+            return;
+        }
+        for late_compiled in compiled_items.iter().flatten() {
+            let late_place = self.late_read_items.iter().position(|&(late_slot, ..)| {
+                late_compiled.value_operand == ValueOperand::SlotValue(late_slot)
+            });
+            if let Some(late_place) = late_place {
+                let (_, read_instruction, read_place) = self.late_read_items.remove(late_place);
+                self.emit_instruction(read_instruction, read_place);
+            }
         }
     }
 
