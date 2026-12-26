@@ -3069,6 +3069,10 @@ fn choose_loop(
     constant_values: &[ScriptValue],
 ) -> (bool, Box<[NumberStep]>) {
     let joined_steps = join_number_steps(number_steps.clone(), constant_values);
+    // The piece for `eval` has the wide one alone, which holds less.
+    if cfg!(nphp_runtime) {
+        return (true, joined_steps);
+    }
     let joined_count = joined_steps
         .iter()
         .zip(&number_steps)
@@ -6671,7 +6675,7 @@ pub(super) fn run_number_steps<'run>(
     };
     let number_program = program_list.find_program(block_index, &aside_source);
     aside_source.first_index = number_program.first_index as usize;
-    let turn_steps = if number_program.is_wide {
+    let turn_steps = if cfg!(nphp_runtime) || number_program.is_wide {
         turn_number_steps::<true>
     } else {
         turn_number_steps::<false>
