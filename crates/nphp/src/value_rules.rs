@@ -3346,6 +3346,44 @@ pub const COMBINED_FRACTION_NOTICE: &str =
 pub const LEAST_PAIR_FUNCTION: i64 = -101;
 pub const GREATEST_PAIR_FUNCTION: i64 = -102;
 const LAST_NUMBER_FUNCTION: i64 = GREATEST_PAIR_FUNCTION;
+/// The most elements an array of PHP's has room for (`HT_MAX_SIZE`).
+pub const MOST_RANGE_COUNT: u64 = 1 << 30;
+/// PHP's functions on arrays (epic 21), from this number down: all are in
+/// `array_functions.rs`.
+pub const FIRST_ARRAY_FUNCTION: i64 = IN_ARRAY_FUNCTION;
+pub const IN_ARRAY_FUNCTION: i64 = -128;
+pub const SEARCH_FUNCTION: i64 = -129;
+pub const HAS_KEY_FUNCTION: i64 = -130;
+/// `key_exists`, the same as `array_key_exists`.
+pub const KEY_EXISTS_FUNCTION: i64 = -131;
+pub const LIST_KEYS_FUNCTION: i64 = -132;
+pub const LIST_VALUES_FUNCTION: i64 = -133;
+pub const FIRST_KEY_FUNCTION: i64 = -134;
+pub const LAST_KEY_FUNCTION: i64 = -135;
+pub const FIRST_VALUE_FUNCTION: i64 = -136;
+pub const LAST_VALUE_FUNCTION: i64 = -137;
+pub const IS_LIST_FUNCTION: i64 = -138;
+pub const COUNT_VALUES_FUNCTION: i64 = -139;
+pub const SUM_FUNCTION: i64 = -140;
+pub const PRODUCT_FUNCTION: i64 = -141;
+pub const COLUMN_FUNCTION: i64 = -142;
+pub const PICK_KEYS_FUNCTION: i64 = -143;
+pub const RANGE_FUNCTION: i64 = -144;
+/// `array_key_exists(key, array)` where the script names the function
+/// itself: PHP has an instruction for it, which words an error in its own
+/// way. No name finds it.
+pub const NAMED_KEY_FUNCTION: i64 = -145;
+/// `in_array` where the script names the function itself, with its values
+/// in order: PHP calls it with an instruction of its own, as an operator.
+/// No name finds it.
+pub const NAMED_SEARCH_FUNCTION: i64 = -146;
+/// The same call when a variable given to it has no value: PHP's stack
+/// traces then don't show the call.
+pub const UNSET_SEARCH_FUNCTION: i64 = -147;
+/// [`NAMED_KEY_FUNCTION`] when the variable given as the key has no value:
+/// PHP warns of that, and not that the key is `null` too.
+pub const UNSET_KEY_FUNCTION: i64 = -148;
+pub const LAST_ARRAY_FUNCTION: i64 = UNSET_KEY_FUNCTION;
 pub const CURRENT_FUNCTION: i64 = -36;
 /// `pos`, the same as `current`.
 pub const POSITION_FUNCTION: i64 = -37;
@@ -3507,7 +3545,7 @@ pub const EVAL_FUNCTION_BASE: i64 = 1 << 40;
 
 /// The names of nphp's own functions, in lower case, with what a call by
 /// name finds.
-pub const OWN_FUNCTION_ITEMS: [(&str, i64); 86] = [
+pub const OWN_FUNCTION_ITEMS: [(&str, i64); 103] = [
     ("rand", RAND_FUNCTION),
     ("function_exists", EXISTS_FUNCTION),
     ("is_callable", CALLABLE_FUNCTION),
@@ -3594,6 +3632,23 @@ pub const OWN_FUNCTION_ITEMS: [(&str, i64); 86] = [
     ("getrandmax", LARGEST_RAND_FUNCTION),
     ("mt_getrandmax", LARGEST_MERSENNE_FUNCTION),
     ("lcg_value", COMBINED_FRACTION_FUNCTION),
+    ("in_array", IN_ARRAY_FUNCTION),
+    ("array_search", SEARCH_FUNCTION),
+    ("array_key_exists", HAS_KEY_FUNCTION),
+    ("key_exists", KEY_EXISTS_FUNCTION),
+    ("array_keys", LIST_KEYS_FUNCTION),
+    ("array_values", LIST_VALUES_FUNCTION),
+    ("array_key_first", FIRST_KEY_FUNCTION),
+    ("array_key_last", LAST_KEY_FUNCTION),
+    ("array_first", FIRST_VALUE_FUNCTION),
+    ("array_last", LAST_VALUE_FUNCTION),
+    ("array_is_list", IS_LIST_FUNCTION),
+    ("array_count_values", COUNT_VALUES_FUNCTION),
+    ("array_sum", SUM_FUNCTION),
+    ("array_product", PRODUCT_FUNCTION),
+    ("array_column", COLUMN_FUNCTION),
+    ("array_rand", PICK_KEYS_FUNCTION),
+    ("range", RANGE_FUNCTION),
 ];
 
 /// A parameter of one of nphp's own functions, as PHP names it.
@@ -3989,6 +4044,74 @@ pub fn list_own_parameters(function_number: i64) -> &'static [OwnParameter] {
                 )]
             }
         }
+        IN_ARRAY_FUNCTION | SEARCH_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("needle", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("haystack", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("strict", OwnDefault::FalseValue),
+                ]
+            }
+        }
+        HAS_KEY_FUNCTION | KEY_EXISTS_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("key", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                ]
+            }
+        }
+        LIST_KEYS_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("filter_value", OwnDefault::UnknownValue),
+                    OwnParameter::create_parameter("strict", OwnDefault::FalseValue),
+                ]
+            }
+        }
+        LIST_VALUES_FUNCTION
+        | FIRST_KEY_FUNCTION
+        | LAST_KEY_FUNCTION
+        | FIRST_VALUE_FUNCTION
+        | LAST_VALUE_FUNCTION
+        | IS_LIST_FUNCTION
+        | COUNT_VALUES_FUNCTION
+        | SUM_FUNCTION
+        | PRODUCT_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "array",
+                    OwnDefault::MustPass,
+                )]
+            }
+        }
+        COLUMN_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("column_key", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("index_key", OwnDefault::NullValue),
+                ]
+            }
+        }
+        PICK_KEYS_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("num", OwnDefault::IntegerNumber(1)),
+                ]
+            }
+        }
+        RANGE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("start", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("end", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("step", OwnDefault::IntegerNumber(1)),
+                ]
+            }
+        }
         _ => &[],
     }
 }
@@ -4067,7 +4190,10 @@ static OWN_NAME_TEXT: [u8; join_own_names().0] = {
     }
     name_text
 };
-static OWN_NAME_STARTS: [u16; 129] = join_own_names().2;
+static OWN_NAME_STARTS: [u16; OWN_START_COUNT] = join_own_names().2;
+/// One start for each number down to the last one with a name, for 0, and
+/// for where the last name ends.
+const OWN_START_COUNT: usize = (2 - LAST_ARRAY_FUNCTION) as usize;
 
 /// Whether a function is one of `number_functions.rs`, which checks how
 /// many values it gets itself: they are all after the first one, and
@@ -4078,6 +4204,13 @@ pub fn is_number_function(function_number: i64, argument_count: u32) -> bool {
         || (function_number == RAND_FUNCTION && argument_count != 2)
 }
 
+/// Whether a function is one of `array_functions.rs`, which checks how
+/// many values it gets itself.
+#[inline]
+pub fn is_array_function(function_number: i64) -> bool {
+    (LAST_ARRAY_FUNCTION..=FIRST_ARRAY_FUNCTION).contains(&function_number)
+}
+
 /// The number of a function the script names itself where it calls it
 /// with `argument_count` values.
 #[inline]
@@ -4085,6 +4218,8 @@ pub fn find_named_number(function_number: i64, argument_count: u32) -> i64 {
     match (function_number, argument_count) {
         (LEAST_FUNCTION, 2) => LEAST_PAIR_FUNCTION,
         (GREATEST_FUNCTION, 2) => GREATEST_PAIR_FUNCTION,
+        (HAS_KEY_FUNCTION, 2) => NAMED_KEY_FUNCTION,
+        (IN_ARRAY_FUNCTION, 2 | 3) => NAMED_SEARCH_FUNCTION,
         _ => function_number,
     }
 }
@@ -4096,27 +4231,39 @@ pub fn find_named_number(function_number: i64, argument_count: u32) -> i64 {
 pub fn reads_values_late(function_number: i64) -> bool {
     matches!(
         function_number,
-        LEAST_PAIR_FUNCTION | GREATEST_PAIR_FUNCTION
+        LEAST_PAIR_FUNCTION | GREATEST_PAIR_FUNCTION | NAMED_KEY_FUNCTION | NAMED_SEARCH_FUNCTION
     )
 }
 
-/// Whether a name in lower case is a number function's.
-pub fn is_number_name(lower_name: &str) -> bool {
+/// Whether PHP's stack traces show no call for a function's error or
+/// warning: what runs it is an instruction of the code that calls it.
+#[inline]
+pub fn is_unshown_call(function_number: i64) -> bool {
+    matches!(
+        function_number,
+        NAMED_KEY_FUNCTION | UNSET_KEY_FUNCTION | UNSET_SEARCH_FUNCTION
+    )
+}
+
+/// Whether a name in lower case is that of a function that checks how many
+/// values it gets itself: one on numbers or on arrays.
+pub fn is_checked_name(lower_name: &str) -> bool {
     lower_name == "rand"
         || OWN_FUNCTION_ITEMS.iter().any(|&(own_name, own_number)| {
-            own_name == lower_name && is_number_function(own_number, 0)
+            own_name == lower_name
+                && (is_number_function(own_number, 0) || is_array_function(own_number))
         })
 }
 
 /// What [`OWN_NAME_TEXT`] and [`OWN_NAME_STARTS`] are made from: the text's
 /// length, the text and the starts. A number with no function has an empty
 /// name.
-const fn join_own_names() -> (usize, [u8; 2048], [u16; 129]) {
+const fn join_own_names() -> (usize, [u8; 2048], [u16; OWN_START_COUNT]) {
     let mut joined_bytes = [0; 2048];
-    let mut name_starts = [0; 129];
+    let mut name_starts = [0; OWN_START_COUNT];
     let mut text_length = 0;
     let mut name_index = 0;
-    while name_index < 128 {
+    while name_index < OWN_START_COUNT - 1 {
         name_starts[name_index] = text_length as u16;
         let own_name = find_listed_name(-(name_index as i64));
         let mut byte_index = 0;
@@ -4127,7 +4274,7 @@ const fn join_own_names() -> (usize, [u8; 2048], [u16; 129]) {
         }
         name_index += 1;
     }
-    name_starts[128] = text_length as u16;
+    name_starts[OWN_START_COUNT - 1] = text_length as u16;
     (text_length, joined_bytes, name_starts)
 }
 
@@ -4136,6 +4283,8 @@ const fn find_listed_name(function_number: i64) -> &'static str {
     match function_number {
         LEAST_PAIR_FUNCTION => return "min",
         GREATEST_PAIR_FUNCTION => return "max",
+        NAMED_KEY_FUNCTION | UNSET_KEY_FUNCTION => return "array_key_exists",
+        NAMED_SEARCH_FUNCTION | UNSET_SEARCH_FUNCTION => return "in_array",
         _ => {}
     }
     // From the last one on: the last name listed for a number is its own.
@@ -4143,7 +4292,7 @@ const fn find_listed_name(function_number: i64) -> &'static str {
     while item_index > 0 {
         item_index -= 1;
         let (own_name, own_number) = OWN_FUNCTION_ITEMS[item_index];
-        assert!(own_number < 0 && own_number > -128);
+        assert!(own_number < 0 && own_number > -(OWN_START_COUNT as i64) + 1);
         if own_number == function_number {
             return own_name;
         }
@@ -4580,6 +4729,14 @@ pub enum FunctionFailure<'name> {
     /// A value of the right type that a number function refuses: what it
     /// must be.
     RefusedValue(ArgumentSpot, &'static str),
+    /// `range($start, $end, 0)`: a value that can't be what is said.
+    ForbiddenValue(ArgumentSpot, &'static str),
+    /// A key of `array_key_exists` that is an array.
+    InvalidKeyType(ArgumentSpot),
+    /// `range` of more numbers than an array of PHP's has room for: the
+    /// two ends, the greater one first, and the step.
+    LongRange(i64, i64, u64),
+    LongFloatRange(f64, f64, f64),
     /// `intdiv(PHP_INT_MIN, -1)`.
     WholeOverflow,
     /// `base_convert` of a number too large for a float: the new base.
@@ -4617,10 +4774,14 @@ impl FunctionFailure<'_> {
             | FunctionFailure::ArrayCallback(..)
             | FunctionFailure::MissingCallback(..)
             | FunctionFailure::MissingClass(..) => Some(ThrownClass::TypeError),
-            FunctionFailure::WrongType(..) => Some(ThrownClass::TypeError),
-            FunctionFailure::RefusedValue(..) | FunctionFailure::InfiniteBase(_) => {
-                Some(ThrownClass::ValueError)
+            FunctionFailure::WrongType(..) | FunctionFailure::InvalidKeyType(_) => {
+                Some(ThrownClass::TypeError)
             }
+            FunctionFailure::RefusedValue(..)
+            | FunctionFailure::ForbiddenValue(..)
+            | FunctionFailure::LongRange(..)
+            | FunctionFailure::LongFloatRange(..)
+            | FunctionFailure::InfiniteBase(_) => Some(ThrownClass::ValueError),
             FunctionFailure::WholeOverflow => Some(ThrownClass::ArithmeticError),
             FunctionFailure::WrongCount(..)
             | FunctionFailure::ArgumentMissing(_)
@@ -4836,6 +4997,34 @@ impl FunctionFailure<'_> {
             FunctionFailure::RefusedValue(argument_spot, rule_text) => {
                 argument_spot.write_start(message_writer)?;
                 write!(message_writer, " must {rule_text}")
+            }
+            FunctionFailure::ForbiddenValue(argument_spot, rule_text) => {
+                argument_spot.write_start(message_writer)?;
+                write!(message_writer, " cannot {rule_text}")
+            }
+            FunctionFailure::InvalidKeyType(argument_spot) => {
+                argument_spot.write_start(message_writer)?;
+                message_writer.write_str(" must be a valid array offset type")
+            }
+            FunctionFailure::LongRange(high_number, low_number, step_number) => {
+                let number_count = high_number.wrapping_sub(low_number) as u64 / step_number;
+                write!(
+                    message_writer,
+                    "The supplied range exceeds the maximum array size by {} elements: \
+                     start={low_number}, end={high_number}, step={step_number}. \
+                     Calculated size: {number_count}. Maximum size: {MOST_RANGE_COUNT}.",
+                    number_count - (MOST_RANGE_COUNT - 1),
+                )
+            }
+            FunctionFailure::LongFloatRange(high_float, low_float, step_float) => {
+                let number_count = (high_float - low_float) / step_float + 1.0;
+                write!(
+                    message_writer,
+                    "The supplied range exceeds the maximum array size by {:.1} elements: \
+                     start={low_float:.1}, end={high_float:.1}, step={step_float:.1}. \
+                     Max size: {MOST_RANGE_COUNT}",
+                    number_count - MOST_RANGE_COUNT as f64,
+                )
             }
             FunctionFailure::WholeOverflow => {
                 message_writer.write_str("Division of PHP_INT_MIN by -1 is not an integer")
@@ -6126,6 +6315,8 @@ mod value_rules_tests {
             let own_name = match function_number {
                 LEAST_PAIR_FUNCTION => Some("min"),
                 GREATEST_PAIR_FUNCTION => Some("max"),
+                NAMED_KEY_FUNCTION | UNSET_KEY_FUNCTION => Some("array_key_exists"),
+                NAMED_SEARCH_FUNCTION | UNSET_SEARCH_FUNCTION => Some("in_array"),
                 _ => listed_name,
             };
             assert_eq!(

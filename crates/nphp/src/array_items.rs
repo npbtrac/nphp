@@ -188,6 +188,12 @@ impl ScriptValue {
         drop(old_value);
     }
 
+    /// A string of the mode.
+    #[inline(always)]
+    pub fn create_text(text_value: KeyBlock) -> ScriptValue {
+        ScriptValue::TextString(text_value)
+    }
+
     pub fn create_boolean(boolean_value: bool) -> ScriptValue {
         ScriptValue::BooleanValue(boolean_value)
     }

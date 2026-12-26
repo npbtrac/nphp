@@ -40,6 +40,8 @@ use crate::native_layout::{
     ARRAY_TAG, DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_LIST_ADDRESS, EVAL_PARAMETER_ADDRESS, EVAL_PLACE_ADDRESS, EVAL_SPOT_ADDRESS, EVAL_STATE_ADDRESS, FALSE_TAG, FLOAT_TAG, GLOBAL_USE_ADDRESS, INTEGER_TAG, NULL_TAG, RETURN_CELL_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
 use crate::number_cells::{NumberPair, call_number};
+use crate::array_cells::call_with_cells;
+use crate::array_functions::ArrayCall;
 use crate::number_functions::NumberCall;
 use crate::php_messages::{ReportHead, ThrownClass, write_fatal_report, write_lossy_path};
 use crate::random_source::{measure_range, pick_seeded};
@@ -930,6 +932,31 @@ pub unsafe extern "C" fn nphp_call_eval_number(
     };
     // Safety: as this function's contract.
     unsafe { call_number(number_call, argument_cells) }
+}
+
+/// As `nphp_call_array_list` for the functions on arrays, in such a
+/// program.
+///
+/// # Safety
+/// `argument_count` cells with values, of the program's memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_call_eval_array(
+    argument_cells: *const ValueCell,
+    argument_count: u64,
+    function_number: i64,
+) -> NumberPair {
+    let array_call = ArrayCall {
+        function_number,
+        argument_count: argument_count as u32,
+        // Safety: the field is in the program's memory.
+        is_strict: unsafe { *(CALL_RULE_ADDRESS as *const u64) } == CallRule::StrictCode as u64,
+    };
+    // Safety: a function reads only the values it got.
+    unsafe {
+        call_with_cells(array_call, |argument_index| {
+            view_cell(argument_cells.add(argument_index as usize))
+        })
+    }
 }
 
 /// As `nphp_pick_seeded`, in such a program: `rand(first_number,

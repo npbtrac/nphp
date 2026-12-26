@@ -4,7 +4,9 @@
 //! or functions by name carries (`runtime/names_runtime.rs`, with its
 //! modules, at `NAMES_RUNTIME_ADDRESS`), the one only a program that can
 //! call a function on numbers carries (`runtime/numbers_runtime.rs`, at
-//! `NUMBERS_RUNTIME_ADDRESS`), and the one only a program that
+//! `NUMBERS_RUNTIME_ADDRESS`), the one only a program that can call a
+//! function on arrays carries (`runtime/arrays_runtime.rs`, at
+//! `ARRAYS_RUNTIME_ADDRESS`), and the one only a program that
 //! uses `eval` carries (`runtime/eval_runtime.rs`: nphp's reader and
 //! interpreter, at `EVAL_RUNTIME_ADDRESS`). Each is compiled with the
 //! Rust compiler that builds nphp, with no standard library (and
@@ -59,6 +61,11 @@ fn main() {
         (
             "numbers_runtime",
             native_layout::NUMBERS_RUNTIME_ADDRESS,
+            &[][..],
+        ),
+        (
+            "arrays_runtime",
+            native_layout::ARRAYS_RUNTIME_ADDRESS,
             &[][..],
         ),
         (

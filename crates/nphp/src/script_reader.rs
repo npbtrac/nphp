@@ -5053,7 +5053,9 @@ impl<'reader> FileParser<'reader> {
             ("func_num_args" | "func_get_args" | "func_get_arg", _) => {
                 Ok(call_by_name(argument_items))
             }
-            _ if crate::value_rules::is_number_name(lower_name) => Ok(call_by_name(argument_items)),
+            _ if crate::value_rules::is_checked_name(lower_name) => {
+                Ok(call_by_name(argument_items))
+            }
             (_, argument_count) => Err(self.create_error(
                 ErrorKind::NotSupported,
                 format!("{lower_name}() with {argument_count} values"),
@@ -5168,7 +5170,7 @@ impl ArgumentList {
     fn drop_own_names(&mut self, lower_name: &str) {
         if matches!(
             lower_name,
-            "count" | "sizeof" | "defined" | "call_user_func"
+            "count" | "sizeof" | "defined" | "call_user_func" | "array_key_exists"
         ) {
             return;
         }

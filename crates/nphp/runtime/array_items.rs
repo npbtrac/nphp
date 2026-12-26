@@ -167,6 +167,13 @@ impl ItemValue {
         })
     }
 
+    /// A string of the program: this use of its block.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn create_text(text_value: KeyBlock) -> ItemValue {
+        ItemValue(text_value.into_cell())
+    }
+
     #[allow(dead_code)]
     pub fn create_boolean(boolean_value: bool) -> ItemValue {
         ItemValue(ValueCell {

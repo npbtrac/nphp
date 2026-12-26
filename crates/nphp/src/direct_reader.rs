@@ -19,6 +19,7 @@ use super::{
     LevelJumps, PairOperation, SideRank, ValueOperand, cast_constant, create_pair_place,
     create_place, test_constant, turn_sides,
 };
+use crate::array_functions::takes_count;
 use crate::direct_lexer::{DirectKind, DirectToken, DirectTokens, read_direct_tokens};
 use crate::extension_registry::{find_constant, find_function_name};
 use crate::scope_names::ScopeNames;
@@ -2594,6 +2595,49 @@ impl DirectReader<'_> {
         ))
     }
 
+    /// The values of a call of a function on arrays, up to its `)`, looked
+    /// at where they are when it runs ([`CodeInstruction::CallArray`]).
+    fn read_array_call(
+        &mut self,
+        function_number: i64,
+        argument_count: u32,
+        line_number: u32,
+    ) -> Option<PendingValue> {
+        let mut call_operands = self.block_compiler.start_call_operands();
+        for argument_index in 0..argument_count {
+            // An argument given by its name.
+            if self.peek_token().token_kind == DirectKind::NameWord
+                && self.peek_next_token().is_mark(mark!(":"))
+            {
+                return None;
+            }
+            let argument_value = self.read_expression(None)?;
+            let argument_compiled = self.finish_value(argument_value)?;
+            // What comes after a variable may change it.
+            let stays_variable =
+                argument_index + 1 == argument_count || reads_values_late(function_number);
+            self.block_compiler.add_call_operand(
+                &mut call_operands,
+                argument_compiled,
+                stays_variable,
+                line_number,
+            );
+            if self.is_mark_next(mark!(",")) {
+                self.skip_token();
+            }
+        }
+        self.expect_mark(mark!(")"))?;
+        self.block_compiler
+            .settle_written_search(&mut call_operands, function_number);
+        Some(PendingValue::create_called(
+            PendingKind::LastInstruction(
+                call_operands.create_array_call(function_number, 0),
+                create_place(line_number, call_operands.operand_lines),
+            ),
+            line_number,
+        ))
+    }
+
     /// At the `(` of a call of one of nphp's own functions.
     fn read_own_call(&mut self, name_token: DirectToken) -> Option<PendingValue> {
         let line_number = name_token.line_number;
@@ -2661,6 +2705,15 @@ impl DirectReader<'_> {
                 ),
                 line_number,
             ));
+        }
+        if let Some(function_number) = find_word_number(word_kind)
+            && takes_count(function_number, argument_count)
+        {
+            return self.read_array_call(
+                find_named_number(function_number, argument_count),
+                argument_count,
+                line_number,
+            );
         }
         let callee_slot = self.block_compiler.allocate_temporary();
         if word_kind == word!("call_user_func") {

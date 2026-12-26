@@ -12,6 +12,7 @@
 use crate::array_blocks::ArrayView;
 use crate::array_items::ItemValue;
 use crate::float_functions::*;
+use crate::own_arguments::{ANY_COUNT, ArgumentReader, OwnFunction};
 use crate::php_messages::{NoticeList, TextBuffer, ValueNotice};
 use crate::random_source::{RandomSource, measure_range};
 use crate::seeded_source::{
@@ -23,8 +24,6 @@ use crate::value_rules::float_power::{
 };
 use crate::value_rules::*;
 
-/// Any number of values, for [`NumberFunction::most_count`].
-const ANY_COUNT: u8 = u8::MAX;
 /// The most bytes [`write_float_digits`] writes: the largest float has 1024
 /// digits in base 2.
 const MAX_DIGITS: usize = 1100;
@@ -33,103 +32,49 @@ const DIGIT_BYTES: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 /// `MT_RAND_PHP`.
 const OLD_VARIANT_MODE: i64 = 1;
 
-/// A number function's name and parameters.
-struct NumberFunction {
-    function_name: &'static str,
-    /// How many values it needs, and how many it takes.
-    needed_count: u8,
-    most_count: u8,
-    parameter_names: &'static [&'static str],
-}
-
-impl NumberFunction {
-    const fn create_item(
-        function_name: &'static str,
-        needed_count: u8,
-        most_count: u8,
-        parameter_names: &'static [&'static str],
-    ) -> NumberFunction {
-        NumberFunction {
-            function_name,
-            needed_count,
-            most_count,
-            parameter_names,
-        }
-    }
-
-    /// PHP's ArgumentCountError for `given_count` values, when the
-    /// function doesn't take as many.
-    fn check_count(&self, given_count: u32) -> Result<(), FunctionFailure<'static>> {
-        let expected_text = if given_count < u32::from(self.needed_count) {
-            match (self.needed_count, self.needed_count == self.most_count) {
-                (1, true) => "exactly 1 argument",
-                (2, true) => "exactly 2 arguments",
-                (3, true) => "exactly 3 arguments",
-                _ => "at least 1 argument",
-            }
-        } else if self.most_count != ANY_COUNT && given_count > u32::from(self.most_count) {
-            match (self.most_count, self.needed_count == self.most_count) {
-                (0, _) => "exactly 0 arguments",
-                (1, _) => "exactly 1 argument",
-                (2, true) => "exactly 2 arguments",
-                (3, true) => "exactly 3 arguments",
-                (2, false) => "at most 2 arguments",
-                _ => "at most 3 arguments",
-            }
-        } else {
-            return Ok(());
-        };
-        Err(FunctionFailure::WrongCount(
-            self.function_name,
-            expected_text,
-            given_count,
-        ))
-    }
-}
-
 /// The functions, in the order of their numbers down from
 /// [`FIRST_NUMBER_FUNCTION`].
-const NUMBER_FUNCTION_ITEMS: [NumberFunction; 37] = [
-    NumberFunction::create_item("abs", 1, 1, &["num"]),
-    NumberFunction::create_item("ceil", 1, 1, &["num"]),
-    NumberFunction::create_item("floor", 1, 1, &["num"]),
-    NumberFunction::create_item("round", 1, 3, &["num", "precision", "mode"]),
-    NumberFunction::create_item("sqrt", 1, 1, &["num"]),
-    NumberFunction::create_item("pow", 2, 2, &["num", "exponent"]),
-    NumberFunction::create_item("fpow", 2, 2, &["num", "exponent"]),
-    NumberFunction::create_item("intdiv", 2, 2, &["num1", "num2"]),
-    NumberFunction::create_item("fmod", 2, 2, &["num1", "num2"]),
-    NumberFunction::create_item("fdiv", 2, 2, &["num1", "num2"]),
-    NumberFunction::create_item("exp", 1, 1, &["num"]),
-    NumberFunction::create_item("log", 1, 2, &["num", "base"]),
-    NumberFunction::create_item("log10", 1, 1, &["num"]),
-    NumberFunction::create_item("pi", 0, 0, &[]),
-    NumberFunction::create_item("hypot", 2, 2, &["x", "y"]),
-    NumberFunction::create_item("deg2rad", 1, 1, &["num"]),
-    NumberFunction::create_item("rad2deg", 1, 1, &["num"]),
-    NumberFunction::create_item("min", 1, ANY_COUNT, &["value"]),
-    NumberFunction::create_item("max", 1, ANY_COUNT, &["value"]),
-    NumberFunction::create_item("is_finite", 1, 1, &["num"]),
-    NumberFunction::create_item("is_infinite", 1, 1, &["num"]),
-    NumberFunction::create_item("is_nan", 1, 1, &["num"]),
-    NumberFunction::create_item("bindec", 1, 1, &["binary_string"]),
-    NumberFunction::create_item("decbin", 1, 1, &["num"]),
-    NumberFunction::create_item("hexdec", 1, 1, &["hex_string"]),
-    NumberFunction::create_item("dechex", 1, 1, &["num"]),
-    NumberFunction::create_item("octdec", 1, 1, &["octal_string"]),
-    NumberFunction::create_item("decoct", 1, 1, &["num"]),
-    NumberFunction::create_item("base_convert", 3, 3, &["num", "from_base", "to_base"]),
-    NumberFunction::create_item("mt_rand", 0, 2, &["min", "max"]),
-    NumberFunction::create_item("mt_srand", 0, 2, &["seed", "mode"]),
-    NumberFunction::create_item("srand", 0, 2, &["seed", "mode"]),
-    NumberFunction::create_item("random_int", 2, 2, &["min", "max"]),
-    NumberFunction::create_item("random_bytes", 1, 1, &["length"]),
-    NumberFunction::create_item("getrandmax", 0, 0, &[]),
-    NumberFunction::create_item("mt_getrandmax", 0, 0, &[]),
-    NumberFunction::create_item("lcg_value", 0, 0, &[]),
+const NUMBER_FUNCTION_ITEMS: [OwnFunction; 37] = [
+    OwnFunction::create_item("abs", 1, 1, &["num"]),
+    OwnFunction::create_item("ceil", 1, 1, &["num"]),
+    OwnFunction::create_item("floor", 1, 1, &["num"]),
+    OwnFunction::create_item("round", 1, 3, &["num", "precision", "mode"]),
+    OwnFunction::create_item("sqrt", 1, 1, &["num"]),
+    OwnFunction::create_item("pow", 2, 2, &["num", "exponent"]),
+    OwnFunction::create_item("fpow", 2, 2, &["num", "exponent"]),
+    OwnFunction::create_item("intdiv", 2, 2, &["num1", "num2"]),
+    OwnFunction::create_item("fmod", 2, 2, &["num1", "num2"]),
+    OwnFunction::create_item("fdiv", 2, 2, &["num1", "num2"]),
+    OwnFunction::create_item("exp", 1, 1, &["num"]),
+    OwnFunction::create_item("log", 1, 2, &["num", "base"]),
+    OwnFunction::create_item("log10", 1, 1, &["num"]),
+    OwnFunction::create_item("pi", 0, 0, &[]),
+    OwnFunction::create_item("hypot", 2, 2, &["x", "y"]),
+    OwnFunction::create_item("deg2rad", 1, 1, &["num"]),
+    OwnFunction::create_item("rad2deg", 1, 1, &["num"]),
+    OwnFunction::create_item("min", 1, ANY_COUNT, &["value"]),
+    OwnFunction::create_item("max", 1, ANY_COUNT, &["value"]),
+    OwnFunction::create_item("is_finite", 1, 1, &["num"]),
+    OwnFunction::create_item("is_infinite", 1, 1, &["num"]),
+    OwnFunction::create_item("is_nan", 1, 1, &["num"]),
+    OwnFunction::create_item("bindec", 1, 1, &["binary_string"]),
+    OwnFunction::create_item("decbin", 1, 1, &["num"]),
+    OwnFunction::create_item("hexdec", 1, 1, &["hex_string"]),
+    OwnFunction::create_item("dechex", 1, 1, &["num"]),
+    OwnFunction::create_item("octdec", 1, 1, &["octal_string"]),
+    OwnFunction::create_item("decoct", 1, 1, &["num"]),
+    OwnFunction::create_item("base_convert", 3, 3, &["num", "from_base", "to_base"]),
+    OwnFunction::create_item("mt_rand", 0, 2, &["min", "max"]),
+    OwnFunction::create_item("mt_srand", 0, 2, &["seed", "mode"]),
+    OwnFunction::create_item("srand", 0, 2, &["seed", "mode"]),
+    OwnFunction::create_item("random_int", 2, 2, &["min", "max"]),
+    OwnFunction::create_item("random_bytes", 1, 1, &["length"]),
+    OwnFunction::create_item("getrandmax", 0, 0, &[]),
+    OwnFunction::create_item("mt_getrandmax", 0, 0, &[]),
+    OwnFunction::create_item("lcg_value", 0, 0, &[]),
 ];
 /// `rand`, whose number is with the first functions nphp had.
-const RAND_ITEM: NumberFunction = NumberFunction::create_item("rand", 0, 2, &["min", "max"]);
+const RAND_ITEM: OwnFunction = OwnFunction::create_item("rand", 0, 2, &["min", "max"]);
 
 /// A call of a number function.
 #[derive(Clone, Copy)]
@@ -501,7 +446,7 @@ pub fn call_number_function<'value>(
     }
     number_function.check_count(argument_count)?;
     let argument_reader = ArgumentReader {
-        number_function,
+        own_function: number_function,
         argument_count,
         is_strict,
         read_argument,
@@ -1097,148 +1042,6 @@ static DIGIT_VALUES: [u8; 256] = {
     }
     digit_values
 };
-
-/// Reads a call's values, as PHP converts them for its parameters.
-struct ArgumentReader<'call, ReadArgument> {
-    number_function: &'static NumberFunction,
-    argument_count: u32,
-    is_strict: bool,
-    read_argument: ReadArgument,
-    notice_list: &'call NoticeList,
-}
-
-impl<'value, ReadArgument: Fn(u32) -> ValueView<'value>> ArgumentReader<'_, ReadArgument> {
-    fn find_spot(&self, argument_index: u32) -> ArgumentSpot {
-        debug_assert!(argument_index < self.argument_count);
-        ArgumentSpot {
-            function_name: self.number_function.function_name,
-            argument_number: argument_index as u8 + 1,
-            parameter_name: self.number_function.parameter_names[argument_index as usize],
-        }
-    }
-
-    #[cold]
-    fn refuse_value(
-        &self,
-        argument_index: u32,
-        rule_text: &'static str,
-    ) -> FunctionFailure<'static> {
-        FunctionFailure::RefusedValue(self.find_spot(argument_index), rule_text)
-    }
-
-    /// PHP's TypeError for a value of another type than `type_name`.
-    #[cold]
-    fn refuse_type(
-        &self,
-        argument_index: u32,
-        type_name: &'static str,
-        value_view: ValueView<'_>,
-    ) -> FunctionFailure<'static> {
-        FunctionFailure::WrongType(
-            self.find_spot(argument_index),
-            type_name,
-            find_given_name(value_view),
-        )
-    }
-
-    #[cold]
-    fn add_null_notice(&self, argument_index: u32, type_name: &'static str) {
-        self.notice_list.add_notice(ValueNotice::NullArgument(
-            self.find_spot(argument_index),
-            type_name,
-        ));
-    }
-
-    /// A value for a parameter of type `int|float`.
-    fn find_number(&self, argument_index: u32) -> Result<NumberValue, FunctionFailure<'static>> {
-        self.convert_number(argument_index, "int|float")
-    }
-
-    /// A value for a parameter of type `float`.
-    fn find_float(&self, argument_index: u32) -> Result<f64, FunctionFailure<'static>> {
-        self.convert_number(argument_index, "float")
-            .map(NumberValue::convert_to_float)
-    }
-
-    fn convert_number(
-        &self,
-        argument_index: u32,
-        type_name: &'static str,
-    ) -> Result<NumberValue, FunctionFailure<'static>> {
-        let value_view = (self.read_argument)(argument_index);
-        Ok(match value_view {
-            ValueView::IntegerNumber(integer_value) => NumberValue::IntegerNumber(integer_value),
-            ValueView::FloatNumber(float_value) => NumberValue::FloatNumber(float_value),
-            _ if self.is_strict => {
-                return Err(self.refuse_type(argument_index, type_name, value_view));
-            }
-            ValueView::BooleanValue(boolean_value) => {
-                NumberValue::IntegerNumber(boolean_value.into())
-            }
-            ValueView::NullValue => {
-                self.add_null_notice(argument_index, type_name);
-                NumberValue::IntegerNumber(0)
-            }
-            ValueView::TextBytes(text_bytes) => match parse_numeric_text(text_bytes) {
-                TextNumber::WholeText(number_value) => number_value,
-                _ => return Err(self.refuse_type(argument_index, type_name, value_view)),
-            },
-            ValueView::ArrayItems(_) => {
-                return Err(self.refuse_type(argument_index, type_name, value_view));
-            }
-        })
-    }
-
-    /// A value for a parameter of type `int`, or one that takes `int`
-    /// beside other types: `type_name`.
-    fn find_integer(
-        &self,
-        argument_index: u32,
-        type_name: &'static str,
-    ) -> Result<i64, FunctionFailure<'static>> {
-        let value_view = (self.read_argument)(argument_index);
-        if let ValueView::IntegerNumber(integer_value) = value_view {
-            return Ok(integer_value);
-        }
-        if self.is_strict {
-            return Err(self.refuse_type(argument_index, type_name, value_view));
-        }
-        if value_view == ValueView::NullValue {
-            self.add_null_notice(argument_index, type_name);
-            return Ok(0);
-        }
-        let argument_spot = self.find_spot(argument_index);
-        convert_to_integer_argument(argument_spot, value_view, self.notice_list)
-            .map_err(|_| self.refuse_type(argument_index, type_name, value_view))
-    }
-
-    /// A value for a parameter of type `string`.
-    fn find_text<'text>(
-        &self,
-        argument_index: u32,
-        value_buffer: &'text mut ValueBuffer,
-    ) -> Result<&'text [u8], FunctionFailure<'static>>
-    where
-        'value: 'text,
-    {
-        let value_view = (self.read_argument)(argument_index);
-        let argument_spot = self.find_spot(argument_index);
-        let is_refused = match value_view {
-            ValueView::TextBytes(_) => false,
-            ValueView::ArrayItems(_) => true,
-            _ => self.is_strict,
-        };
-        if is_refused {
-            return Err(self.refuse_type(argument_index, "string", value_view));
-        }
-        Ok(convert_to_text_argument(
-            argument_spot,
-            value_view,
-            value_buffer,
-            self.notice_list,
-        ))
-    }
-}
 
 /// Whether a function may take a number with no seed: a compiled program
 /// then keeps the state of `random_source` again.

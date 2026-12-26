@@ -81,8 +81,12 @@ mod random_source;
 mod seeded_source;
 #[path = "../src/float_functions.rs"]
 mod float_functions;
+#[path = "../src/array_functions.rs"]
+mod array_functions;
 #[path = "../src/number_functions.rs"]
 mod number_functions;
+#[path = "../src/own_arguments.rs"]
+mod own_arguments;
 #[path = "../src/script_interpreter.rs"]
 #[allow(dead_code)]
 mod script_interpreter;
@@ -146,6 +150,8 @@ mod constant_names;
 mod site_places;
 #[path = "eval_glue.rs"]
 mod eval_glue;
+#[path = "array_cells.rs"]
+mod array_cells;
 #[path = "number_cells.rs"]
 #[allow(dead_code)]
 mod number_cells;

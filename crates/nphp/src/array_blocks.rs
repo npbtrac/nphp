@@ -3028,7 +3028,7 @@ impl ArrayValue {
                 return 0;
             }
             // The numbers up to the largest one, and no further.
-            let most_count = usize::try_from(i64::MAX.wrapping_sub(first_number).max(0))
+            let most_count = usize::try_from(i64::MAX.saturating_sub(first_number))
                 .unwrap_or(usize::MAX)
                 .saturating_add(1);
             let free_count = ((*array_header).room_count - used_count) as usize;
@@ -3147,6 +3147,32 @@ impl ArrayValue {
             (*array_header).used_count = value_count as u32;
             (*array_header).element_count = value_count as u32;
             (*array_header).next_key = value_count as i64;
+        }
+        Some(array_value)
+    }
+
+    /// A list with room for `room_count` values, of those `give_value`
+    /// gives until it gives none, `room_count` at most. Its next key is
+    /// its next place, also with no value (`ZEND_HASH_FILL_PACKED`).
+    /// `None` past a memory limit.
+    #[inline(always)]
+    pub fn fill_list(
+        room_count: usize,
+        mut give_value: impl FnMut() -> Option<ItemValue>,
+    ) -> Option<ArrayValue> {
+        let mut array_value = if room_count == 0 {
+            ArrayValue::create_first_room(false)?
+        } else {
+            ArrayValue::create_with_room(false, room_count)?
+        };
+        // Safety: the header of an array of ours.
+        unsafe { (*array_value.header_address.as_ptr()).next_key = 0 };
+        for _ in 0..room_count {
+            let Some(item_value) = give_value() else {
+                break;
+            };
+            // There is room for it.
+            array_value.append_quickly(item_value);
         }
         Some(array_value)
     }

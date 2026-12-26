@@ -31,6 +31,9 @@ mod value_types;
 mod float_functions;
 #[path = "../src/number_functions.rs"]
 mod number_functions;
+#[path = "../src/own_arguments.rs"]
+#[allow(dead_code)]
+mod own_arguments;
 #[path = "../src/seeded_source.rs"]
 mod seeded_source;
 #[path = "../src/random_source.rs"]

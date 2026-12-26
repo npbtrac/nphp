@@ -19,10 +19,11 @@ use core::cell::RefCell;
 use core::ops::Range;
 
 use crate::array_blocks::{ArrayFailure, ArrayKey, ArrayValue, ArrayView};
+use crate::array_functions::{ArrayCall, call_array_function, convert_shown_number};
 #[cfg(nphp_runtime)]
 use crate::array_items::ItemValue;
 #[cfg(not(nphp_runtime))]
-use crate::array_items::{ItemValue, create_item, create_key_text, read_item};
+use crate::array_items::{ItemValue, create_item, create_key_text, read_item, take_item};
 use crate::array_items::{KeyText, create_text_key};
 use crate::array_paths::{PathAction, add_arrays, add_to_array, cast_to_array, find_read_item};
 use crate::eval_code_store::{EvalCodeStore, EvalSpot, KeptCode, StepNumbers};
@@ -35,7 +36,7 @@ use crate::extension_registry::{
 };
 use crate::included_code::{IncludedCode, IncludedPlace};
 #[cfg(nphp_runtime)]
-use crate::item_crossing::{create_item, create_key_text, read_item};
+use crate::item_crossing::{create_item, create_key_text, read_item, take_item};
 use crate::number_functions::{
     GivenNumber, NumberCall, call_number_function, convert_shown_value, pick_extreme,
     pick_plain_number, write_digits,
@@ -85,11 +86,11 @@ use crate::value_rules::{
     COUNT_FUNCTION, CastKind, ComparisonOperator, ConstantKind, DEFINE_FUNCTION,
     DEFINED_CONSTANTS_FUNCTION, DEFINED_FUNCTION, DEFINED_FUNCTIONS_FUNCTION, DIE_FUNCTION,
     ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION, EXISTS_FUNCTION, EXIT_FUNCTION, ExitRequest,
-    FindKind, FunctionFailure, GET_HANDLER_FUNCTION, INCLUDED_FILES_FUNCTION, INI_ALTER_FUNCTION,
-    INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, KeyUse, LOADED_FILE_FUNCTION,
-    MAX_HANDLER_DEPTH, MAX_NAMED_VARIABLES, MEMORY_USAGE_FUNCTION, MISSING_FUNCTION,
-    NAMED_ARGUMENT_FAILURE, NameFailure, NamedConstant, NumberValue, OWN_FUNCTION_ITEMS,
-    OWN_NAME_FILTER, OffsetReadKind, OperationFailure, PARSE_QUANTITY_FUNCTION,
+    FIRST_ARRAY_FUNCTION, FindKind, FunctionFailure, GET_HANDLER_FUNCTION, INCLUDED_FILES_FUNCTION,
+    INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, KeyUse,
+    LOADED_FILE_FUNCTION, MAX_HANDLER_DEPTH, MAX_NAMED_VARIABLES, MEMORY_USAGE_FUNCTION,
+    MISSING_FUNCTION, NAMED_ARGUMENT_FAILURE, NameFailure, NamedConstant, NumberValue,
+    OWN_FUNCTION_ITEMS, OWN_NAME_FILTER, OffsetReadKind, OperationFailure, PARSE_QUANTITY_FUNCTION,
     PEAK_USAGE_FUNCTION, ParameterPlace, PhpName, PointerUse, RAND_FUNCTION,
     REGISTER_SHUTDOWN_FUNCTION, REQUIRED_FILES_FUNCTION, RESET_PEAK_FUNCTION,
     RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION, SIZE_FUNCTION,
@@ -102,11 +103,11 @@ use crate::value_rules::{
     convert_to_integer_argument, convert_to_text_argument, count_items, find_array_key,
     find_given_name, find_log_target, find_named_constant, find_named_function, find_own_default,
     find_own_name, find_own_place, find_rest_failure, find_text_offset, find_usage_value,
-    find_user_level, format_float, format_integer, format_value, increment_text,
-    is_number_function, is_text_operation, measure_text_operation, raise_whole_number,
-    read_digit_text, read_plain_number, refuse_call_values, refuse_own_argument, step_value,
-    test_condition, warn_other_container, warn_other_source, write_missing_argument,
-    write_walk_warning,
+    find_user_level, format_float, format_integer, format_value, increment_text, is_array_function,
+    is_number_function, is_text_operation, is_unshown_call, measure_text_operation,
+    raise_whole_number, read_digit_text, read_plain_number, refuse_call_values,
+    refuse_own_argument, step_value, test_condition, warn_other_container, warn_other_source,
+    write_missing_argument, write_walk_warning,
 };
 use crate::value_types::{
     CallPlace, CallRule, PlainConversion, RefusedValue, StrictRule, TypeOutcome, TypeSet,
@@ -3554,7 +3555,6 @@ impl Eq for ExtensionStep {}
 /// it holds memory of its own. A short string stays, for the next one made
 /// in its slot to be written over it: with no memory taken, the call of a
 /// loop takes half the time.
-#[cfg(not(nphp_runtime))]
 #[inline(always)]
 fn release_given_value(slot_cell: &mut ScriptValue) {
     let has_memory = match slot_cell {
@@ -3901,6 +3901,14 @@ enum RunInstruction {
     CallExtension {
         target_slot: u32,
         function_index: FunctionIndex,
+        argument_count: u8,
+        call_bits: u8,
+        argument_items: [PartOperand; SHORT_ARGUMENT_COUNT],
+    },
+    /// [`CodeInstruction::CallArray`]
+    CallArray {
+        target_slot: u32,
+        function_place: u8,
         argument_count: u8,
         call_bits: u8,
         argument_items: [PartOperand; SHORT_ARGUMENT_COUNT],
@@ -9849,6 +9857,18 @@ impl<'run> ScriptInterpreter<'run> {
                     (argument_count, call_bits),
                     argument_items,
                 ),
+                RunInstruction::CallArray {
+                    target_slot,
+                    function_place,
+                    argument_count,
+                    call_bits,
+                    ref argument_items,
+                } => self.call_array(
+                    target_slot,
+                    function_place,
+                    (argument_count, call_bits),
+                    argument_items,
+                ),
                 RunInstruction::FillSlot { .. } | RunInstruction::FillKeptSlot { .. } => {
                     let next_index = find_next_index!();
                     go_to!(self.run_default_step(run_instruction, next_index))
@@ -10955,6 +10975,18 @@ impl<'run> ScriptInterpreter<'run> {
                 target_slot,
                 part_items,
             } => self.join_parts(target_slot, part_items),
+            CodeInstruction::CallArray {
+                target_slot,
+                function_place,
+                argument_count,
+                call_bits,
+                argument_items,
+            } => self.call_array(
+                target_slot,
+                function_place,
+                (argument_count, call_bits),
+                &argument_items,
+            ),
             #[cfg(not(nphp_runtime))]
             CodeInstruction::CallExtension {
                 target_slot,
@@ -14391,6 +14423,54 @@ impl<'run> ScriptInterpreter<'run> {
         self.check_messages()
     }
 
+    /// Calls a function on arrays with its values where they are
+    /// ([`CodeInstruction::CallArray`]).
+    #[inline(never)]
+    fn call_array(
+        &mut self,
+        target_slot: u32,
+        function_place: u8,
+        (argument_count, call_bits): (u8, u8),
+        argument_items: &[PartOperand; SHORT_ARGUMENT_COUNT],
+    ) -> Result<(), InstructionFailure> {
+        let argument_items = &argument_items[..usize::from(argument_count)];
+        for (argument_index, argument_operand) in argument_items.iter().enumerate() {
+            if let Some(slot_index) = argument_operand.find_slot()
+                && matches!(self.slot_cells[slot_index as usize], ScriptValue::NoValue)
+            {
+                return Err(InstructionFailure::UnsetOperand(argument_index));
+            }
+        }
+        let array_call = ArrayCall {
+            function_number: FIRST_ARRAY_FUNCTION - i64::from(function_place),
+            argument_count: u32::from(argument_count),
+            is_strict: call_bits & crate::script_bytecode::STRICT_CALL_BIT != 0,
+        };
+        let slot_cells = &self.slot_cells;
+        let constant_values = &self.constant_values;
+        let given_value = give_array_value(
+            array_call,
+            |argument_index| {
+                let argument_operand = &argument_items[argument_index as usize];
+                view_argument(match argument_operand.find_slot() {
+                    Some(slot_index) => &slot_cells[slot_index as usize],
+                    None => &constant_values[argument_operand.find_constant_index()],
+                })
+            },
+            self.random_source,
+            &mut self.pending_message_items,
+        )?;
+        // The temporary values it was given.
+        for (argument_index, argument_operand) in argument_items.iter().enumerate() {
+            if call_bits >> argument_index & 1 != 0
+                && let Some(slot_index) = argument_operand.find_slot()
+            {
+                release_given_value(&mut self.slot_cells[slot_index as usize]);
+            }
+        }
+        self.give_call_result(target_slot, given_value)
+    }
+
     /// Calls a function of an extension with the values of these slots,
     /// which nothing reads again.
     #[cfg(not(nphp_runtime))]
@@ -15071,6 +15151,19 @@ impl<'run> ScriptInterpreter<'run> {
         let fail_own = |function_failure: FunctionFailure<'_>| {
             fail_function_call(function_failure, own_name, argument_values)
         };
+        if is_array_function(function_number) {
+            let array_call = ArrayCall {
+                function_number,
+                argument_count: argument_values.len() as u32,
+                is_strict,
+            };
+            return give_array_value(
+                array_call,
+                |argument_index| view_argument(&argument_values[argument_index as usize]),
+                self.random_source,
+                &mut self.pending_message_items,
+            );
+        }
         let argument_view =
             |argument_index: usize| argument_values.get(argument_index).map(view_argument);
         let has_array = argument_values.iter().any(|argument_value| {
@@ -16648,6 +16741,10 @@ impl<'run> ScriptInterpreter<'run> {
                 | CodeInstruction::CallExtension { .. }
                 | CodeInstruction::CallExtensionSlots { .. }
                 | CodeInstruction::RandomInto { .. }
+        ) || matches!(
+            code_instruction,
+            CodeInstruction::CallArray { function_place, .. }
+                if !is_unshown_call(FIRST_ARRAY_FUNCTION - i64::from(function_place))
         ) {
             return None;
         }
@@ -19049,6 +19146,52 @@ fn give_number_value(
         }
     }
     Ok(given_value)
+}
+
+/// What a function on arrays gives, whose values are looked at where they
+/// are; PHP's warnings for it are added to `message_items`.
+fn give_array_value<'value>(
+    array_call: ArrayCall,
+    read_argument: impl Fn(u32) -> ValueView<'value>,
+    random_source: &mut RandomSource,
+    message_items: &mut Vec<(i64, String)>,
+) -> Result<ScriptValue, InstructionFailure> {
+    let mut give_notices = |notice_list: &NoticeList| {
+        for value_notice in notice_list.take_notices() {
+            let mut error_message = String::new();
+            let _ = value_notice.write_message(&mut error_message);
+            message_items.push((value_notice.find_level(), error_message));
+        }
+    };
+    call_array_function(array_call, &read_argument, random_source, &mut give_notices)
+        .map_err(|function_failure| {
+            if is_unshown_call(array_call.function_number) {
+                // PHP runs it with no call, so no trace shows one.
+                return describe_function_failure(function_failure);
+            }
+            let shown_values: Vec<ScriptValue> = (0..array_call.argument_count)
+                .map(|argument_index| {
+                    let value_view = read_argument(argument_index);
+                    let shown_number = convert_shown_number(
+                        array_call.function_number,
+                        &function_failure,
+                        argument_index,
+                        value_view,
+                    );
+                    create_view_value(shown_number.unwrap_or(value_view))
+                })
+                .collect();
+            fail_function_call(
+                function_failure,
+                find_own_name(array_call.function_number).unwrap_or("?"),
+                &shown_values,
+            )
+        })
+        .and_then(|given_item| {
+            take_item(given_item).ok_or_else(|| {
+                InstructionFailure::OperationFailed(crate::script_memory::find_text_failure())
+            })
+        })
 }
 
 /// A [`RunInstruction::CallNumber`]: `false`, with nothing done but for the
@@ -24495,6 +24638,19 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
         } => RunInstruction::CallExtension {
             target_slot,
             function_index,
+            argument_count,
+            call_bits,
+            argument_items,
+        },
+        CodeInstruction::CallArray {
+            target_slot,
+            function_place,
+            argument_count,
+            call_bits,
+            argument_items,
+        } => RunInstruction::CallArray {
+            target_slot,
+            function_place,
             argument_count,
             call_bits,
             argument_items,

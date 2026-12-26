@@ -19,14 +19,16 @@
 
 use crate::extension_registry::find_entry;
 use crate::native_compiler::list_read_slots;
-use crate::script_bytecode::{BytecodeProgram, CodeInstruction, ValueOperand, find_jump_target};
+use crate::script_bytecode::{
+    BytecodeProgram, CodeInstruction, ValueOperand, find_array_types, find_jump_target,
+};
 use crate::script_program::ScriptConstant;
 use crate::value_rules::{
     ABSOLUTE_FUNCTION, ArithmeticOperator, CONVERT_BASE_FUNCTION, CastKind, ComparisonOperator,
-    DIVIDE_WHOLE_FUNCTION, GREATEST_PAIR_FUNCTION, IS_FINITE_FUNCTION, IS_INFINITE_FUNCTION,
-    IS_NAN_FUNCTION, LEAST_PAIR_FUNCTION, MERSENNE_RAND_FUNCTION, RAISE_FUNCTION,
-    READ_BINARY_FUNCTION, READ_HEX_FUNCTION, READ_OCTAL_FUNCTION, WRITE_BINARY_FUNCTION,
-    WRITE_HEX_FUNCTION, WRITE_OCTAL_FUNCTION,
+    DIVIDE_WHOLE_FUNCTION, FIRST_ARRAY_FUNCTION, GREATEST_PAIR_FUNCTION, IS_FINITE_FUNCTION,
+    IS_INFINITE_FUNCTION, IS_NAN_FUNCTION, LEAST_PAIR_FUNCTION, MERSENNE_RAND_FUNCTION,
+    RAISE_FUNCTION, READ_BINARY_FUNCTION, READ_HEX_FUNCTION, READ_OCTAL_FUNCTION,
+    WRITE_BINARY_FUNCTION, WRITE_HEX_FUNCTION, WRITE_OCTAL_FUNCTION,
 };
 use crate::value_types::TypeSet;
 use crate::whole_loops::list_written_slots;
@@ -977,6 +979,9 @@ fn find_given_fact(
             let returned_types = find_entry(function_index).find_returned_types();
             SlotFact::create_fact(convert_types(returned_types))
         }
+        CodeInstruction::CallArray { function_place, .. } => SlotFact::create_fact(convert_types(
+            find_array_types(FIRST_ARRAY_FUNCTION - i64::from(function_place)),
+        )),
         CodeInstruction::CallFound {
             argument_slot,
             argument_count,
@@ -1233,6 +1238,7 @@ fn find_target_slot(code_instruction: CodeInstruction) -> Option<u32> {
         | CodeInstruction::EvalCode { target_slot, .. }
         | CodeInstruction::CallFound { target_slot, .. }
         | CodeInstruction::CallExtension { target_slot, .. }
+        | CodeInstruction::CallArray { target_slot, .. }
         | CodeInstruction::CallExtensionSlots { target_slot, .. }
         | CodeInstruction::SilenceStart {
             saved_slot: target_slot,

@@ -241,6 +241,14 @@ pub enum ValueNotice {
     DeprecatedUse(&'static str),
     /// `[$first] = <value>` of what is no array: its type.
     NoArraySource(&'static str),
+    /// A value `array_count_values` leaves out.
+    UncountedValue,
+    /// A value `array_sum` or, when so, `array_product` takes as no
+    /// number: its type.
+    RefusedTotal(bool, &'static str),
+    /// An argument of `range` taken in another way than given: what it
+    /// must be, and how it is taken.
+    RangeText(ArgumentSpot, &'static str),
 }
 
 impl ValueNotice {
@@ -337,6 +345,21 @@ impl ValueNotice {
             }
             ValueNotice::NoArraySource(type_name) => {
                 write!(message_writer, "Cannot use {type_name} as array")
+            }
+            ValueNotice::UncountedValue => message_writer.write_str(
+                "array_count_values(): Can only count string and integer values, entry skipped",
+            ),
+            ValueNotice::RefusedTotal(is_product, type_name) => {
+                message_writer.write_str(if is_product {
+                    "array_product(): Multiplication"
+                } else {
+                    "array_sum(): Addition"
+                })?;
+                write!(message_writer, " is not supported on type {type_name}")
+            }
+            ValueNotice::RangeText(argument_spot, rule_text) => {
+                argument_spot.write_start(message_writer)?;
+                write!(message_writer, " must {rule_text}")
             }
             ValueNotice::EmptyDecrement => {
                 message_writer.write_str("Decrement on empty string is deprecated as non-numeric")

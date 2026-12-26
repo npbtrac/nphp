@@ -191,6 +191,12 @@ fn find_slot_effect(
             call_bits,
             argument_items,
             ..
+        }
+        | CodeInstruction::CallArray {
+            target_slot,
+            call_bits,
+            argument_items,
+            ..
         } => {
             let mut written_slots = vec![target_slot];
             written_slots.extend(
@@ -422,6 +428,7 @@ fn gives_other_type(code_instruction: CodeInstruction) -> bool {
         | CodeInstruction::NotValue { .. }
         | CodeInstruction::LoadPlacePath { .. }
         | CodeInstruction::CallExtension { .. }
+        | CodeInstruction::CallArray { .. }
         | CodeInstruction::CallExtensionSlots { .. } => true,
         _ => false,
     }
