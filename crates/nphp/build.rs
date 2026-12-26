@@ -326,6 +326,8 @@ const CODE_START_NAME: &str = "nphp_code_start";
 /// loop runs, come after those, one right after the other: they are made
 /// small, and a start on 16 bytes took 7 KiB of the piece for `eval`.
 ///
+/// Before them are those the list doesn't have ([`list_new_sections`]).
+///
 /// Between the two, just as close together, are the functions that read and
 /// compile code ([`READING_NAMES`]), made small too, and what functions
 /// have in common ([`SMALL_PIECE_FLAGS`]), most of it a few instructions.
@@ -354,6 +356,10 @@ fn create_linker_script(
     let used_sections = list_sections(measured_text, &|symbol_name| !reads_code(symbol_name));
     let reading_sections = list_sections(measured_text, &reads_code);
     let rare_sections = list_sections(rare_text, &|_| true);
+    let new_sections = match piece_name {
+        "eval_runtime" | "names_runtime" => list_new_sections(section_names, used_text),
+        _ => String::new(),
+    };
     let used_values: String = list_used_functions(measured_text)
         .map(|symbol_name| format!("*(.rodata.{symbol_name}) "))
         .collect();
@@ -380,7 +386,7 @@ SECTIONS {{
   .used_text : SUBALIGN({function_unit}) {{ {used_sections}}}
   .reading_text : SUBALIGN(1) {{ {reading_sections}}}
   .shared_text : SUBALIGN(1) {{ *(.text.OUTLINED_FUNCTION_*) }}
-  .rare_text ALIGN(64) : SUBALIGN(1) {{ {rare_sections}}}
+  .rare_text ALIGN(64) : SUBALIGN(1) {{ {new_sections}{rare_sections}}}
   .text : {{ *(.text .text.*) }}
   /DISCARD/ : {{ *(.data .data.*) *(.bss .bss.*) *(COMMON) *(.eh_frame*) *(.gcc_except_table*) *(.comment) *(.note*) *(.debug*) }}
 }}
@@ -435,6 +441,29 @@ fn list_idle_tables(section_names: &[String], measured_text: &str) -> String {
                     table_name.ends_with("_128")
                         || function_names.contains(table_name)
                             && !used_names.contains(cut_copy_number(table_name))
+                })
+        })
+        .map(|section_name| format!("*({section_name}) "))
+        .collect()
+}
+
+/// The sections of the functions `used_text` doesn't have, in either part:
+/// this build has them and the one the list was written for had not. The
+/// linker would put them after all others, where one that runs holds 64 KiB
+/// more of the program in memory.
+fn list_new_sections(section_names: &[String], used_text: &str) -> String {
+    let listed_names: std::collections::HashSet<&str> = list_used_functions(used_text)
+        .map(cut_copy_number)
+        .collect();
+    section_names
+        .iter()
+        .filter(|section_name| {
+            section_name
+                .strip_prefix(".text.")
+                .map(cut_cold_mark)
+                .is_some_and(|symbol_name| {
+                    !symbol_name.starts_with("OUTLINED_FUNCTION_")
+                        && !listed_names.contains(cut_copy_number(symbol_name))
                 })
         })
         .map(|section_name| format!("*({section_name}) "))
