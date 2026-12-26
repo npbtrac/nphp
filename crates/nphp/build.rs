@@ -144,10 +144,11 @@ fn build_runtime_piece(
         // ([`SMALL_PIECE_FLAGS`]), but not of those a loop runs: a call for
         // a few instructions takes longer than they do.
         let measured_lines = list_used_functions(measured_text).map(|symbol_name| {
-            let is_reading = READING_MODULES
-                .iter()
-                .any(|module_name| symbol_name.contains(module_name));
-            let attribute_name = if is_reading { "minsize" } else { "nooutline" };
+            let attribute_name = if reads_code(symbol_name) {
+                "minsize"
+            } else {
+                "nooutline"
+            };
             format!("{symbol_name},{attribute_name}\n")
         });
         let size_lines: String = rare_lines.chain(measured_lines).collect();
@@ -251,9 +252,9 @@ fn watch_source_files(source_list_path: &Path, output_folder: &Path) {
     }
 }
 
-/// The modules of the piece for `eval` that read and compile code, as the
-/// names of their functions have them.
-const READING_MODULES: [&str; 7] = [
+/// The modules and functions of the piece for `eval` that read and compile
+/// code, as the names in the compiled code have them.
+const READING_NAMES: [&str; 13] = [
     "eval_runtime12source_lexer",
     "eval_runtime12direct_lexer",
     "eval_runtime13script_reader",
@@ -261,6 +262,13 @@ const READING_MODULES: [&str; 7] = [
     "eval_runtime15script_bytecode",
     "eval_runtime16shared_variables",
     "eval_runtime12program_walk",
+    // Of the interpreter, what makes the steps of the code before it runs.
+    "16create_run_block",
+    "16prepare_bytecode",
+    "11choose_loop",
+    "16find_number_step",
+    "17add_light_program",
+    "9PartialEq2eq",
 ];
 
 /// More for the pieces for `eval` and for names, which are most of a
@@ -318,8 +326,9 @@ const CODE_START_NAME: &str = "nphp_code_start";
 /// loop runs, come after those, one right after the other: they are made
 /// small, and a start on 16 bytes took 7 KiB of the piece for `eval`.
 ///
-/// What functions have in common ([`SMALL_PIECE_FLAGS`]) is between the
-/// two, one right after the other: most of it is a few instructions.
+/// Between the two, just as close together, are the functions that read and
+/// compile code ([`READING_NAMES`]), made small too, and what functions
+/// have in common ([`SMALL_PIECE_FLAGS`]), most of it a few instructions.
 fn create_linker_script(
     piece_name: &str,
     entry_name: &str,
@@ -328,8 +337,9 @@ fn create_linker_script(
     section_names: &[String],
 ) -> String {
     let (measured_text, rare_text) = split_used_text(used_text);
-    let list_sections = |list_text: &str| -> String {
+    let list_sections = |list_text: &str, takes_name: &dyn Fn(&str) -> bool| -> String {
         list_used_functions(list_text)
+            .filter(|symbol_name| takes_name(symbol_name))
             // One marked cold is in a section of another name. Of two with
             // one name, the compiler numbers one, anew in each build.
             .map(|symbol_name| {
@@ -341,8 +351,9 @@ fn create_linker_script(
             })
             .collect()
     };
-    let used_sections = list_sections(measured_text);
-    let rare_sections = list_sections(rare_text);
+    let used_sections = list_sections(measured_text, &|symbol_name| !reads_code(symbol_name));
+    let reading_sections = list_sections(measured_text, &reads_code);
+    let rare_sections = list_sections(rare_text, &|_| true);
     let used_values: String = list_used_functions(measured_text)
         .map(|symbol_name| format!("*(.rodata.{symbol_name}) "))
         .collect();
@@ -367,6 +378,7 @@ SECTIONS {{
   . = ALIGN(4096);
   {CODE_START_NAME} = .;
   .used_text : SUBALIGN({function_unit}) {{ {used_sections}}}
+  .reading_text : SUBALIGN(1) {{ {reading_sections}}}
   .shared_text : SUBALIGN(1) {{ *(.text.OUTLINED_FUNCTION_*) }}
   .rare_text ALIGN(64) : SUBALIGN(1) {{ {rare_sections}}}
   .text : {{ *(.text .text.*) }}
@@ -374,6 +386,13 @@ SECTIONS {{
 }}
 "
     )
+}
+
+/// Whether a function of the runtime is one of [`READING_NAMES`].
+fn reads_code(symbol_name: &str) -> bool {
+    READING_NAMES
+        .iter()
+        .any(|module_name| symbol_name.contains(module_name))
 }
 
 /// The names of the sections of a library's object files, each once.
