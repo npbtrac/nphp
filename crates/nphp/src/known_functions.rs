@@ -13,6 +13,7 @@ use crate::program_walk::{
 use crate::script_program::{
     AssignTarget, ScriptConstant, ScriptExpression, ScriptProgram, ScriptStatement,
 };
+use crate::value_rules::ScopeUse;
 
 /// How often the program is read at most. When there is more to find then,
 /// nothing is known.
@@ -27,6 +28,9 @@ enum KnownHolder {
     /// A variable, by its slot, with the function it is in: `None` for one
     /// of the script's own.
     ScopeVariable(Option<usize>, usize),
+    /// Any variable of a scope: what is written by a name that is worked
+    /// out (`$$name = <value>`).
+    AnyVariable(Option<usize>),
     /// What a function gives.
     ReturnedValue(usize),
 }
@@ -75,9 +79,6 @@ pub struct KnownFunctions {
     /// The name of each function, in small letters; none for one without a
     /// body, whose result nothing is known of.
     body_names: Vec<Option<Vec<u8>>>,
-    /// The scopes whose variables something can write that isn't seen here:
-    /// one that finds variables by their names.
-    open_scopes: BTreeSet<Option<usize>>,
     has_changed: bool,
     /// Whether nothing is known.
     is_unknown: bool,
@@ -88,11 +89,7 @@ impl KnownFunctions {
     /// runs.
     pub fn read_program(script_program: &mut ScriptProgram) -> KnownFunctions {
         let mut known_functions = KnownFunctions::default();
-        // What `global` and `$GLOBALS['name']` name is listed; any other
-        // `$GLOBALS` finds the script's variables by their names.
-        if script_program.finds_variables_by_name {
-            known_functions.open_scopes.insert(None);
-        }
+        // What `global` and `$GLOBALS['name']` name.
         for &global_slot in &script_program.global_slot_items {
             known_functions.open_variable(None, global_slot as usize);
         }
@@ -115,9 +112,6 @@ impl KnownFunctions {
             let Some(function_body) = function_body else {
                 continue;
             };
-            if function_body.finds_variables_by_name {
-                known_functions.open_scopes.insert(Some(function_index));
-            }
             let captured_slots = function_body
                 .captured_items
                 .iter()
@@ -228,6 +222,21 @@ impl KnownFunctions {
                     | ScriptExpression::SharedName { variable_slot } => {
                         self.open_variable(scope_function, *variable_slot);
                     }
+                    ScriptExpression::AssignByName {
+                        name_value,
+                        assigned_value,
+                        ..
+                    } => {
+                        let given_functions =
+                            self.find_functions(scope_function, assigned_value, MAX_VALUE_DEPTH);
+                        if let Some(named_holder) = find_named_holder(scope_function, name_value) {
+                            self.add_functions(named_holder, &given_functions);
+                        }
+                    }
+                    ScriptExpression::UseScope {
+                        scope_use: ScopeUse::ExtractArray,
+                        ..
+                    } => self.open_scope(scope_function),
                     _ => {}
                 }
                 visit_expression_parts(script_expression, &mut |inner_part| {
@@ -236,8 +245,16 @@ impl KnownFunctions {
             }
             // Any other way to write it than `$name = <value>`.
             TreePart::WrittenTarget(assign_target) => {
-                if let AssignTarget::VariableSlot(variable_slot) = assign_target {
-                    self.open_variable(scope_function, *variable_slot);
+                match assign_target {
+                    AssignTarget::VariableSlot(variable_slot) => {
+                        self.open_variable(scope_function, *variable_slot);
+                    }
+                    AssignTarget::NamedVariable { name_value, .. } => {
+                        if let Some(named_holder) = find_named_holder(scope_function, name_value) {
+                            self.add_functions(named_holder, &CalledFunctions::ANY_FUNCTION);
+                        }
+                    }
+                    _ => {}
                 }
                 visit_target_parts(assign_target, &mut |inner_part| {
                     self.read_part(scope_function, inner_part);
@@ -250,6 +267,14 @@ impl KnownFunctions {
     fn open_variable(&mut self, scope_function: Option<usize>, variable_slot: usize) {
         self.add_functions(
             KnownHolder::ScopeVariable(scope_function, variable_slot),
+            &CalledFunctions::ANY_FUNCTION,
+        );
+    }
+
+    /// Any variable of the scope may have any value.
+    fn open_scope(&mut self, scope_function: Option<usize>) {
+        self.add_functions(
+            KnownHolder::AnyVariable(scope_function),
             &CalledFunctions::ANY_FUNCTION,
         );
     }
@@ -331,10 +356,11 @@ impl KnownFunctions {
                 | ScriptConstant::FloatNumber(_) => CalledFunctions::default(),
             },
             ScriptExpression::VariableRead { variable_slot, .. } => {
-                if self.open_scopes.contains(&scope_function) {
-                    return CalledFunctions::ANY_FUNCTION;
-                }
-                self.find_held(KnownHolder::ScopeVariable(scope_function, *variable_slot))
+                let mut found_functions =
+                    self.find_held(KnownHolder::ScopeVariable(scope_function, *variable_slot));
+                found_functions
+                    .add_items(&self.find_held(KnownHolder::AnyVariable(scope_function)));
+                found_functions
             }
             ScriptExpression::AssignVariable { assigned_value, .. } => {
                 self.find_functions(scope_function, assigned_value, depth_left)
@@ -386,8 +412,40 @@ impl KnownFunctions {
                 }
                 found_functions
             }
+            // Of two arrays, `+` gives an array of their elements.
+            ScriptExpression::ArithmeticValue {
+                left_value,
+                right_value,
+                ..
+            } => find_all(&mut [&**left_value, &**right_value].into_iter()),
+            // Numbers, `true` and `false`.
+            ScriptExpression::RandomNumber { .. }
+            | ScriptExpression::CompareValues { .. }
+            | ScriptExpression::NotValue(_)
+            | ScriptExpression::LogicValue { .. }
+            | ScriptExpression::CheckPresent { .. }
+            | ScriptExpression::CheckEmpty(_)
+            | ScriptExpression::CheckFunction { .. }
+            | ScriptExpression::CountArguments { .. } => CalledFunctions::default(),
             _ => CalledFunctions::ANY_FUNCTION,
         }
+    }
+}
+
+/// The variables a worked-out name may name: the script's own in
+/// `$GLOBALS[<name>]`, else those of the scope. `None` for the one
+/// variable of `$GLOBALS['name']`, which may have any value from the start.
+fn find_named_holder(
+    scope_function: Option<usize>,
+    name_value: &ScriptExpression,
+) -> Option<KnownHolder> {
+    match name_value {
+        ScriptExpression::GlobalName {
+            global_index: Some(_),
+            ..
+        } => None,
+        ScriptExpression::GlobalName { .. } => Some(KnownHolder::AnyVariable(None)),
+        _ => Some(KnownHolder::AnyVariable(scope_function)),
     }
 }
 
@@ -456,6 +514,7 @@ $character = 'abc'[0];
 $changed = 'set'; $changed .= '_word';
 $walked = 5; foreach (['x'] as $walked) { }
 $shared = 5; $second = &$shared;
+$merged = [5] + ['', 'set_word'];
 $linked = 5; function link_word() { global $linked; $linked = 'set_word'; }
 ",
                 &[
@@ -464,10 +523,11 @@ $linked = 5; function link_word() { global $linked; $linked = 'set_word'; }
                     "changed",
                     "walked",
                     "shared",
+                    "merged",
                     "linked"
                 ],
             ),
-            [true; 6]
+            [true; 7]
         );
         assert_eq!(
             list_possible(
@@ -478,6 +538,45 @@ $found = 5; $name = 'found'; $$name = 'set_word';
                 &["found"],
             ),
             [true]
+        );
+        for any_write in [
+            "$$name .= '_word';",
+            "[$$name] = ['set_word'];",
+            "foreach (['set_word'] as $$name) { }",
+            "extract(['found' => 'set_word']);",
+            "$key = 'found'; $GLOBALS[$key] = 'set_word';",
+            "function set_named($key) { $GLOBALS[$key] = 'set_word'; } set_named('found');",
+        ] {
+            assert_eq!(
+                list_possible(
+                    format!(
+                        "<?php
+function set_word($word) {{ return $word; }}
+$found = 5; $name = 'found'; {any_write}
+"
+                    )
+                    .as_bytes(),
+                    &["found"],
+                ),
+                [true],
+                "{any_write}"
+            );
+        }
+    }
+
+    #[test]
+    fn follow_written_names() {
+        assert_eq!(
+            list_possible(
+                b"<?php
+function set_word($word) { $own = 'word'; $$own = 'set_word'; return $word; }
+$add = fn($size) => $size;
+$name = 'other'; $$name = rand(0, 6); $GLOBALS['third'] = 5;
+$GLOBALS['third'] += 5; $copied = $GLOBALS;
+",
+                &["add"],
+            ),
+            [false]
         );
     }
 }

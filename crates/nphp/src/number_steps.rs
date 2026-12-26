@@ -1247,13 +1247,26 @@ const NO_READ_SLOT: u16 = u16::MAX;
 /// How many parts [`NumberStep::JoinParts`] has room for.
 const JOINED_STEP_PARTS: usize = 4;
 
+/// The copies there are of the loop of numbers ([`choose_loop`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum StepLoop {
+    /// With few steps.
+    #[default]
+    FewSteps,
+    /// With all but those on closures.
+    WideLoop,
+    /// With all.
+    #[cfg(not(nphp_runtime))]
+    ClosureLoop,
+}
+
 /// The [`NumberStep`]s of a block, from the first step its loops of whole
 /// numbers turn to, up to the last step they have.
 #[derive(Debug, Default)]
 struct NumberProgram {
     first_index: u32,
-    /// Whether it runs in the loop that has every step ([`choose_loop`]).
-    is_wide: bool,
+    /// The loop it runs in ([`choose_loop`]).
+    step_loop: StepLoop,
     number_steps: Box<[NumberStep]>,
 }
 
@@ -1367,14 +1380,14 @@ impl NumberProgramList {
                     };
                 }
             }
-            let (is_wide, number_steps) = choose_loop(
+            let (step_loop, number_steps) = choose_loop(
                 number_steps,
                 &step_items[first_index as usize..],
                 constant_values,
             );
             NumberProgram {
                 first_index,
-                is_wide,
+                step_loop,
                 number_steps,
             }
         })
@@ -3275,16 +3288,31 @@ const FOLLOWED_JUMPS: usize = 4;
 /// loop that has the joined steps the faster one.
 const JOINED_STEP_SHARE: usize = 8;
 
-/// The loop of numbers is there twice. The one with few steps keeps all it
-/// needs in the processor's registers; the wide one has the steps on other
-/// values too, and those that join two ([`join_number_steps`]), at a few
-/// instructions more for each step. Gives whether a program runs in the
-/// wide one, with its steps as that loop has them.
+/// The loop of numbers is there three times. The one with few steps keeps
+/// all it needs in the processor's registers; the wide one has the steps on
+/// other values too, and those that join two ([`join_number_steps`]), at a
+/// few instructions more for each step. The third has the steps on closures
+/// as well: with them in the wide one, the processor's registers were given
+/// out in another way there, and every script took up to a tenth longer.
+/// Gives the loop a program runs in, with its steps as that loop has them.
 fn choose_loop(
     mut number_steps: Box<[NumberStep]>,
     step_items: &[RunInstruction],
     constant_values: &[ScriptValue],
-) -> (bool, Box<[NumberStep]>) {
+) -> (StepLoop, Box<[NumberStep]>) {
+    #[cfg(not(nphp_runtime))]
+    if number_steps.iter().any(is_closure_step) {
+        let mut joined_steps = join_number_steps(number_steps, constant_values);
+        // From the first on: the step after one is still as it was made.
+        for step_index in 0..joined_steps.len() {
+            if let Some(joined_step) = join_slot_ends(&joined_steps, step_index) {
+                joined_steps[step_index] = joined_step;
+            }
+        }
+        return (StepLoop::ClosureLoop, joined_steps);
+    }
+    #[cfg(not(nphp_runtime))]
+    number_steps.iter_mut().for_each(replace_shared_steps);
     let joined_steps = join_number_steps(number_steps.clone(), constant_values);
     let joined_count = joined_steps
         .iter()
@@ -3299,14 +3327,14 @@ fn choose_loop(
                 is_wide_step(number_step) && !is_either_step(run_instruction)
             });
     if is_wide || has_counted_truths(&number_steps) {
-        return (true, joined_steps);
+        return (StepLoop::WideLoop, joined_steps);
     }
     for number_step in &mut number_steps {
         if is_wide_step(number_step) && !matches!(number_step, NumberStep::JoinParts { .. }) {
             *number_step = NumberStep::RunAside;
         }
     }
-    (false, number_steps)
+    (StepLoop::FewSteps, number_steps)
 }
 
 /// Whether a step calculates with what the comparison just before it gave:
@@ -3409,7 +3437,34 @@ fn read_turn_limit(
     }
 }
 
-/// Whether only the wide loop has a step, among those of one
+/// Whether only the loop with closures has a step, among those of one
+/// [`RunInstruction`].
+#[cfg(not(nphp_runtime))]
+fn is_closure_step(number_step: &NumberStep) -> bool {
+    matches!(
+        number_step,
+        NumberStep::LookClosure { .. }
+            | NumberStep::CopyTaken { .. }
+            | NumberStep::CreateClosure { .. }
+            | NumberStep::NameFunction { .. }
+            | NumberStep::CopyIfSet { .. }
+    )
+}
+
+/// A step on any values that only the loop with closures has, for a program
+/// with no closure: done by the code of its instruction.
+#[cfg(not(nphp_runtime))]
+fn replace_shared_steps(number_step: &mut NumberStep) {
+    match number_step {
+        NumberStep::MoveSlot { .. } => *number_step = NumberStep::RunItem,
+        NumberStep::ChangeShared { given_slot, .. } if *given_slot != NO_READ_SLOT => {
+            *number_step = NumberStep::RunAside;
+        }
+        _ => {}
+    }
+}
+
+/// Whether only the wide loops have a step, among those of one
 /// [`RunInstruction`].
 fn is_wide_step(number_step: &NumberStep) -> bool {
     #[cfg(not(nphp_runtime))]
@@ -3417,15 +3472,7 @@ fn is_wide_step(number_step: &NumberStep) -> bool {
     | NumberStep::TurnPlainWalk { .. }
     | NumberStep::ChangeShared { .. }
     | NumberStep::ReadShared { .. }
-    | NumberStep::WriteShared { .. }
-    | NumberStep::LookClosure { .. }
-    | NumberStep::CopyTaken { .. }
-    | NumberStep::CreateClosure { .. }
-    | NumberStep::NameFunction { .. }
-    | NumberStep::MoveSlot { .. }
-    | NumberStep::CopyTwoTaken { .. }
-    | NumberStep::UnsetSlots { .. }
-    | NumberStep::CopyIfSet { .. } = number_step
+    | NumberStep::WriteShared { .. } = number_step
     {
         return true;
     }
@@ -4588,8 +4635,6 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
         | NumberStep::WriteNumberItem { .. }
         | NumberStep::ChangePathItem { .. } => join_written_read(number_steps, step_index)?,
         NumberStep::ReadPathItem { .. } => join_read_change(number_steps, step_index)?,
-        #[cfg(not(nphp_runtime))]
-        NumberStep::UnsetSlot { .. } => join_slot_ends(number_steps, step_index)?,
         #[cfg(not(nphp_runtime))]
         NumberStep::CopyTaken {
             target_slot,
@@ -7014,11 +7059,14 @@ pub(super) fn run_number_steps<'run>(
     aside_source.first_index = number_program.first_index as usize;
     // Code from `eval` in a compiled program has the one loop for both, for
     // the program's size.
-    let turn_steps = if number_program.is_wide || cfg!(nphp_runtime) {
-        turn_number_steps::<true>
-    } else {
-        turn_number_steps::<false>
+    #[cfg(not(nphp_runtime))]
+    let turn_steps = match number_program.step_loop {
+        StepLoop::FewSteps => turn_number_steps::<false, false>,
+        StepLoop::WideLoop => turn_number_steps::<true, false>,
+        StepLoop::ClosureLoop => turn_number_steps::<true, true>,
     };
+    #[cfg(nphp_runtime)]
+    let turn_steps = turn_number_steps::<true, false>;
     let left_index = turn_steps(
         slot_cells,
         &number_program.number_steps,
@@ -7035,7 +7083,7 @@ pub(super) fn run_number_steps<'run>(
 /// On its own, so that it has nothing to keep but what every step needs:
 /// with the rest beside them, those waited on the stack.
 #[inline(never)]
-fn turn_number_steps<const IS_WIDE: bool>(
+fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
     slot_cells: &mut [ScriptValue],
     number_steps: &[NumberStep],
     mut step_index: usize,
@@ -9684,7 +9732,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 ) {
                     break 'step_loop;
                 }
-                if given_slot != NO_READ_SLOT {
+                if HAS_CLOSURES && given_slot != NO_READ_SLOT {
                     let given_number = unwrap_number!(super::quick_shared::read_shared_number(
                         slot_cells,
                         shared_slot.into()
@@ -9724,7 +9772,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 is_named,
                 function_index,
                 other_index,
-            } if IS_WIDE => {
+            } if HAS_CLOSURES => {
                 let checked_value = unwrap_number!(slot_cells.get(usize::from(checked_slot)));
                 if !super::closure_steps::calls_function(checked_value, (function_index, is_named))
                 {
@@ -9737,7 +9785,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 target_slot,
                 closure_slot,
                 value_index,
-            } if IS_WIDE => {
+            } if HAS_CLOSURES => {
                 match super::closure_steps::find_taken_number(
                     slot_cells,
                     closure_slot.into(),
@@ -9765,7 +9813,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 closure_slot,
                 target_slots,
                 value_indexes,
-            } if IS_WIDE => {
+            } if HAS_CLOSURES => {
                 if !super::closure_steps::copy_two_taken(
                     slot_cells,
                     closure_slot,
@@ -9782,7 +9830,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 kept_rooms,
                 variable_slots,
                 next_index,
-            } if IS_WIDE => {
+            } if HAS_CLOSURES => {
                 unset_body_slots(slot_cells, variable_slots, kept_rooms);
                 step_index = next_index as usize;
                 go_on!();
@@ -9791,7 +9839,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
             NumberStep::NameFunction {
                 target_slot,
                 function_index,
-            } if IS_WIDE => {
+            } if HAS_CLOSURES => {
                 if !super::closure_steps::name_own_function(slot_cells, target_slot, function_index)
                 {
                     break 'step_loop;
@@ -9803,7 +9851,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 first_slot,
                 value_count,
                 function_index,
-            } if IS_WIDE => {
+            } if HAS_CLOSURES => {
                 if !super::closure_steps::create_own_closure(
                     slot_cells,
                     [target_slot, first_slot].map(u32::from),
@@ -9816,7 +9864,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
             NumberStep::MoveSlot {
                 target_slot,
                 source_slot,
-            } if IS_WIDE => {
+            } if HAS_CLOSURES => {
                 let source_cell = unwrap_number!(slot_cells.get_mut(usize::from(source_slot)));
                 if let &mut ScriptValue::IntegerNumber(source_number) = source_cell {
                     *source_cell = ScriptValue::NoValue;
@@ -9829,7 +9877,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
             NumberStep::CopyIfSet {
                 target_slot,
                 source_slot,
-            } if IS_WIDE => match slot_cells.get(usize::from(source_slot)) {
+            } if HAS_CLOSURES => match slot_cells.get(usize::from(source_slot)) {
                 Some(&ScriptValue::IntegerNumber(source_number)) => {
                     write_whole!(target_slot, source_number);
                 }
@@ -9848,8 +9896,11 @@ fn turn_number_steps<const IS_WIDE: bool>(
             } if IS_WIDE => {
                 let slot_cell = unwrap_number!(slot_cells.get_mut(usize::from(variable_slot)));
                 #[cfg(not(nphp_runtime))]
-                end_slot_value(slot_cell, keeps_room);
-                #[cfg(nphp_runtime)]
+                if HAS_CLOSURES {
+                    end_slot_value(slot_cell, keeps_room);
+                    step_index += 1;
+                    go_on!();
+                }
                 unset_body_slot(slot_cell, keeps_room);
             }
             NumberStep::JumpPresent {
@@ -9940,6 +9991,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     Some(&ScriptValue::IntegerNumber(first_number)) => {
                         write_whole!(first_target, first_number);
                     }
+                    _ if !HAS_CLOSURES => break 'step_loop,
                     _ => unwrap_number!(copy_other_value(slot_cells, first_target, first_source)),
                 }
                 // The second step, as it is, for another value.
@@ -9947,6 +9999,9 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 let Some(&ScriptValue::IntegerNumber(second_number)) =
                     slot_cells.get(usize::from(second_source))
                 else {
+                    if !HAS_CLOSURES {
+                        break 'step_loop;
+                    }
                     go_on!();
                 };
                 write_whole!(second_target, second_number);

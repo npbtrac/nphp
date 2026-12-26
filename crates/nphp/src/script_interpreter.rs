@@ -27,6 +27,7 @@ use crate::array_items::{
 };
 use crate::array_items::{KeyText, create_text_key};
 use crate::array_paths::{PathAction, add_arrays, add_to_array, cast_to_array, find_read_item};
+use crate::closure_blocks::ClosureValue;
 use crate::eval_code_store::{EvalCodeStore, EvalSpot, KeptCode, StepNumbers};
 #[cfg(not(nphp_runtime))]
 use crate::extension_place::PlaceData;
@@ -1459,7 +1460,7 @@ pub(crate) fn find_show_rule(
 #[derive(Debug, Clone)]
 pub(crate) struct ErrorHandler {
     /// Its name, or a closure.
-    pub(crate) handler_value: ScriptValue,
+    pub(crate) handler_value: HandlerValue,
     pub(crate) level_mask: i64,
     pub(crate) function_number: i64,
     pub(crate) program_key: usize,
@@ -1473,7 +1474,7 @@ static INTERPRETER_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::
 
 /// A handler's value, number and program ([`ErrorHandler`]).
 #[cfg(not(nphp_runtime))]
-type KeptHandler = (ScriptValue, i64, usize);
+type KeptHandler = (HandlerValue, i64, usize);
 
 /// A function `register_shutdown_function` set, with its values.
 #[derive(Debug, Clone)]
@@ -1605,7 +1606,7 @@ impl SharedWorld {
         self.handler_store
             .current_handler
             .as_ref()
-            .map(|(handler_value, ..)| handler_value.clone())
+            .map(|(handler_value, ..)| handler_value.clone().give_value())
     }
 
     /// The levels the handler of the moment takes; none for no handler.
@@ -1734,15 +1735,16 @@ impl SharedWorld {
         &mut self,
         error_handler: Option<ErrorHandler>,
     ) -> Option<Option<ErrorHandler>> {
-        let is_eval_function = error_handler
-            .as_ref()
-            .is_some_and(|error_handler| self.is_eval_name(&error_handler.handler_value));
+        let is_eval_function = error_handler.as_ref().is_some_and(|error_handler| {
+            self.is_eval_name(&error_handler.handler_value.clone().give_value())
+        });
         crate::eval_glue::push_error_handler(error_handler, is_eval_function)
     }
 
     #[cfg(nphp_runtime)]
     pub(crate) fn read_handler_value(&self) -> Option<ScriptValue> {
-        crate::eval_glue::read_error_handler().map(|error_handler| error_handler.handler_value)
+        crate::eval_glue::read_error_handler()
+            .map(|error_handler| error_handler.handler_value.give_value())
     }
 
     #[cfg(nphp_runtime)]
@@ -2731,7 +2733,7 @@ fn create_walk_warning(walked_view: ValueView<'_>) -> Option<String> {
 /// name, a closure, or `null`.
 fn view_handler(error_handler: Option<ErrorHandler>) -> ScriptValue {
     match error_handler {
-        Some(error_handler) => error_handler.handler_value,
+        Some(error_handler) => error_handler.handler_value.give_value(),
         None => ScriptValue::NullValue,
     }
 }
@@ -14336,7 +14338,10 @@ impl<'run> ScriptInterpreter<'run> {
                     return false;
                 };
                 let error_handler = ErrorHandler {
-                    handler_value: ScriptValue::TextString(handler_name.clone()),
+                    handler_value: HandlerValue {
+                        handler_name: Some(handler_name.clone()),
+                        handler_closure: None,
+                    },
                     // PHP keeps it in a C `int`.
                     level_mask: i64::from(level_mask as i32),
                     function_number,
@@ -15740,18 +15745,16 @@ impl<'run> ScriptInterpreter<'run> {
                     })?,
                     None => crate::php_messages::E_ALL,
                 };
-                let error_handler = match &argument_values[0] {
-                    ScriptValue::TextString(_) | ScriptValue::ClosureItem(_) => {
-                        Some(ErrorHandler {
-                            handler_value: argument_values[0].clone(),
+                let error_handler =
+                    HandlerValue::find_handler(&argument_values[0]).map(|handler_value| {
+                        ErrorHandler {
+                            handler_value,
                             // PHP keeps it in a C `int`.
                             level_mask: i64::from(level_mask as i32),
                             function_number: function_number.expect("a handler is a function"),
                             program_key: self.find_program_key(),
-                        })
-                    }
-                    _ => None,
-                };
+                        }
+                    });
                 let old_handler = self
                     .shared_world
                     .borrow_mut()
@@ -17257,7 +17260,7 @@ impl<'run> ScriptInterpreter<'run> {
             Ok(error_handler.function_number)
         } else {
             self.find_any_function(
-                view_argument(&error_handler.handler_value),
+                view_argument(&error_handler.handler_value.clone().give_value()),
                 FindKind::HandlerCheck,
             )
             .map(|function_number| function_number.expect("a handler is a function"))
@@ -25564,6 +25567,41 @@ fn find_step_slot(code_instruction: CodeInstruction) -> usize {
         CodeInstruction::StepSlot { variable_slot, .. }
         | CodeInstruction::StepInto { variable_slot, .. } => variable_slot as usize,
         _ => 0,
+    }
+}
+
+/// The value of a handler: its name, as the script gave it, or a closure.
+/// As two words and no [`ScriptValue`]: that one's first byte is written
+/// on its own and then moved with the bytes after it, for which the
+/// processor waits, a few times in each call of `set_error_handler`.
+#[derive(Debug, Clone)]
+pub(crate) struct HandlerValue {
+    handler_name: Option<TextValue>,
+    handler_closure: Option<ClosureValue>,
+}
+
+impl HandlerValue {
+    /// `None` for a value no function is called by.
+    pub(crate) fn find_handler(script_value: &ScriptValue) -> Option<HandlerValue> {
+        match script_value {
+            ScriptValue::TextString(handler_name) => Some(HandlerValue {
+                handler_name: Some(handler_name.clone()),
+                handler_closure: None,
+            }),
+            ScriptValue::ClosureItem(closure_value) => Some(HandlerValue {
+                handler_name: None,
+                handler_closure: Some(closure_value.clone()),
+            }),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn give_value(self) -> ScriptValue {
+        match (self.handler_name, self.handler_closure) {
+            (Some(handler_name), _) => ScriptValue::TextString(handler_name),
+            (None, Some(closure_value)) => ScriptValue::ClosureItem(closure_value),
+            (None, None) => ScriptValue::NullValue,
+        }
     }
 }
 

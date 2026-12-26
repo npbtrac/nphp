@@ -49,7 +49,7 @@ use crate::scope_names::{ScopeNames, sort_by_order};
 use crate::script_error::ScriptError;
 use crate::script_program::IncludeKind;
 use crate::script_interpreter::{
-    CodeSource, ErrorHandler, EvalHost, EvalPlace, FatalReport, InstructionFailure,
+    CodeSource, ErrorHandler, HandlerValue, EvalHost, EvalPlace, FatalReport, InstructionFailure,
     NamedPairs, NamedValues, copy_path_text,
     RunStop, ShutdownCall,
     FewArguments, SharedWorld, ThrownError, TraceFrame, call_eval_function, find_eval_parameter,
@@ -1147,7 +1147,7 @@ pub(crate) fn read_error_handler() -> Option<ErrorHandler> {
         )?),
     };
     Some(ErrorHandler {
-        handler_value,
+        handler_value: HandlerValue::find_handler(&handler_value)?,
         level_mask: current_handler.level_mask,
         // Found again by its name: no program has this key.
         function_number: 0,
@@ -1166,7 +1166,8 @@ pub(crate) fn push_error_handler(
     let new_entry = error_handler
         .and_then(|error_handler| {
             let level_mask = error_handler.level_mask;
-            let handler_name = match &error_handler.handler_value {
+            let handler_value = error_handler.handler_value.give_value();
+            let handler_name = match &handler_value {
                 ScriptValue::ClosureItem(closure_value) => {
                     let function_number = number_closure(closure_value.find_view());
                     return Some(HandlerEntry::create_closure(function_number, level_mask));
