@@ -54,7 +54,7 @@ Refused before the script runs, with the file and the line:
 | `return` outside a function | `not supported: "return" outside a function` |
 | a function named `assert` or `__autoload`, anywhere, also where it never runs | PHP's fatal error |
 | `if (...) function f() {}`, with no braces | `syntax error: unexpected "f", expecting "("`, as PHP refuses it |
-| a function without a name (`function () {}`, `fn () =>`), a type that is a class (`Store $store`), a type before `...$rest` other than `mixed` (`int ...$rest`), `&`, a function as a value (`name(...)`), a value given by its name after `...$values` in a call | `not supported: ...` |
+| a type that is a class (`Store $store`; `Closure` is one nphp knows), a type before `...$rest` other than `mixed` (`int ...$rest`), a value given by its name after `...$values` in a call | `not supported: ...` |
 | a type PHP refuses: one written twice (`int\|INT`), `?mixed`, a `void` or `never` parameter, a default value of another type, a `return` with a value in a `void` function or with none in a typed one | PHP's fatal error, at its line |
 
 Stopped while it runs, as PHP stops, in both modes:
@@ -312,6 +312,45 @@ Refused, with a message that names it: `global $$name`, `static
 $GLOBALS`; and both in the code of `eval` and of a file whose name is
 worked out. `global` is refused anywhere in a script that has one of
 those, `static` only in the function that runs them.
+
+### Closures, arrow functions and functions as values
+
+Epic 19 (#129), story 5: `function ($x) use ($a, &$b) { ... }`, `fn($x) =>
+$x * $a`, both with `static` before them, `name(...)`, the calls of any
+value (`$name(...)`, `$list['key'](...)`, `(expression)(...)`), the pipe
+(`$value |> name(...)`), and closures in a default value and in `const`.
+
+- **A closure is a value**: a counted block with its function's number and
+  the values it took ([its layout](06-memory-design.md#a-closure-epic-19-story-5)).
+  Its function is compiled as any other; no name finds it, and messages
+  call it `{closure:FILE:LINE}`, as PHP does. In a compiled program the
+  file's path in that name is that of the place the program runs in.
+- **What it takes** is the function's first variables after its
+  parameters: a call copies them from the closure when it starts
+  (`UseClosure`, `TakeValue`). A `use (&$name)` variable is a reference
+  both hold. An arrow function takes each variable of the outer scope that
+  it reads and that has a value when it is made.
+- **`static` variables** are the closure's own: two closures made on one
+  line count apart, a copy of one counts with it. The closure holds a
+  reference for each.
+- **`name(...)`** is a closure with a number only, for the script's
+  functions, nphp's own and those of code from `eval`. Two of one function
+  are `==` and not `===`, as in PHP.
+- **A call** finds a closure where it finds a name: `$name(...)`,
+  `call_user_func`, `call_user_func_array`, `set_error_handler`,
+  `register_shutdown_function` and a parameter of the type `callable` take
+  both. A closure is kept until its call has started, so a value of the
+  call that gives the variable another function changes nothing.
+- **Code from `eval` and included files** can make closures, call those of
+  the script, and hand theirs to it. A closure keeps the code it is from.
+
+A script without closures has the same instructions as before.
+
+Still missing: a closure's methods (`bind`, `call`, `fromCallable`) and
+`instanceof`, which come with classes (epic 22); `==` and the other
+comparisons of a closure with a number give what PHP gives, without PHP's
+notice; `foo(...)` made in the script and one made in code from `eval` are
+not `==`.
 
 ### Functions that are declared only in some runs
 
