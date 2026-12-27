@@ -29,6 +29,7 @@ use crate::name_hasher::NameHasher;
 use crate::reference_blocks::{ReferenceValue, SpreadSharing};
 #[cfg(not(nphp_runtime))]
 use crate::script_value::TextValue;
+use crate::value_rules::float_power::is_path_fused;
 use crate::value_rules::{PointerUse, ValueView};
 use crate::walk_records::move_walk_records;
 
@@ -36,11 +37,12 @@ use crate::walk_records::move_walk_records;
 mod array_fillers;
 #[path = "row_keys.rs"]
 mod row_keys;
-#[allow(unused_imports)]
 pub use array_fillers::{
     ItemRun, ListFiller, MOST_COUNTED_ITEMS, RUN_STEP, TableFiller, TableKey, ValueCounter,
     hide_number, hide_word,
 };
+#[allow(unused_imports)]
+use array_fillers::{MOST_COMPARED_KEYS, find_key_word};
 #[allow(unused_imports)]
 pub use row_keys::{LikeRows, RowKey, WIDE_ROWS, find_last_row, find_row_places, read_plain_key};
 
@@ -415,6 +417,8 @@ pub trait SearchedKey: Copy {
     /// The key as one number, which others may have: the word a table
     /// keeps for a packed one, else [`join_end_word`].
     fn read_word(self) -> u64;
+    /// The word a table keeps for the key, 0 for one that is not packed.
+    fn read_packed(self) -> u64;
     /// [`hash_array_key`] of the key.
     fn hash_key(self, hash_seed: (u64, u64)) -> u32;
     /// Whether the string of a table's key has the same bytes.
@@ -444,6 +448,11 @@ impl<'text> ByteKey<'text> {
 }
 
 impl SearchedKey for ByteKey<'_> {
+    #[inline(always)]
+    fn read_packed(self) -> u64 {
+        self.packed_word
+    }
+
     #[inline(always)]
     fn read_word(self) -> u64 {
         if self.packed_word != 0 {
@@ -534,6 +543,11 @@ impl<'text> HeldKey<'text> {
 
 #[cfg(not(nphp_runtime))]
 impl SearchedKey for HeldKey<'_> {
+    #[inline(always)]
+    fn read_packed(self) -> u64 {
+        self.packed_word
+    }
+
     #[inline(always)]
     fn read_word(self) -> u64 {
         if self.packed_word != 0 {
@@ -687,8 +701,13 @@ unsafe fn clear_index_bytes(index_start: *mut u8, index_size: usize) {
 
 /// The first byte of the index of a table that was made with none, as no
 /// place of so small a table has that number: the first search that needs
-/// the index makes it ([`ArrayView::find_index`]). Where the keys are was
-/// noted when the table was made, so most searches need none.
+/// the index makes it ([`ArrayView::find_index`]). A search in a table of
+/// a few places looks at their keys and needs none
+/// ([`ArrayView::find_unmade_word`]). Until then the hashes of its keys,
+/// whole numbers or packed strings, only say which of the two they are:
+/// whatever needs more of a hash asks for the index first. A table of one
+/// key never is one: its block is kept with its hash for the next one
+/// ([`keep_first_block`]).
 pub const UNMADE_INDEX: u8 = u8::MAX;
 const _: () = assert!(MOST_BYTE_ROOM < UNMADE_INDEX as u32);
 
@@ -1786,10 +1805,14 @@ impl<'array> ArrayView<'array> {
                 if !self.uses_place_hints() {
                     return self.find_large_number(key_number);
                 }
-                let key_hash = hash_array_key(self.find_seed(), ArrayKey::WholeNumber(key_number));
-                self.find_hash_place(key_hash, |key_place| {
-                    // Safety: the place of a key.
-                    unsafe { *key_place == key_number as u64 }
+                self.find_unmade_word(key_number as u64, false).or_else(|| {
+                    let key_hash =
+                        hash_array_key(self.find_seed(), ArrayKey::WholeNumber(key_number));
+                    self.walk_made_index(key_hash, |key_place| {
+                        // Safety: the place of a key.
+                        unsafe { *key_place == key_number as u64 }
+                    })
+                    .1
                 })
             }
         };
@@ -1889,10 +1912,16 @@ impl<'array> ArrayView<'array> {
             }
         }
         let key_hash = key_bytes.hash_key(self.find_seed());
-        let (index_position, found_place) = self.walk_index(key_hash, |key_place| {
-            // Safety: the place of a string key, by its hash.
-            key_bytes.is_held_key(unsafe { &*(key_place as *const KeyText) })
-        });
+        // In a table with no index every key is a packed one.
+        let found_unmade = self.find_unmade_word(key_bytes.read_packed(), true);
+        let (index_position, found_place) = if found_unmade.is_some() {
+            (0, found_unmade)
+        } else {
+            self.walk_made_index(key_hash, |key_place| {
+                // Safety: the place of a string key, by its hash.
+                key_bytes.is_held_key(unsafe { &*(key_place as *const KeyText) })
+            })
+        };
         match found_place {
             Some(place_index) => {
                 self.write_text_hint(key_bytes, place_index);
@@ -2076,6 +2105,48 @@ impl<'array> ArrayView<'array> {
         self.walk_index(key_hash, is_same_key).1
     }
 
+    /// The place of a whole number, or of the packed string of this word
+    /// when `is_text`, in a table of a few places that has no index yet
+    /// ([`UNMADE_INDEX`]), each of which has an element: to look at all of
+    /// its keys takes fewer steps than to make the index does. When it gives
+    /// `None` the table has its index.
+    #[inline(always)]
+    fn find_unmade_word(self, key_word: u64, is_text: bool) -> Option<usize> {
+        // Safety: a table's index has a byte at least.
+        if unsafe { *self.find_index_start() } != UNMADE_INDEX {
+            return None;
+        }
+        self.search_unmade_table(key_word, is_text)
+    }
+
+    /// [`Self::find_unmade_word`] of a table whose index starts as one that
+    /// is not made, which a large table's may too.
+    #[inline(never)]
+    fn search_unmade_table(self, key_word: u64, is_text: bool) -> Option<usize> {
+        let array_header = self.find_header();
+        let place_count = array_header.used_count as usize;
+        if cfg!(not(nphp_borrows_lists))
+            && array_header.room_count <= MOST_BYTE_ROOM
+            && (1..=MOST_COMPARED_KEYS).contains(&place_count)
+            && is_path_fused()
+        {
+            // Safety: each place in use has its key and its hash, which says
+            // of what kind they are. The processor has AVX2.
+            let found_place = unsafe {
+                if is_text_hash(*self.find_hashes()) == is_text {
+                    find_key_word(self.find_keys(), place_count, key_word)
+                } else {
+                    None
+                }
+            };
+            if found_place.is_some() {
+                return found_place;
+            }
+        }
+        self.make_index();
+        None
+    }
+
     /// Walks the index from where a hash starts: the position it stops
     /// at, and the place there whose key has this hash and `is_same_key`
     /// knows, or `None` at the first position with no place.
@@ -2089,6 +2160,17 @@ impl<'array> ArrayView<'array> {
         key_hash: u32,
         is_same_key: impl Fn(*const u64) -> bool,
     ) -> (u32, Option<usize>) {
+        self.find_index();
+        self.walk_made_index(key_hash, is_same_key)
+    }
+
+    /// [`Self::walk_index`] of a table that has its index.
+    #[inline(always)]
+    fn walk_made_index(
+        self,
+        key_hash: u32,
+        is_same_key: impl Fn(*const u64) -> bool,
+    ) -> (u32, Option<usize>) {
         let room_count = self.find_header().room_count;
         let index_mask = find_index_count(room_count) - 1;
         let mut index_position = key_hash & index_mask;
@@ -2097,7 +2179,7 @@ impl<'array> ArrayView<'array> {
         // are 0 or one more than a place that has an element, so its key
         // (an element taken out is taken out of the index too).
         unsafe {
-            let index_start = self.find_index();
+            let index_start = self.find_index_start();
             if room_count <= MOST_BYTE_ROOM {
                 loop {
                     let place_number = u32::from(*index_start.add(index_position as usize));
@@ -2175,9 +2257,9 @@ impl<'array> ArrayView<'array> {
         index_start
     }
 
-    /// Fills the index of a table made with none, when it is one: its
-    /// places in use are those it was made with, as whatever takes one out
-    /// asks for the index first.
+    /// Fills the hashes and the index of a table made with none, when it is
+    /// one: its places in use are those it was made with, as whatever takes
+    /// one out asks for the index first.
     #[cold]
     #[inline(never)]
     fn make_index(self) {
@@ -2193,10 +2275,24 @@ impl<'array> ArrayView<'array> {
         // table written in the script never starts with that byte, so this
         // block is one that may be written to.
         unsafe {
-            clear_index_bytes(index_start, find_index_size(room_count));
-            let hash_start = self.find_hashes();
-            let key_hashes =
-                (0..self.count_places()).map(|place_index| *hash_start.add(place_index));
+            // At least 4 bytes for two keys, and a power of two. Of a number it does not
+            // know, the compiler makes no call.
+            let no_places = hide_number(0);
+            for part_index in 0..find_index_size(room_count) / 4 {
+                index_start
+                    .cast::<u32>()
+                    .add(part_index)
+                    .write_unaligned(no_places);
+            }
+            let (key_start, hash_start) = (self.find_keys(), self.find_hashes());
+            let hash_seed = find_hash_seed();
+            let key_hashes = (0..self.count_places()).map(|place_index| {
+                let hash_place = hash_start.add(place_index);
+                let word_hash = hash_key_word(hash_seed, *key_start.add(place_index));
+                // As [`hash_array_key`] of the key gives it.
+                *hash_place = word_hash & !TEXT_KEY_FLAG | *hash_place & TEXT_KEY_FLAG;
+                *hash_place
+            });
             fill_table_index(key_hashes, room_count, index_start);
         }
     }
@@ -4171,6 +4267,9 @@ impl ArrayValue {
         // counts for every program that has it.
         let has_hashes =
             cfg!(not(nphp_borrows_lists)) && other_view.find_header().block_form == TABLE_FORM;
+        if has_hashes {
+            other_view.find_index();
+        }
         for place_index in 0..other_view.count_places() {
             let Some(item_value) = other_view.find_place_element(place_index) else {
                 continue;
@@ -4701,9 +4800,11 @@ impl ArrayValue {
             let (key_hash, index_position, place_index) = if array_view
                 .has_text_key(hinted_place, key_bytes)
             {
+                // The hash is there once the index is.
+                let index_position = find_index_position(array_view, hinted_place);
                 (
                     *array_view.find_hashes().add(hinted_place),
-                    find_index_position(array_view, hinted_place),
+                    index_position,
                     hinted_place,
                 )
             } else {
@@ -5395,6 +5496,10 @@ impl ArrayValue {
             }
             return Ok(());
         }
+        if is_table && old_header.room_count != 0 {
+            // For the hashes.
+            old_view.find_index();
+        }
         let mut new_array = ArrayValue::create_with_room(is_table, room_count as usize)
             .ok_or(ArrayFailure::MemoryShortage)?;
         // Safety: the new block has room for the places of the old one, and
@@ -5603,6 +5708,10 @@ impl ArrayValue {
             return Err(ArrayFailure::MemoryShortage);
         }
         let old_room = self.find_view().find_header().room_count;
+        if old_room != 0 {
+            // For the hashes.
+            self.find_view().find_index();
+        }
         let new_address = resize_bytes(
             self.header_address.as_ptr() as *mut u8,
             find_block_size(true, old_room),

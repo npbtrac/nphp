@@ -471,6 +471,61 @@ fn find_end_singly(place_items: &[ItemValue], takes_least: bool) -> Option<i64> 
     Some(end_number ^ order_bits)
 }
 
+/// All the bits that are set in some of the places, when each has a whole
+/// number.
+#[inline(always)]
+pub fn join_number_bits(place_items: &[ItemValue]) -> Option<u64> {
+    if place_items.len() >= FEWEST_WIDE_PLACES && has_fused_path() {
+        // Safety: the processor has AVX2.
+        return unsafe { join_bits_widely(place_items) };
+    }
+    place_items.iter().try_fold(0, |set_bits, item_value| {
+        Some(set_bits | item_value.view_integer()? as u64)
+    })
+}
+
+/// # Safety
+/// The processor has AVX2.
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn join_bits_widely(place_items: &[ItemValue]) -> Option<u64> {
+    let mut set_bits = _mm256_setzero_si256();
+    let mut other_marks = _mm256_setzero_si256();
+    let wanted_marks = _mm256_set1_epi64x(i64::from(INTEGER_MARK));
+    let (item_steps, last_items) = place_items.as_chunks::<4>();
+    for step_items in item_steps {
+        // Safety: 64 bytes, two of each half of a value a lane.
+        let (first_items, other_items) = unsafe {
+            (
+                _mm256_loadu_si256(step_items.as_ptr().cast()),
+                _mm256_loadu_si256(step_items.as_ptr().add(2).cast()),
+            )
+        };
+        let first_halves = _mm256_unpacklo_epi64(first_items, other_items);
+        let last_halves = _mm256_unpackhi_epi64(first_items, other_items);
+        let (item_marks, item_numbers) = if MARK_OFFSET == 0 {
+            (first_halves, last_halves)
+        } else {
+            (last_halves, first_halves)
+        };
+        set_bits = _mm256_or_si256(set_bits, item_numbers);
+        let other_mark = _mm256_xor_si256(item_marks, wanted_marks);
+        other_marks = _mm256_or_si256(other_marks, other_mark);
+    }
+    if _mm256_testz_si256(other_marks, _mm256_set1_epi64x(0xFF)) == 0 {
+        return None;
+    }
+    let mut bit_lanes = [0_u64; 4];
+    // Safety: as many bytes.
+    unsafe { _mm256_storeu_si256(bit_lanes.as_mut_ptr().cast(), set_bits) };
+    let first_bits = bit_lanes[0] | bit_lanes[1] | bit_lanes[2] | bit_lanes[3];
+    last_items
+        .iter()
+        .try_fold(first_bits, |set_bits, item_value| {
+            Some(set_bits | item_value.view_integer()? as u64)
+        })
+}
+
 /// Whether a place has a string or an array.
 #[inline(always)]
 pub fn has_block_items(place_items: &[ItemValue]) -> bool {

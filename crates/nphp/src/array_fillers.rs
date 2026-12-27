@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::array_items::{FIRST_BLOCK_MARK, FLOAT_MARK, INTEGER_MARK, MARK_OFFSET};
+use crate::item_scans::join_number_bits;
 #[cfg(not(nphp_runtime))]
 use crate::script_value::SplitValue;
 use crate::value_rules::NumberValue;
@@ -12,7 +13,6 @@ use crate::value_rules::float_power::has_fused_path;
 use core::arch::x86_64::*;
 use core::hint::select_unpredictable;
 use core::mem::MaybeUninit;
-use core::sync::atomic::Ordering;
 
 /// The positions a [`ValueCounter`] has, as a power of two.
 const COUNTER_BITS: u32 = 8;
@@ -649,49 +649,32 @@ impl ValueCounter {
             // No text is counted unless all of them have a word.
             ItemValue::read_letter_words(place_items, &mut self.item_words).then_some(())?;
         }
-        let (mut key_count, mut differing_bits) = (0, 0);
-        let mut count_item = |counter: &mut Self, item_index: usize| {
-            // Safety: below the count, as no more keys than values came
-            // before this one; and the words of all were read.
-            unsafe {
-                let key_word = if IS_TEXT {
-                    counter.item_words.get_unchecked(item_index).assume_init()
-                } else {
-                    place_items.get_unchecked(item_index).view_integer()? as u64
-                };
-                let key_position = Self::find_position::<IS_TEXT>(key_word);
-                let position_count = counter.key_counts[key_position];
-                counter
-                    .item_words
-                    .get_unchecked_mut(key_count)
-                    .write(key_word);
-                key_count += usize::from(position_count == 0);
-                counter.key_counts[key_position] = position_count + 1;
-                if IS_TEXT {
-                    let position_word = select_unpredictable(
-                        position_count == 0,
-                        MaybeUninit::new(key_word),
-                        counter.position_words[key_position],
-                    );
-                    counter.position_words[key_position] = position_word;
-                    // Safety: the first one there wrote it.
-                    differing_bits |= position_word.assume_init() ^ key_word;
-                } else {
-                    differing_bits |= key_word;
-                }
-            }
-            Some(())
+        let place_items = &place_items[..item_count];
+        // Of numbers their type and all their bits are looked at first.
+        let mut differing_bits = if IS_TEXT {
+            0
+        } else {
+            join_number_bits(place_items)?
         };
-        // Something may be counted when a value is none that is.
         self.key_count = usize::MAX;
+        let mut key_count = 0;
         let mut item_index = 0;
+        // Two a step.
         while item_index + 2 <= item_count {
-            count_item(self, item_index)?;
-            count_item(self, item_index + 1)?;
+            // Safety: below the count, as no more keys than values came
+            // before each.
+            unsafe {
+                differing_bits |=
+                    self.count_item::<IS_TEXT>(place_items, item_index, &mut key_count);
+                differing_bits |=
+                    self.count_item::<IS_TEXT>(place_items, item_index + 1, &mut key_count);
+            }
             item_index += 2;
         }
         if item_index < item_count {
-            count_item(self, item_index)?;
+            // Safety: as above.
+            differing_bits |=
+                unsafe { self.count_item::<IS_TEXT>(place_items, item_index, &mut key_count) };
         }
         self.key_count = key_count;
         if IS_TEXT {
@@ -701,8 +684,49 @@ impl ValueCounter {
         if differing_bits < COUNTER_SIZE as u64 {
             return Some(key_count);
         }
-        self.has_own_positions(&place_items[..item_count])
-            .then_some(key_count)
+        self.has_own_positions(place_items).then_some(key_count)
+    }
+
+    /// Counts one of the values of [`Self::count_items`], whose word was
+    /// read, or which is a whole number: gives the bits in which its word is
+    /// another one than its position's, of a string.
+    ///
+    /// # Safety
+    /// `item_index` is below the count of the values, and at least
+    /// `key_count`, how many words that differ came before it.
+    #[inline(always)]
+    unsafe fn count_item<const IS_TEXT: bool>(
+        &mut self,
+        place_items: &[ItemValue],
+        item_index: usize,
+        key_count: &mut usize,
+    ) -> u64 {
+        // Safety: the caller's promise.
+        unsafe {
+            let key_word = if IS_TEXT {
+                self.item_words.get_unchecked(item_index).assume_init()
+            } else {
+                place_items.get_unchecked(item_index).read_number_bits() as u64
+            };
+            let key_position = Self::find_position::<IS_TEXT>(key_word);
+            let position_count = self.key_counts[key_position];
+            self.item_words
+                .get_unchecked_mut(*key_count)
+                .write(key_word);
+            *key_count += usize::from(position_count == 0);
+            self.key_counts[key_position] = position_count + 1;
+            if !IS_TEXT {
+                return 0;
+            }
+            let position_word = select_unpredictable(
+                position_count == 0,
+                MaybeUninit::new(key_word),
+                self.position_words[key_position],
+            );
+            self.position_words[key_position] = position_word;
+            // The first one there wrote it.
+            position_word.assume_init() ^ key_word
+        }
     }
 
     /// Whether no two numbers that differ share a position.
@@ -759,8 +783,9 @@ impl ValueCounter {
     #[inline(never)]
     pub fn create_table<const IS_TEXT: bool>(&self, key_count: usize) -> Option<ArrayValue> {
         let mut table_filler = TableFiller::create_filler(key_count)?;
-        // The room may be a little more than asked for.
-        if table_filler.room_count > MOST_BYTE_ROOM {
+        // The room may be a little more than asked for. One key has its
+        // hash at once ([`UNMADE_INDEX`]).
+        if table_filler.room_count > MOST_BYTE_ROOM || key_count == 1 {
             for key_index in 0..key_count {
                 // Safety: below the count.
                 let (key_word, word_count) = unsafe { self.read_count::<IS_TEXT>(key_index) };
@@ -773,8 +798,8 @@ impl ValueCounter {
             }
             return table_filler.finish_table();
         }
-        let most_number = self.write_counts::<IS_TEXT>(&mut table_filler, key_count);
-        table_filler.write_hashes::<IS_TEXT>(key_count);
+        let most_number = self.write_counts::<IS_TEXT>(&table_filler, key_count);
+        table_filler.leave_index_unmade::<IS_TEXT>(key_count);
         table_filler.used_count = key_count as u32;
         table_filler.keep_kind::<IS_TEXT>(most_number);
         Some(table_filler.finish_full())
@@ -786,10 +811,9 @@ impl ValueCounter {
     #[inline(always)]
     fn write_counts<const IS_TEXT: bool>(
         &self,
-        table_filler: &mut TableFiller,
+        table_filler: &TableFiller,
         key_count: usize,
     ) -> i64 {
-        let array_view = table_filler.array_value.find_view();
         let (item_start, key_start) = (table_filler.item_start, table_filler.key_start);
         let mut most_number = i64::MIN;
         for key_index in 0..key_count {
@@ -802,38 +826,166 @@ impl ValueCounter {
                 *key_start.add(key_index) = key_word;
                 key_word
             };
-            // Where the script finds the key, when it looks for it: the
-            // table before this one, often in the same block, had it at
-            // another place, and no processor can guess when.
-            let place_hint = if IS_TEXT {
-                array_view.find_word_hint(key_word)
-            } else {
+            if !IS_TEXT {
                 most_number = most_number.max(key_word as i64);
-                array_view.find_place_hint(key_word as i64)
-            };
-            place_hint.store(key_index as u16, Ordering::Relaxed);
+            }
         }
         most_number
     }
 }
 
 impl TableFiller {
-    /// The hashes of a table's first keys, which are written: a table with
-    /// no index yet ([`UNMADE_INDEX`]).
+    /// Of a table's first keys, which are written: a table with no hashes
+    /// and no index yet ([`UNMADE_INDEX`]).
     #[inline(always)]
-    fn write_hashes<const IS_TEXT: bool>(&mut self, key_count: usize) {
-        let (key_start, hash_start) = (self.key_start, self.hash_start);
-        let hash_seed = self.hash_seed;
-        for key_index in 0..key_count {
-            // Safety: the keys are there, with room for as many.
-            unsafe {
-                let key_word = *key_start.add(key_index);
-                *hash_start.add(key_index) = hash_table_word::<IS_TEXT>(hash_seed, key_word);
-            }
+    fn leave_index_unmade<const IS_TEXT: bool>(&mut self, key_count: usize) {
+        // Of a number it does not know, the compiler makes no call.
+        let kind_hash = hide_number(if IS_TEXT { TEXT_KEY_FLAG } else { 0 });
+        // Safety: room for a hash of each key.
+        let key_hashes = unsafe {
+            core::slice::from_raw_parts_mut(self.hash_start.cast::<MaybeUninit<u32>>(), key_count)
+        };
+        for key_hash in key_hashes {
+            key_hash.write(kind_hash);
         }
         // Safety: an index has a byte at least.
         unsafe { *self.index_start = UNMADE_INDEX };
     }
+}
+
+/// The most keys of which each is compared with all the others, or with one
+/// that is looked for: with more, a table's index takes fewer steps.
+pub const MOST_COMPARED_KEYS: usize = 64;
+
+/// The first of these keys that is this one, with no jump on where it is.
+///
+/// # Safety
+/// `key_start` is so many keys, at most [`MOST_COMPARED_KEYS`]; a processor
+/// that has AVX2.
+#[target_feature(enable = "avx2")]
+pub unsafe fn find_key_word(
+    key_start: *const u64,
+    key_count: usize,
+    key_word: u64,
+) -> Option<usize> {
+    let word_lanes = _mm256_set1_epi64x(key_word as i64);
+    let mut same_places = 0_u64;
+    let mut key_index = 0;
+    while key_index + WIDE_ROWS <= key_count {
+        // Safety: only the keys there are, of the caller's promise.
+        let key_lanes = unsafe { _mm256_loadu_si256(key_start.add(key_index).cast()) };
+        let same_lanes = _mm256_cmpeq_epi64(key_lanes, word_lanes);
+        let lane_bits = _mm256_movemask_pd(_mm256_castsi256_pd(same_lanes)) as u64;
+        same_places |= lane_bits << key_index;
+        key_index += WIDE_ROWS;
+    }
+    while key_index < key_count {
+        // Safety: as above.
+        let is_same = unsafe { *key_start.add(key_index) } == key_word;
+        same_places |= u64::from(is_same) << key_index;
+        key_index += 1;
+    }
+    (same_places != 0).then(|| same_places.trailing_zeros() as usize)
+}
+
+/// How many keys are compared in one step.
+const WIDE_WORDS: usize = 8;
+
+/// A word in half as many bits, in the first half of each lane: two keys
+/// that differ seldom have the same one, small whole numbers and strings of
+/// up to three bytes never do.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn fold_words(key_words: __m256i) -> __m256i {
+    _mm256_xor_si256(key_words, _mm256_srli_epi64::<29>(key_words))
+}
+
+/// The lanes in which a step's keys are the same as those of any of the
+/// eight others: joined in pairs, as in a row each would wait for the one
+/// before it.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn compare_turned(key_lanes: __m256i, turned_lanes: &[__m256i; WIDE_WORDS]) -> __m256i {
+    let compare_pair = |lane_index: usize| {
+        _mm256_or_si256(
+            _mm256_cmpeq_epi32(key_lanes, turned_lanes[lane_index]),
+            _mm256_cmpeq_epi32(key_lanes, turned_lanes[lane_index + 1]),
+        )
+    };
+    _mm256_or_si256(
+        _mm256_or_si256(compare_pair(0), compare_pair(2)),
+        _mm256_or_si256(compare_pair(4), compare_pair(6)),
+    )
+}
+
+/// Whether no two of these keys of one kind are the same, with no jump on
+/// what they are: the eight of each step are compared with one another, and
+/// with all before them, turned by one after the other. They are read as
+/// [`TableFiller::write_rows`] wrote them, four at once: a processor has
+/// those at hand, and would wait for its memory to read at once what was
+/// written one by one, as the hashes are. Two that differ may be taken for
+/// the same one ([`fold_words`]).
+///
+/// # Safety
+/// `key_start` is so many keys, at most [`MOST_COMPARED_KEYS`]; a processor
+/// that has AVX2.
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn has_apart_words(key_start: *const u64, key_count: usize) -> bool {
+    let read_four = |first_index: usize| {
+        // Safety: only the keys there are, of the caller's promise.
+        unsafe {
+            if first_index + WIDE_ROWS <= key_count {
+                return fold_words(_mm256_loadu_si256(key_start.add(first_index).cast()));
+            }
+            let read_key = |key_index: usize| {
+                if key_index < key_count {
+                    *key_start.add(key_index) as i64
+                } else {
+                    // Another one for each place with no key.
+                    0xFFFF_FF00 + key_index as i64
+                }
+            };
+            fold_words(_mm256_setr_epi64x(
+                read_key(first_index),
+                read_key(first_index + 1),
+                read_key(first_index + 2),
+                read_key(first_index + 3),
+            ))
+        }
+    };
+    let mut key_steps = [MaybeUninit::<__m256i>::uninit(); MOST_COMPARED_KEYS / WIDE_WORDS];
+    let mut same_lanes = _mm256_setzero_si256();
+    for step_index in 0..key_count.div_ceil(WIDE_WORDS) {
+        let first_index = step_index * WIDE_WORDS;
+        let key_lanes = _mm256_castps_si256(_mm256_shuffle_ps::<0b10_00_10_00>(
+            _mm256_castsi256_ps(read_four(first_index)),
+            _mm256_castsi256_ps(read_four(first_index + WIDE_ROWS)),
+        ));
+        let crossed_lanes = _mm256_permute2x128_si256::<1>(key_lanes, key_lanes);
+        let turned_lanes = [
+            _mm256_shuffle_epi32::<0b00_11_10_01>(key_lanes),
+            _mm256_shuffle_epi32::<0b01_00_11_10>(key_lanes),
+            _mm256_shuffle_epi32::<0b10_01_00_11>(key_lanes),
+            crossed_lanes,
+            _mm256_shuffle_epi32::<0b00_11_10_01>(crossed_lanes),
+            _mm256_shuffle_epi32::<0b01_00_11_10>(crossed_lanes),
+            _mm256_shuffle_epi32::<0b10_01_00_11>(crossed_lanes),
+            key_lanes,
+        ];
+        // With one another: each turn but the one that leaves them be.
+        let mut other_lanes = turned_lanes;
+        other_lanes[WIDE_WORDS - 1] = turned_lanes[0];
+        same_lanes = _mm256_or_si256(same_lanes, compare_turned(key_lanes, &other_lanes));
+        for held_step in &key_steps[..step_index] {
+            // Safety: written by the steps before this one.
+            let held_lanes = unsafe { held_step.assume_init() };
+            let now_same = compare_turned(held_lanes, &turned_lanes);
+            same_lanes = _mm256_or_si256(same_lanes, now_same);
+        }
+        key_steps[step_index].write(key_lanes);
+    }
+    _mm256_testz_si256(same_lanes, same_lanes) != 0
 }
 
 /// The hash of a key that is a whole number, or a packed string's word.
@@ -1018,7 +1170,11 @@ impl<'array> ArrayView<'array> {
     #[cold]
     #[inline(never)]
     fn has_word_apart<const IS_TEXT: bool>(self, key_word: u64) -> bool {
-        self.find_word_place::<IS_TEXT>(key_word).is_ok()
+        if IS_TEXT {
+            self.find_word_apart(key_word).is_ok()
+        } else {
+            self.find_word_place::<false>(key_word).is_ok()
+        }
     }
 
     /// [`Self::find_word_place`] of a packed string, in one copy for a
@@ -1056,6 +1212,9 @@ impl<'array> ArrayView<'array> {
         {
             return Err(missed_key);
         }
+        if let Some(place_index) = self.find_unmade_word(key_word, IS_TEXT) {
+            return Ok(place_index);
+        }
         let room_count = array_header.room_count;
         let index_mask = find_index_count(room_count) - 1;
         let mut index_position = table_key.key_hash & index_mask;
@@ -1064,7 +1223,7 @@ impl<'array> ArrayView<'array> {
             // places are 0 or one more than a place in use.
             unsafe {
                 let place_number =
-                    read_index_place(self.find_index(), room_count, index_position) as usize;
+                    read_index_place(self.find_index_start(), room_count, index_position) as usize;
                 if place_number == 0 {
                     missed_key.index_position = index_position;
                     return Err(missed_key);
@@ -1549,7 +1708,20 @@ impl TableFiller {
     ) -> usize {
         // Safety: the caller's promise; the places written have a hash.
         unsafe {
-            let written_count = self.write_rows::<IS_TEXT>(row_items, like_rows);
+            let mut written_count = self.write_rows::<IS_TEXT>(row_items, like_rows);
+            if cfg!(not(nphp_borrows_lists)) && self.used_count == 0 {
+                let last_rows = &row_items[written_count..];
+                if last_rows.len() < WIDE_ROWS {
+                    written_count +=
+                        self.write_last_rows::<IS_TEXT>((written_count, last_rows), like_rows);
+                }
+                if written_count == row_items.len()
+                    && matches!(written_count, 2..=MOST_COMPARED_KEYS)
+                    && self.keep_apart_keys::<IS_TEXT>(written_count)
+                {
+                    return written_count;
+                }
+            }
             let taken_count = self.write_index::<IS_TEXT>(written_count);
             for item_index in taken_count..written_count {
                 // Those after the key that is there already.
@@ -1599,9 +1771,11 @@ impl TableFiller {
                     {
                         break;
                     }
-                    for (row_index, key_item) in key_items.into_iter().enumerate() {
-                        *new_keys.add(row_index) = key_item.read_number_bits() as u64;
-                    }
+                    let [first_key, second_key, third_key, last_key] =
+                        key_items.map(|key_item| key_item.read_number_bits());
+                    // In one write, as they are read again.
+                    let key_words = _mm256_setr_epi64x(first_key, second_key, third_key, last_key);
+                    _mm256_storeu_si256(new_keys.cast(), key_words);
                 }
                 copy_new_items(
                     row_values.map(|[column_value, _]| column_value),
@@ -1611,6 +1785,60 @@ impl TableFiller {
             }
         }
         written_count
+    }
+
+    /// The keys and values of the rows after those [`Self::write_rows`]
+    /// took, fewer than one step of it, in a table with no key in use yet:
+    /// how many are like the ones known.
+    ///
+    /// # Safety
+    /// As [`Self::add_rows_widely`]'s.
+    #[inline(always)]
+    unsafe fn write_last_rows<const IS_TEXT: bool>(
+        &mut self,
+        (first_place, last_rows): (usize, &[ItemValue]),
+        like_rows: &LikeRows<'_, 2>,
+    ) -> usize {
+        let mut written_count = 0;
+        for row_item in last_rows {
+            let Some([column_value, key_item]) = like_rows.read_row(row_item) else {
+                break;
+            };
+            let read_key = if IS_TEXT {
+                key_item.read_settled_word()
+            } else {
+                key_item.view_integer().map(|key_number| key_number as u64)
+            };
+            let Some(key_word) = read_key else {
+                break;
+            };
+            // Safety: the caller's promise.
+            unsafe {
+                *self.key_start.add(first_place + written_count) = key_word;
+                copy_new_item(
+                    column_value,
+                    self.item_start.add(first_place + written_count),
+                );
+            }
+            written_count += 1;
+        }
+        written_count
+    }
+
+    /// Leaves a table whose first keys are written with no index
+    /// ([`Self::leave_index_unmade`]), when no two of them are the same.
+    ///
+    /// # Safety
+    /// So many places have their key; a processor that has AVX2.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn keep_apart_keys<const IS_TEXT: bool>(&mut self, key_count: usize) -> bool {
+        // Safety: the caller's promise.
+        let has_apart_keys = unsafe { has_apart_words(self.key_start, key_count) };
+        if has_apart_keys {
+            self.leave_index_unmade::<IS_TEXT>(key_count);
+        }
+        has_apart_keys
     }
 
     /// The numbers of the places after those in use in the index, by their
