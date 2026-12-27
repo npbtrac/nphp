@@ -238,7 +238,10 @@ What needs no reference has none:
 
 - a call of a small function with `&` parameters is copied into its
   caller, and the parameter is the caller's own variable there; so is
-  the element a small `function &name()` gives;
+  the element a small `function &name()` gives. Not one that links its
+  parameter to something else than its own variables
+  (`$list[0] = &$given;`, `static $given;`): that needs the reference
+  (`SharedScope::links_others`);
 - the array a `foreach` by reference goes over stays in its variable,
   unless something in the loop may unset that;
 - a `foreach` by reference whose turns only calculate with numbers

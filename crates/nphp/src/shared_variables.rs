@@ -251,6 +251,10 @@ pub struct SharedScope {
     call_items: Vec<SharingCall>,
     /// Those a `foreach` by reference goes over.
     walked_slots: VariableSet,
+    /// Whether the code links one to something other than a variable of the
+    /// scope, as `$list[0] = &$given;` and `static $given;` do: that one
+    /// needs a reference of its own.
+    links_others: bool,
 }
 
 /// A call of a function of the program that gives it variables by
@@ -284,7 +288,8 @@ impl SharedScope {
         parameter_items: &[FunctionParameter],
         copies_calls: bool,
     ) -> bool {
-        (copies_calls || self.call_items.is_empty())
+        !self.links_others
+            && (copies_calls || self.call_items.is_empty())
             && self.shared_slots.list_slots().all(|shared_slot| {
                 parameter_items
                     .get(shared_slot)
@@ -445,6 +450,7 @@ fn merge_shared_scope(
         shared_slots,
         call_items,
         walked_slots,
+        links_others,
     } = shared_scope;
     if shared_slots.is_empty() && call_items.is_empty() && walked_slots.is_empty() {
         return;
@@ -456,6 +462,7 @@ fn merge_shared_scope(
                 .shared_slots
                 .insert_items(shared_slots.list_slots());
             kept_scope.call_items.extend(call_items);
+            kept_scope.links_others |= links_others;
             kept_scope
                 .walked_slots
                 .insert_items(walked_slots.list_slots());
@@ -468,6 +475,7 @@ fn merge_shared_scope(
                     shared_slots,
                     call_items,
                     walked_slots,
+                    links_others,
                 },
             ),
         ),
@@ -549,6 +557,7 @@ fn collect_shared_slots(
                 && let AssignTarget::VariableSlot(variable_slot) = **inner_target
             {
                 shared_scope.shared_slots.insert(variable_slot);
+                shared_scope.links_others = true;
             }
         }
         TreePart::ValueExpression(script_expression) => {
@@ -603,8 +612,11 @@ fn collect_shared_slots(
             } = script_expression
             {
                 for shared_target in [assign_target, source_target] {
-                    if let AssignTarget::VariableSlot(variable_slot) = shared_target {
-                        shared_scope.shared_slots.insert(*variable_slot);
+                    match shared_target {
+                        AssignTarget::VariableSlot(variable_slot) => {
+                            shared_scope.shared_slots.insert(*variable_slot);
+                        }
+                        _ => shared_scope.links_others = true,
                     }
                 }
             }
