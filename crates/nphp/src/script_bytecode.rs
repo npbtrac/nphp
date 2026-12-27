@@ -9985,7 +9985,9 @@ impl BlockCompiler {
     }
 
     /// Inlined, so that each instruction is written once, in its place.
-    #[inline(always)]
+    /// Not in the piece for `eval`, which has 37 KB less code for it.
+    #[cfg_attr(not(nphp_runtime), inline(always))]
+    #[cfg_attr(nphp_runtime, inline(never))]
     fn emit_instruction(
         &mut self,
         code_instruction: CodeInstruction,
@@ -13440,9 +13442,11 @@ impl BlockCompiler {
             [false, is_read_once],
         )];
         let warns_again = !is_read_once && is_shared_read(subject_value) && !later_items.is_empty();
-        let is_written = later_items
-            .iter()
-            .all(|(case_value, _)| matches!(case_value, ScriptExpression::ConstantValue(_)));
+        // The piece for `eval` has the shorter way alone.
+        let is_written = cfg!(not(nphp_runtime))
+            && later_items
+                .iter()
+                .all(|(case_value, _)| matches!(case_value, ScriptExpression::ConstantValue(_)));
         let mut missing_jumps = Vec::new();
         let mut end_jump = None;
         if warns_again
