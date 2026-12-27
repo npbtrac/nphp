@@ -3324,6 +3324,51 @@ a slow machine. What it holds besides its code is smaller now:
 To measure it by hand, the program needs `--root`: without it, it finds
 none of its files.
 
+#### Epic 19, story 4: references of variables found by their names
+
+Measured on Dec 27, 2026, on a Xeon at 2.10 GHz, `php -n`, 5 rounds each.
+nphp refused the new part before (`global $$name`, `&$$name`,
+`&$GLOBALS[$key]`, `$$name` given by reference).
+
+| Part | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| names worked out while running (`found-references.php`) | 180.5 ms, 23,428 KiB | 79.9 ms (44.3%), 3,408 KiB (14.5%) | 35.8 ms (19.8%), 448 KiB (1.9%) |
+| the epic's script, with this story's lines (`script-epic-19.php`) | 1,190.1 ms, 23,528 KiB | 465.1 ms (39.1%), 3,672 KiB (15.6%) | 216.7 ms (18.2%), 604 KiB (2.6%) |
+| `script-overall.php` before the lines | 3,447.6 ms, 23,628 KiB | 1,949.8 ms (56.6%), 3,968 KiB (16.8%) | 1,013.2 ms (29.4%), 924 KiB (3.9%) |
+| `script-overall.php` with them | 3,968.8 ms, 23,632 KiB | 2,015.4 ms (50.8%), 3,996 KiB (16.9%) | 1,010.5 ms (25.5%), 940 KiB (4.0%) |
+
+`script-overall.php` misses its limits on this machine with and without
+the lines (in CI it takes 23.4% and 13.5%).
+
+What it took. The first build ran the epic's script at 128% of PHP's time
+interpreted and 76% compiled:
+
+- **One function with `global $$name` made every variable of the script
+  one that may be a reference**, though the names it gets are written in
+  the script. They are followed now (`known_functions.rs`), and only the
+  variables of those names look for one. Such a function that is only
+  declared cost the script 251 ms in place of 111 interpreted and 140 in
+  place of 42 compiled; it costs nothing now.
+- **An error handler anywhere turned the two forms of a loop off**, as a
+  warning may link a variable. A loop now looks, while it runs, whether a
+  handler is set.
+- **A variable stayed a reference** once a function had linked it, though
+  that function had returned. Where a loop looks at its variables, one
+  that nothing else shares gets its plain value back.
+
+What uses none of this was run in turn with story 5's build, least of 5 to
+40 rounds: 69 scripts and parts take the same on average (between 1.3%
+less and 0.6% more).
+
+**Where a function of the runtime stands can cost a fifth of a script's
+time**: `nested-arrays.php` compiled took 20% more, with 1% fewer
+instructions, only because `nphp_open_item` was 384 bytes further on, past
+a function that was now made fast and not small. The functions in
+`used_runtime_functions.txt` that story 5 had are in its order again, and
+that function in its part. The program with `eval` was 5 KB over its limit
+too: the steps that link a variable by its name, which code from `eval`
+can't have yet, are no longer in it.
+
 ### Epic 20, story 6: functions on numbers (`comparison/parts-epic-20/`)
 
 Measured on Dec 25, 2026 on the Xeon, PHP 8.5.13 as `php -n`, 10 rounds,
