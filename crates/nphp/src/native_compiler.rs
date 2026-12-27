@@ -1348,7 +1348,8 @@ pub fn compile_native_program(
         code_assembler,
         constant_bytes: Vec::new(),
         script_program,
-        makes_references: bytecode_program.makes_references(),
+        // A function that code from `eval` declares gives arrays with them.
+        makes_references: bytecode_program.makes_references() || script_program.uses_eval,
         slot_base: SLOTS_FIELD,
         frame_variable_count: 0,
         variable_names: &script_program.variable_names,

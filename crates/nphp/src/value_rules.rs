@@ -1525,43 +1525,50 @@ const MATH_CONSTANT_ITEMS: [(&[u8], u64); 17] = [
     (b"M_SQRT3", 0x3ffb_b67a_e858_4caa),
 ];
 
+/// PHP's own constants that nphp has, but for those of
+/// [`MATH_CONSTANT_ITEMS`]. A table takes a tenth of the code that comparing
+/// with each name in turn does.
+const NUMBER_CONSTANT_ITEMS: &[(&[u8], ValueView<'static>)] = &[
+    (b"PHP_INT_MAX", ValueView::IntegerNumber(i64::MAX)),
+    (b"PHP_INT_MIN", ValueView::IntegerNumber(i64::MIN)),
+    (b"PHP_FLOAT_EPSILON", ValueView::FloatNumber(f64::EPSILON)),
+    (b"PHP_FLOAT_MAX", ValueView::FloatNumber(f64::MAX)),
+    (b"PHP_FLOAT_MIN", ValueView::FloatNumber(f64::MIN_POSITIVE)),
+    (b"PHP_FLOAT_DIG", ValueView::IntegerNumber(15)),
+    (b"NAN", ValueView::FloatNumber(f64::NAN)),
+    (b"INF", ValueView::FloatNumber(f64::INFINITY)),
+    (b"PHP_EOL", ValueView::TextBytes(b"\n")),
+    (b"PHP_ROUND_HALF_UP", ValueView::IntegerNumber(1)),
+    (b"PHP_ROUND_HALF_DOWN", ValueView::IntegerNumber(2)),
+    (b"PHP_ROUND_HALF_EVEN", ValueView::IntegerNumber(3)),
+    (b"PHP_ROUND_HALF_ODD", ValueView::IntegerNumber(4)),
+    (b"MT_RAND_MT19937", ValueView::IntegerNumber(0)),
+    (b"COUNT_NORMAL", ValueView::IntegerNumber(0)),
+    (b"COUNT_RECURSIVE", ValueView::IntegerNumber(1)),
+    (b"EXTR_OVERWRITE", ValueView::IntegerNumber(0)),
+    (b"EXTR_SKIP", ValueView::IntegerNumber(1)),
+    (b"EXTR_PREFIX_SAME", ValueView::IntegerNumber(2)),
+    (b"EXTR_PREFIX_ALL", ValueView::IntegerNumber(3)),
+    (b"EXTR_PREFIX_INVALID", ValueView::IntegerNumber(4)),
+    (b"EXTR_PREFIX_IF_EXISTS", ValueView::IntegerNumber(5)),
+    (b"EXTR_IF_EXISTS", ValueView::IntegerNumber(6)),
+    (b"EXTR_REFS", ValueView::IntegerNumber(256)),
+];
+
 /// One of PHP's own constants of numbers that nphp has (epic 17, story 2;
 /// `M_...` and those of `round` and `mt_srand` with epic 20, story 6), by
 /// its name, which is written as PHP writes it.
 pub fn find_number_constant(constant_name: &[u8]) -> Option<ValueView<'static>> {
-    Some(match constant_name {
-        b"PHP_INT_MAX" => ValueView::IntegerNumber(i64::MAX),
-        b"PHP_INT_MIN" => ValueView::IntegerNumber(i64::MIN),
-        b"PHP_FLOAT_EPSILON" => ValueView::FloatNumber(f64::EPSILON),
-        b"PHP_FLOAT_MAX" => ValueView::FloatNumber(f64::MAX),
-        b"PHP_FLOAT_MIN" => ValueView::FloatNumber(f64::MIN_POSITIVE),
-        b"PHP_FLOAT_DIG" => ValueView::IntegerNumber(15),
-        b"NAN" => ValueView::FloatNumber(f64::NAN),
-        b"INF" => ValueView::FloatNumber(f64::INFINITY),
-        b"PHP_EOL" => ValueView::TextBytes(b"\n"),
-        b"PHP_ROUND_HALF_UP" => ValueView::IntegerNumber(1),
-        b"PHP_ROUND_HALF_DOWN" => ValueView::IntegerNumber(2),
-        b"PHP_ROUND_HALF_EVEN" => ValueView::IntegerNumber(3),
-        b"PHP_ROUND_HALF_ODD" => ValueView::IntegerNumber(4),
-        b"MT_RAND_MT19937" => ValueView::IntegerNumber(0),
-        [b'M', b'_', ..] => {
-            let (_, float_bits) = MATH_CONSTANT_ITEMS
-                .iter()
-                .find(|(math_name, _)| *math_name == constant_name)?;
-            ValueView::FloatNumber(f64::from_bits(*float_bits))
-        }
-        b"COUNT_NORMAL" => ValueView::IntegerNumber(0),
-        b"COUNT_RECURSIVE" => ValueView::IntegerNumber(1),
-        b"EXTR_OVERWRITE" => ValueView::IntegerNumber(0),
-        b"EXTR_SKIP" => ValueView::IntegerNumber(1),
-        b"EXTR_PREFIX_SAME" => ValueView::IntegerNumber(2),
-        b"EXTR_PREFIX_ALL" => ValueView::IntegerNumber(3),
-        b"EXTR_PREFIX_INVALID" => ValueView::IntegerNumber(4),
-        b"EXTR_PREFIX_IF_EXISTS" => ValueView::IntegerNumber(5),
-        b"EXTR_IF_EXISTS" => ValueView::IntegerNumber(6),
-        b"EXTR_REFS" => ValueView::IntegerNumber(256),
-        _ => return None,
-    })
+    if constant_name.starts_with(b"M_") {
+        let (_, float_bits) = MATH_CONSTANT_ITEMS
+            .iter()
+            .find(|(math_name, _)| *math_name == constant_name)?;
+        return Some(ValueView::FloatNumber(f64::from_bits(*float_bits)));
+    }
+    NUMBER_CONSTANT_ITEMS
+        .iter()
+        .find(|(listed_name, _)| *listed_name == constant_name)
+        .map(|(_, constant_value)| *constant_value)
 }
 
 /// `left ** right` on two whole numbers, as PHP works it out

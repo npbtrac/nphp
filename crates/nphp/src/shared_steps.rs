@@ -356,17 +356,15 @@ impl ScriptInterpreter<'_> {
             ScriptValue::SharedValue(shared_value) => Some(shared_value.clone()),
             _ => None,
         };
-        let Some(walked_item) = walked_cell.see_through_mut().find_item_mut() else {
-            return Ok(false);
-        };
-        // Safety: the slot has the record of the loop, which goes on.
-        let found_element = unsafe { crate::walk_records::find_next(record_address, walked_item) };
+        let found_element = change_walked(walked_cell, |walked_item| {
+            // Safety: the slot has the record of the loop, which goes on.
+            unsafe { crate::walk_records::find_next(record_address, walked_item) }
+        })?;
         let (shared_value, item_place) = match found_element {
             Ok(found_element) => found_element,
             Err(crate::walk_records::WalkEnd::LastElement) => return Ok(false),
             Err(crate::walk_records::WalkEnd::OtherValue) => {
-                let walked_view =
-                    view_argument(self.slot_cells[walked_slot as usize].see_through());
+                let walked_view = view_walked(&self.slot_cells[walked_slot as usize]);
                 let warning_text = create_walk_warning(walked_view);
                 self.add_walk_warning(warning_text);
                 return Ok(false);
@@ -386,11 +384,7 @@ impl ScriptInterpreter<'_> {
         match &kept_reference {
             // Safety: nothing looks at the reference's value here.
             Some(shared_value) => settle_last(unsafe { &mut *shared_value.find_value_mut() }),
-            None => {
-                if let Some(walked_item) = self.slot_cells[walked_slot as usize].find_item_mut() {
-                    settle_last(walked_item);
-                }
-            }
+            None => change_walked(&mut self.slot_cells[walked_slot as usize], settle_last)?,
         }
         Ok(true)
     }
@@ -402,8 +396,8 @@ impl ScriptInterpreter<'_> {
         key_slot: u32,
         item_place: usize,
     ) -> Result<(), InstructionFailure> {
-        let walked_cell = self.slot_cells[walked_slot as usize].see_through();
-        let ValueView::ArrayItems(array_view) = view_argument(walked_cell) else {
+        let walked_cell = &self.slot_cells[walked_slot as usize];
+        let ValueView::ArrayItems(array_view) = view_walked(walked_cell) else {
             return Ok(());
         };
         let found_key = match array_view.find_place_text(item_place) {
@@ -456,4 +450,37 @@ pub(super) fn share_cell(source_cell: &mut ScriptValue) -> Result<ScriptValue, I
         .ok_or_else(create_text_failure)?;
     *source_cell = ScriptValue::SharedValue(shared_value.clone());
     Ok(ScriptValue::SharedValue(shared_value))
+}
+
+/// What `change_item` gives for the value a `foreach` by reference walks:
+/// the variable's, or its reference's.
+#[inline(always)]
+fn change_walked<ChangeAnswer>(
+    walked_cell: &mut ScriptValue,
+    change_item: impl FnOnce(&mut ItemValue) -> ChangeAnswer,
+) -> Result<ChangeAnswer, InstructionFailure> {
+    if let ScriptValue::SharedValue(shared_value) = walked_cell {
+        // Safety: nothing else looks at the reference's value meanwhile.
+        return Ok(change_item(unsafe { &mut *shared_value.find_value_mut() }));
+    }
+    #[cfg(not(nphp_runtime))]
+    return Ok(change_item(walked_cell));
+    // In a compiled program a slot of code from `eval` is no array's
+    // element: its value is one while it changes.
+    #[cfg(nphp_runtime)]
+    {
+        let mut walked_item =
+            create_item(walked_cell.take_value()).ok_or_else(create_text_failure)?;
+        let change_answer = change_item(&mut walked_item);
+        *walked_cell = take_item(walked_item).ok_or_else(create_text_failure)?;
+        Ok(change_answer)
+    }
+}
+
+/// The value a `foreach` by reference walks.
+fn view_walked(walked_cell: &ScriptValue) -> ValueView<'_> {
+    match walked_cell {
+        ScriptValue::SharedValue(shared_value) => shared_value.view_value(),
+        walked_value => view_argument(walked_value),
+    }
 }
