@@ -19324,9 +19324,9 @@ fn split_left_values(
     let left_values = if script_program.shared_slot_items.is_none() {
         Some(left_scope)
     } else {
-        let left_items = left_scope.into_iter();
-        made_values
-            .extend(left_items.map(|(name_bytes, left_value)| (name_bytes.into(), left_value)));
+        if !left_scope.is_empty() {
+            add_found_names(&mut made_values, left_scope);
+        }
         None
     };
     for (slot_index, variable_name) in script_program.variable_names.list_own_names() {
@@ -19343,6 +19343,16 @@ fn split_left_values(
         }
     }
     (left_values, made_values)
+}
+
+/// Adds the variables of `left_scope`, which code found by names worked out,
+/// to those it made.
+#[cold]
+#[inline(never)]
+fn add_found_names(made_values: &mut MadePairs, left_scope: NamedValues) {
+    for (name_bytes, left_value) in left_scope {
+        made_values.push((name_bytes.into(), left_value));
+    }
 }
 
 /// The name of code from `eval` at `eval_place` (its file's name, the

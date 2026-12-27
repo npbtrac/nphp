@@ -428,7 +428,38 @@ impl LoopMarker<'_> {
                 self.mark_part(TreePart::ValueExpression(name_value), used_slots);
                 self.mark_part(TreePart::WrittenTarget(assign_target), None);
             }
+            // The text or the path is worked out before the code runs.
+            ScriptExpression::EvalCode { code_value, .. }
+            | ScriptExpression::IncludePath {
+                path_value: code_value,
+                ..
+            } => self.mark_early_value(code_value, plain_slots),
+            // The variable is written once the value is there.
+            ScriptExpression::AssignVariable { assigned_value, .. } => {
+                let null_value = ScriptExpression::ConstantValue(ScriptConstant::NullValue);
+                let mut early_value = core::mem::replace(&mut **assigned_value, null_value);
+                self.mark_early_value(&mut early_value, plain_slots);
+                self.mark_part(TreePart::ValueExpression(linking_value), None);
+                if let ScriptExpression::AssignVariable { assigned_value, .. }
+                | ScriptExpression::AssignByName { assigned_value, .. } = linking_value
+                {
+                    **assigned_value = early_value;
+                }
+            }
             _ => self.mark_part(TreePart::ValueExpression(linking_value), None),
+        }
+    }
+
+    /// Marks a value nothing before which links a name.
+    fn mark_early_value(
+        &self,
+        early_value: &mut ScriptExpression,
+        plain_slots: &RefCell<Vec<usize>>,
+    ) {
+        if self.may_link_in(early_value) {
+            self.mark_linking_value(early_value, plain_slots);
+        } else {
+            self.mark_part(TreePart::ValueExpression(early_value), Some(plain_slots));
         }
     }
 

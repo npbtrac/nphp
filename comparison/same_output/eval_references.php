@@ -40,3 +40,33 @@ made(); echo $brand, "\n"; vars();
 function vars() { foreach (get_defined_vars() as $k => $v) echo $k; foreach ($GLOBALS as $k => $v) if ($k[0] == "\0") echo 'hidden'; }
 eval('static $once = 3; echo $once;'); echo "\n";
 unset($total); echo $local ?? 'none', "\n"; echo isset($total) ? 'set' : 'unset', "\n";
+
+// The text of an eval is worked out before its code links the variables it
+// reads, and the variable it goes in is written after.
+function mix_loop_values($turn_limit)
+{
+    $first_mixed = 1;
+    $second_mixed = 2;
+    $mixed_answer = 0;
+    for ($i = 0; $i < $turn_limit; $i++) {
+        $mixed_answer = eval('$first_mixed = &$second_mixed; $first_mixed = ' . $first_mixed . ' + ' . $second_mixed . '; return ' . $mixed_answer . ' + ' . $i . ';');
+        $second_mixed++;
+        echo $first_mixed, ' ', $second_mixed, ' ', $mixed_answer, "\n";
+        $first_mixed = eval('unset($first_mixed); $first_mixed = ' . $first_mixed . '; return ' . $second_mixed . ' * 2;');
+        echo $first_mixed, ' ', $second_mixed, "\n";
+        $mixed_answer = eval('$second_mixed = &$mixed_answer; return ' . $second_mixed . ';') + $mixed_answer;
+        $second_mixed += $i;
+        echo $first_mixed, ' ', $second_mixed, ' ', $mixed_answer, "\n";
+        eval('$mixed_answer = &$link_' . $i . '; $mixed_answer = ' . $second_mixed . ' + eval(\'$first_mixed = &$mixed_answer; return ' . $i . ';\');');
+        $first_mixed += 3;
+        echo $first_mixed, ' ', $second_mixed, ' ', $mixed_answer, "\n";
+    }
+}
+mix_loop_values(4);
+$first_mixed = 5;
+$second_mixed = 6;
+for ($i = 0; $i < 3; $i++) {
+    $first_mixed = eval('$GLOBALS[\'first_mixed\'] = &$second_mixed; return ' . $first_mixed . ' + ' . $second_mixed . ';');
+    $second_mixed = $second_mixed + 1;
+    echo $first_mixed, ' ', $second_mixed, "\n";
+}
