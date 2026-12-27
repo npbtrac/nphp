@@ -1802,10 +1802,10 @@ impl SharedWorld {
         &mut self,
         error_handler: Option<ErrorHandler>,
     ) -> Option<Option<ErrorHandler>> {
-        let is_eval_function = error_handler.as_ref().is_some_and(|error_handler| {
-            self.is_eval_name(&error_handler.handler_value.clone().give_value())
+        let eval_place = error_handler.as_ref().and_then(|error_handler| {
+            self.find_named_place(&error_handler.handler_value.clone().give_value())
         });
-        crate::eval_glue::push_error_handler(error_handler, is_eval_function)
+        crate::eval_glue::push_error_handler(error_handler, eval_place)
     }
 
     #[cfg(nphp_runtime)]
@@ -1839,20 +1839,20 @@ impl SharedWorld {
     #[cfg(nphp_runtime)]
     /// Gives false when there is no memory for it.
     pub(crate) fn add_shutdown_call(&mut self, shutdown_call: ShutdownCall) -> bool {
-        let is_eval_function = self.is_eval_name(&shutdown_call.function_value);
-        crate::eval_glue::add_shutdown_call(shutdown_call, is_eval_function)
+        let eval_place = self.find_named_place(&shutdown_call.function_value);
+        crate::eval_glue::add_shutdown_call(shutdown_call, eval_place)
     }
 
-    /// Whether code from `eval` declared the function this name (as the
-    /// script wrote it) calls.
+    /// The place of the function this name (as the script wrote it) calls,
+    /// when code from `eval` declared it.
     #[cfg(nphp_runtime)]
-    fn is_eval_name(&self, function_value: &ScriptValue) -> bool {
+    fn find_named_place(&self, function_value: &ScriptValue) -> Option<u32> {
         let ScriptValue::TextString(function_name) = function_value else {
-            return false;
+            return None;
         };
         let function_name = function_name.find_bytes();
         let bare_name = function_name.strip_prefix(b"\\").unwrap_or(function_name);
-        self.has_eval_function(&bare_name.to_ascii_lowercase())
+        self.find_eval_number(&bare_name.to_ascii_lowercase())
     }
 
     /// The level of errors reported (`error_reporting`).
@@ -15917,11 +15917,7 @@ impl<'run> ScriptInterpreter<'run> {
     /// The parameter of a function outside the program, by its name in
     /// lower case: one code from `eval` declared, or the host's.
     fn find_outside_parameter(&mut self, lower_name: &[u8], argument_name: &[u8]) -> Option<usize> {
-        if self
-            .shared_world
-            .borrow()
-            .has_eval_function(lower_name)
-        {
+        if self.shared_world.borrow().has_eval_function(lower_name) {
             return find_eval_parameter(&self.shared_world, lower_name, argument_name);
         }
         self.eval_host
@@ -19832,21 +19828,34 @@ fn free_declared_steps(
     mut prepared_program: Rc<PreparedProgram>,
 ) {
     let mut shared_world = shared_world.borrow_mut();
-    let function_items = &mut shared_world.eval_functions.function_items;
-    // They let go of it, so that it can be changed. Another program may
-    // have declared one of its names, where this declaration didn't run.
-    for eval_function in &mut *function_items {
-        if Rc::ptr_eq(eval_function.find_program(), &prepared_program) {
-            eval_function.prepared_program = None;
+    let eval_functions = &mut shared_world.eval_functions;
+    let script_program = Rc::clone(&prepared_program.script_program);
+    let mut declared_places = Vec::new();
+    for script_function in &script_program.function_items {
+        if script_function.function_body.is_none() {
+            continue;
+        }
+        let lower_name = script_function.function_name.to_ascii_lowercase();
+        let Some(eval_place) = eval_functions.find_place(lower_name.as_bytes()) else {
+            continue;
+        };
+        // They let go of it, so that it can be changed. Another program
+        // may have declared one of its names, where this declaration
+        // didn't run.
+        let kept_program = &mut eval_functions.function_items[eval_place as usize].prepared_program;
+        if let Some(declaring_program) = kept_program
+            && Rc::ptr_eq(declaring_program, &prepared_program)
+        {
+            *kept_program = None;
+            declared_places.push(eval_place as usize);
         }
     }
     if let Some(prepared_program) = Rc::get_mut(&mut prepared_program) {
         prepared_program.free_file_steps();
     }
-    for eval_function in function_items {
-        eval_function
-            .prepared_program
-            .get_or_insert_with(|| Rc::clone(&prepared_program));
+    for eval_place in declared_places {
+        eval_functions.function_items[eval_place].prepared_program =
+            Some(Rc::clone(&prepared_program));
     }
 }
 

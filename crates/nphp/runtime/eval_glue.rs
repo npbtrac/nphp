@@ -1037,10 +1037,12 @@ pub unsafe extern "C" fn nphp_find_eval_function(name_start: *const u8, name_len
         unsafe { core::slice::from_raw_parts(name_start, name_length as usize) }.to_ascii_lowercase();
     // Only compiled code asks, which runs while no interpreter holds the
     // shared world (they let go of it before calling the program).
-    if !eval_state.shared_world.borrow().has_eval_function(&lower_name) {
-        return -1;
-    }
-    find_eval_index(lower_name)
+    // The number is the function's place among those `eval` declared.
+    eval_state
+        .shared_world
+        .borrow()
+        .find_eval_number(&lower_name)
+        .map_or(-1, i64::from)
 }
 
 /// Where the function code from `eval` declared of this name (any case)
@@ -1073,16 +1075,6 @@ pub unsafe extern "C" fn nphp_find_eval_place(
     }
 }
 
-/// The number the compiled code calls a function code from `eval`
-/// declared by (its name in lower case): its place among them.
-fn find_eval_index(lower_name: Vec<u8>) -> i64 {
-    find_eval_state()
-        .shared_world
-        .borrow()
-        .find_eval_number(&lower_name)
-        .map_or(-1, i64::from)
-}
-
 /// For a closure with a program's mark (`is_naming` 0): the number of its
 /// function, as a call by name finds it. For the function code from
 /// `eval` declared that has a number (`is_naming` 1): the mark closures
@@ -1099,16 +1091,16 @@ pub extern "C" fn nphp_settle_eval_closure(given_number: u64, is_naming: u64) ->
         let function_name = shared_world.find_eval_name(given_number as usize);
         return i64::from(shared_world.mark_closure_name(&function_name));
     }
-    let (closure_name, is_eval_function) = {
+    let (closure_name, eval_place) = {
         let shared_world = eval_state.shared_world.borrow();
         let closure_name = shared_world
             .find_closure_name(given_number as u32)
             .expect("a mark is one of the list")
             .to_vec();
-        let is_eval_function = shared_world.has_eval_function(&closure_name);
-        (closure_name, is_eval_function)
+        let eval_place = shared_world.find_eval_number(&closure_name);
+        (closure_name, eval_place)
     };
-    find_handler_number(&closure_name, is_eval_function).expect("a function that was found stays")
+    find_handler_number(&closure_name, eval_place).expect("a function that was found stays")
 }
 
 /// Calls the function code from `eval` declared that
@@ -1153,7 +1145,7 @@ pub unsafe extern "C" fn nphp_call_eval_function(
         &mut CompiledHost::create_bare(),
         &eval_state.shared_world,
         eval_state.pick_seed(),
-        // The compiled code has only numbers [`find_eval_index`] gave, and
+        // The compiled code has only numbers [`nphp_find_eval_function`] gave, and
         // the list only grows.
         (eval_number as u32, argument_values),
         call_rule,
@@ -1266,11 +1258,11 @@ pub(crate) fn read_error_handler() -> Option<ErrorHandler> {
 }
 
 /// `set_error_handler` for the program ([`SharedWorld::push_error_handler`]);
-/// `is_eval_function` when code from `eval` declared the handler. `None`
+/// `eval_place` when code from `eval` declared the handler. `None`
 /// when there is no memory to set the old one aside.
 pub(crate) fn push_error_handler(
     error_handler: Option<ErrorHandler>,
-    is_eval_function: bool,
+    eval_place: Option<u32>,
 ) -> Option<Option<ErrorHandler>> {
     let old_handler = read_error_handler();
     let new_entry = error_handler
@@ -1285,7 +1277,7 @@ pub(crate) fn push_error_handler(
                 ScriptValue::TextString(handler_name) => handler_name.find_bytes(),
                 _ => return None,
             };
-            let function_number = find_handler_number(handler_name, is_eval_function)?;
+            let function_number = find_handler_number(handler_name, eval_place)?;
             HandlerEntry::create_entry(function_number, level_mask, handler_name)
         })
         .unwrap_or(HandlerEntry::create_empty());
@@ -1327,13 +1319,13 @@ pub(crate) fn restore_error_handler() {
 
 /// `register_shutdown_function(...)` for the program: false when there
 /// is no memory for it.
-pub(crate) fn add_shutdown_call(shutdown_call: ShutdownCall, is_eval_function: bool) -> bool {
+pub(crate) fn add_shutdown_call(shutdown_call: ShutdownCall, eval_place: Option<u32>) -> bool {
     let function_number = match &shutdown_call.function_value {
         ScriptValue::ClosureItem(closure_value) => {
             Some(number_closure(closure_value.find_view()))
         }
         ScriptValue::TextString(function_name) => {
-            find_handler_number(function_name.find_bytes(), is_eval_function)
+            find_handler_number(function_name.find_bytes(), eval_place)
         }
         _ => None,
     };
@@ -1364,17 +1356,17 @@ pub(crate) fn add_shutdown_call(shutdown_call: ShutdownCall, is_eval_function: b
 
 /// The number the program's code calls the function of this name by (as
 /// a call by name finds it): the script's own first, then one code from
-/// `eval` declared (`is_eval_function`), then nphp's. It doesn't ask
+/// `eval` declared (`eval_place`, its place among them), then nphp's. It doesn't ask
 /// [`nphp_find_eval_function`]: the interpreter that asks holds the
 /// shared world.
-fn find_handler_number(function_name: &[u8], is_eval_function: bool) -> Option<i64> {
+fn find_handler_number(function_name: &[u8], eval_place: Option<u32>) -> Option<i64> {
     let bare_name = function_name.strip_prefix(b"\\").unwrap_or(function_name);
     let lower_name = bare_name.to_ascii_lowercase();
     if let Some(function_number) = find_script_function(&lower_name) {
         return Some(function_number);
     }
-    if is_eval_function {
-        return Some(EVAL_FUNCTION_BASE + find_eval_index(lower_name));
+    if let Some(eval_place) = eval_place {
+        return Some(EVAL_FUNCTION_BASE + i64::from(eval_place));
     }
     OWN_FUNCTION_ITEMS
         .iter()
