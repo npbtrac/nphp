@@ -26,10 +26,10 @@ const REFUSED_SEARCH: &str =
     "a function of PHP's that calls one with a parameter by reference (\"&\")";
 const REFUSED_SPREAD: &str =
     "\"...\" for a function of so many parameters, some by reference (\"&\")";
-const REFUSED_PART: &str = "an argument by reference that is an element or a variable by its name";
+const REFUSED_PART: &str = "an argument by reference that is an element of what a call gives";
 
 /// Functions of PHP's that call one by its name.
-const CALLING_NAMES: [&str; 4] = [
+pub const CALLING_NAMES: [&str; 4] = [
     "call_user_func",
     "call_user_func_array",
     "set_error_handler",
@@ -43,6 +43,7 @@ const CALLING_NAMES: [&str; 4] = [
 pub fn share_call_arguments(script_program: &mut ScriptProgram) -> Result<(), ScriptError> {
     let mut called_items = list_sharing_calls(&script_program.function_items);
     if !called_items.sharing_functions.is_empty() {
+        script_program.shares_names = true;
         called_items.known_functions = Some(KnownFunctions::read_program(script_program));
     }
     let file_names: Vec<String> = script_program
@@ -705,16 +706,21 @@ fn find_named_parameter(
         .position(|(parameter_name, _)| *parameter_name == argument_name.argument_name)
 }
 
-/// The element of a variable an argument is.
+/// The element of a variable an argument is, or the variable found by its
+/// name.
 fn find_shared_element(argument_value: &ScriptExpression) -> Option<AssignTarget> {
-    find_changed_target(argument_value).filter(|changed_target| {
-        matches!(changed_target, AssignTarget::TextOffset { base_target, .. }
-            if matches!(**base_target, AssignTarget::VariableSlot(_)))
+    find_changed_target(argument_value).filter(|changed_target| match changed_target {
+        AssignTarget::TextOffset { base_target, .. } => matches!(
+            **base_target,
+            AssignTarget::VariableSlot(_) | AssignTarget::NamedVariable { .. }
+        ),
+        AssignTarget::NamedVariable { .. } => true,
+        _ => false,
     })
 }
 
 /// Whether it is a variable nphp can't give to a parameter `&$name` yet: an
-/// element of what a call gives, or one found by its name.
+/// element of what a call gives.
 fn is_variable_part(argument_value: &ScriptExpression) -> bool {
     matches!(
         argument_value,

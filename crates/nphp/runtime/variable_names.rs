@@ -15,12 +15,16 @@
 //! `value_rules.rs`.
 
 use crate::array_blocks::ArrayValue;
-use crate::native_layout::{ARRAY_TAG, INTEGER_TAG, NULL_TAG, STORE_TAG, TEXT_TAG, UNSET_TAG};
+use crate::array_items::ItemValue;
+use crate::native_layout::{
+    ARRAY_TAG, INTEGER_TAG, NULL_TAG, REFERENCE_TAG, STORE_TAG, TEXT_TAG, UNSET_TAG,
+};
 use crate::php_messages::{E_WARNING, NoticeList};
+use crate::reference_blocks::ReferenceValue;
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
     FATAL_KIND, OWN_LIMIT_KIND, ValueCell, allocate_uncounted, copy_cell, find_held_cell,
-    keep_message, keep_notices, read_tag, release_uncounted, release_value, view_cell,
+    keep_message, keep_notices, read_cell_words, read_tag, release_uncounted, release_value, view_cell,
     write_failure, write_stop,
 };
 use crate::value_rules::{
@@ -84,6 +88,24 @@ struct SiteKey {
     name_head: u64,
     name_tail: u64,
     name_length: u64,
+}
+
+impl SiteKey {
+    /// The entry that may be this name's, chosen with no jump: where a
+    /// name that changes with every turn is can't be guessed.
+    #[inline(always)]
+    fn choose_entry(&self, entry_items: &[SiteEntry; SITE_ENTRY_COUNT]) -> usize {
+        entry_items
+            .iter()
+            .enumerate()
+            .fold(0, |chosen_index, (entry_index, site_entry)| {
+                let is_same = (site_entry.site_key.name_head ^ self.name_head)
+                    | (site_entry.site_key.name_tail ^ self.name_tail)
+                    == 0;
+                chosen_index | (usize::from(is_same).wrapping_neg() & entry_index)
+            })
+            % SITE_ENTRY_COUNT
+    }
 }
 
 /// A cell a place found for a name, in the frame at `frame_base`, while
@@ -222,13 +244,14 @@ unsafe fn find_site_cell(
     let store_shape = read_store_shape();
     // Safety: as the caller promises.
     let entry_items = unsafe { &(*site_cache).entry_items };
-    entry_items
-        .iter()
-        .find(|site_entry| {
-            site_entry.site_key == site_key
-                && site_entry.frame_base == frame_base as u64
-                && site_entry.store_shape == store_shape
-        })
+    let is_kept = |site_entry: &&SiteEntry| {
+        site_entry.site_key == site_key
+            && site_entry.frame_base == frame_base as u64
+            && site_entry.store_shape == store_shape
+    };
+    Some(&entry_items[site_key.choose_entry(entry_items)])
+        .filter(is_kept)
+        .or_else(|| entry_items.iter().find(is_kept))
         .map(|site_entry| site_entry.found_cell as *mut ValueCell)
 }
 
@@ -287,14 +310,23 @@ unsafe fn keep_site_cell(
 ) {
     // Safety: as the caller promises.
     let site_cache = unsafe { &mut *site_cache };
-    let entry_index = site_cache.next_index as usize % SITE_ENTRY_COUNT;
+    let store_shape = read_store_shape();
+    // Its own old entry first: a name is in one entry only.
+    let entry_index = site_cache
+        .entry_items
+        .iter()
+        .position(|site_entry| site_entry.site_key == site_key)
+        .unwrap_or_else(|| {
+            let next_index = site_cache.next_index as usize % SITE_ENTRY_COUNT;
+            site_cache.next_index = (next_index as u64 + 1) % SITE_ENTRY_COUNT as u64;
+            next_index
+        });
     site_cache.entry_items[entry_index] = SiteEntry {
         site_key,
         frame_base: frame_base as u64,
-        store_shape: read_store_shape(),
+        store_shape,
         found_cell: found_cell as u64,
     };
-    site_cache.next_index = (entry_index as u64 + 1) % SITE_ENTRY_COUNT as u64;
 }
 
 /// `$$name` is read with no warning.
@@ -710,10 +742,333 @@ unsafe fn write_by_name_slowly(
             if let Some(site_key) = site_key {
                 keep_site_cell(site_cache, site_key, frame_base, stored_cell);
             }
-            copy_cell(stored_cell, source_cell)
+            copy_cell(find_held_cell(stored_cell), source_cell)
         },
         Err(StoreFailure::TooManyNames) => return write_name_failure(NameFailure::TooManyNames),
         Err(StoreFailure::NoMemory) => return write_failure(crate::script_memory::find_text_failure()),
+    }
+    0
+}
+
+/// The link of a name that is a string this place found before, to a
+/// variable that is a reference: `linked_cell` gets the reference, with no
+/// call and nothing kept in memory. `false` for any other, with nothing
+/// done.
+///
+/// # Safety
+/// As [`nphp_link_by_name`].
+#[inline(always)]
+unsafe fn link_kept_name(
+    linked_cell: *mut ValueCell,
+    name_cell: *const ValueCell,
+    frame_base: *mut ValueCell,
+    site_cache: *const NameSiteCache,
+) -> bool {
+    if read_tag(name_cell) != TEXT_TAG {
+        return false;
+    }
+    // Safety: a string's payload is its block, whose bytes follow the
+    // header; each read lies inside the 8 to 16 bytes; the cells and the
+    // cache are as the caller promises, and a reference's block is live.
+    unsafe {
+        let text_block = (*name_cell).cell_payload as *mut TextBlock;
+        let name_length = (*text_block).text_length as usize;
+        let first_byte: *const u8 = text_heap::find_text_bytes(text_block);
+        let (name_head, name_tail) = if name_length.wrapping_sub(9) < 8 {
+            (
+                (first_byte as *const u64).read_unaligned(),
+                (first_byte.add(name_length - 8) as *const u64).read_unaligned(),
+            )
+        } else if name_length.wrapping_sub(1) < 8 {
+            let name_bytes = core::slice::from_raw_parts(first_byte, name_length);
+            (read_short_word(name_bytes), 0)
+        } else {
+            return false;
+        };
+        let site_key = SiteKey {
+            name_head,
+            name_tail,
+            name_length: name_length as u64,
+        };
+        let entry_items = &(*site_cache).entry_items;
+        let site_entry = &entry_items[site_key.choose_entry(entry_items)];
+        // One jump for the five.
+        if (site_entry.site_key.name_head ^ name_head)
+            | (site_entry.site_key.name_tail ^ name_tail)
+            | (site_entry.site_key.name_length ^ name_length as u64)
+            | (site_entry.frame_base ^ frame_base as u64)
+            | (site_entry.store_shape ^ read_store_shape())
+            != 0
+        {
+            return false;
+        }
+        let variable_cell = site_entry.found_cell as *const ValueCell;
+        if read_tag(variable_cell) != REFERENCE_TAG {
+            return false;
+        }
+        let shared_address = (*variable_cell).cell_payload;
+        let old_tag = read_tag(linked_cell);
+        if old_tag == REFERENCE_TAG {
+            // Also when it is the same one, which a random name makes hard
+            // to guess: it has two uses then.
+            let old_value = ReferenceValue::from_address((*linked_cell).cell_payload);
+            if old_value.is_last() {
+                core::mem::forget(old_value);
+                return false;
+            }
+            old_value.end_quickly();
+        } else if old_tag >= TEXT_TAG {
+            return false;
+        }
+        let shared_value =
+            core::mem::ManuallyDrop::new(ReferenceValue::from_address(shared_address));
+        core::mem::forget(shared_value.share_quickly());
+        *linked_cell = ValueCell {
+            cell_payload: shared_address,
+            cell_tag: u64::from(REFERENCE_TAG),
+        };
+    }
+    true
+}
+
+/// With this flag of [`nphp_link_by_name`] the variable gets the reference.
+const STORED_FLAG: u64 = 8;
+
+/// The variable of the frame at `frame_base`, whose names are in
+/// `name_table`, named by the text of `name_cell`, made with `null` when it
+/// has no value: `linked_cell` gets its reference, or, with
+/// [`STORED_FLAG`], it gets the one that is there, which goes. 0, or the
+/// message's length.
+///
+/// # Safety
+/// As [`nphp_write_by_name`]; with the flag `linked_cell` has a value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_link_by_name(
+    linked_cell: *mut ValueCell,
+    name_cell: *const ValueCell,
+    frame_base: *mut ValueCell,
+    name_table: *const u8,
+    link_flags: u64,
+    site_cache: *mut NameSiteCache,
+) -> u64 {
+    // Safety: the caller's promise.
+    unsafe {
+        if link_flags & STORED_FLAG == 0
+            && link_kept_name(linked_cell, name_cell, frame_base, site_cache)
+        {
+            return 0;
+        }
+        link_any_name(linked_cell, name_cell, (frame_base, name_table), link_flags, site_cache)
+    }
+}
+
+/// [`nphp_link_by_name`] of any name, the first time too.
+///
+/// # Safety
+/// As there.
+#[inline(never)]
+unsafe fn link_any_name(
+    linked_cell: *mut ValueCell,
+    name_cell: *const ValueCell,
+    (frame_base, name_table): (*mut ValueCell, *const u8),
+    link_flags: u64,
+    site_cache: *mut NameSiteCache,
+) -> u64 {
+    // The name may be a variable's that is a reference.
+    // Safety: the caller passes a cell with a value.
+    let name_cell: *const ValueCell = unsafe { find_held_cell(name_cell.cast_mut()) };
+    // Safety: as in [`nphp_write_by_name`].
+    let kept_cell = unsafe {
+        read_cell_key(name_cell)
+            .and_then(|site_key| find_site_cell(site_cache, site_key, frame_base))
+    };
+    let variable_cell = match kept_cell {
+        Some(kept_cell) => kept_cell,
+        // Safety: the caller's promise.
+        None => match unsafe { make_named_cell(name_cell, (frame_base, name_table), site_cache) } {
+            Ok(variable_cell) => variable_cell,
+            Err(message_length) => return message_length,
+        },
+    };
+    // Safety: both are cells of the program, never the same one.
+    unsafe {
+        if link_flags & STORED_FLAG == 0 {
+            return share_named_cell(linked_cell, variable_cell);
+        }
+        // What a call gave that is no reference is only a value.
+        let variable_cell = match read_tag(linked_cell) {
+            REFERENCE_TAG => variable_cell,
+            _ => find_held_cell(variable_cell),
+        };
+        let old_cell = ValueCell {
+            cell_payload: (*variable_cell).cell_payload,
+            cell_tag: (*variable_cell).cell_tag,
+        };
+        *variable_cell = ValueCell {
+            cell_payload: (*linked_cell).cell_payload,
+            cell_tag: (*linked_cell).cell_tag,
+        };
+        // The old value goes with the temporary one.
+        *linked_cell = old_cell;
+        release_value(linked_cell);
+        (*linked_cell).cell_tag = u64::from(UNSET_TAG);
+    }
+    0
+}
+
+/// [`nphp_link_by_name`] for a name that is a string and that of no
+/// variable of the function that runs, whose names are in `own_table`: 1;
+/// 0 for any other, with nothing done, or the message's length.
+///
+/// # Safety
+/// As [`nphp_link_by_name`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_link_plain_name(
+    linked_cell: *mut ValueCell,
+    name_cell: *const ValueCell,
+    frame_base: *mut ValueCell,
+    name_table: *const u8,
+    own_table: *const u8,
+    site_cache: *mut NameSiteCache,
+) -> u64 {
+    // Safety: the caller's promise; only a plain name is kept.
+    unsafe {
+        if link_kept_name(linked_cell, name_cell, frame_base, site_cache) {
+            return 1;
+        }
+        link_any_plain(
+            linked_cell,
+            name_cell,
+            (frame_base, name_table),
+            own_table,
+            site_cache,
+        )
+    }
+}
+
+/// [`nphp_link_plain_name`] of any name, the first time too.
+///
+/// # Safety
+/// As there.
+#[inline(never)]
+unsafe fn link_any_plain(
+    linked_cell: *mut ValueCell,
+    name_cell: *const ValueCell,
+    (frame_base, name_table): (*mut ValueCell, *const u8),
+    own_table: *const u8,
+    site_cache: *mut NameSiteCache,
+) -> u64 {
+    // Safety: the caller passes a cell with a value.
+    let name_cell: *const ValueCell = unsafe { find_held_cell(name_cell.cast_mut()) };
+    if read_tag(name_cell) != TEXT_TAG {
+        return 0;
+    }
+    // Safety: as in [`nphp_write_by_name`]; only a plain name is kept.
+    let kept_cell = unsafe {
+        read_cell_key(name_cell)
+            .and_then(|site_key| find_site_cell(site_cache, site_key, frame_base))
+    };
+    let variable_cell = match kept_cell {
+        Some(kept_cell) => kept_cell,
+        None => {
+            let crate::value_rules::ValueView::TextBytes(name_bytes) = (unsafe { view_cell(name_cell) }) else {
+                return 0;
+            };
+            if check_special_name(name_bytes, true).is_err()
+                || find_table_slot(name_bytes, own_table).is_some()
+            {
+                return 0;
+            }
+            // Safety: the caller's promise.
+            match unsafe { make_named_cell(name_cell, (frame_base, name_table), site_cache) } {
+                Ok(variable_cell) => variable_cell,
+                Err(message_length) => return message_length,
+            }
+        }
+    };
+    // Safety: both are cells of the program, never the same one.
+    match unsafe { share_named_cell(linked_cell, variable_cell) } {
+        0 => 1,
+        message_length => message_length,
+    }
+}
+
+/// The cell of the variable named by the text of `name_cell`, made when the
+/// frame has none, or the length of the message of why it can't be.
+///
+/// # Safety
+/// As [`nphp_link_by_name`].
+#[inline(never)]
+unsafe fn make_named_cell(
+    name_cell: *const ValueCell,
+    (frame_base, name_table): (*mut ValueCell, *const u8),
+    site_cache: *mut NameSiteCache,
+) -> Result<*mut ValueCell, u64> {
+    let mut value_buffer = ValueBuffer::default();
+    let notice_list = NoticeList::default();
+    // Safety: as in [`nphp_read_by_name`].
+    let name_bytes = format_value(unsafe { view_cell(name_cell) }, &mut value_buffer, &notice_list);
+    keep_notices(&notice_list);
+    check_special_name(name_bytes, true).map_err(write_name_failure)?;
+    let name_hash = hash_name(name_bytes);
+    let variable_cell = match find_hashed_slot(name_bytes, name_hash, name_table) {
+        // Safety: the slot is a cell of the frame.
+        Some(variable_slot) => unsafe { frame_base.add(variable_slot as usize) },
+        None => {
+            // Safety: the hidden cell is one of the frame, unset or pointing
+            // at the frame's table.
+            let made_cell = unsafe {
+                let store_cell = frame_base.add(read_table_number(name_table, 4) as usize);
+                make_hashed_cell(store_cell, name_bytes, name_hash, MAX_NAMED_VARIABLES)
+            };
+            made_cell.map_err(|store_failure| match store_failure {
+                StoreFailure::TooManyNames => write_name_failure(NameFailure::TooManyNames),
+                StoreFailure::NoMemory => write_failure(crate::script_memory::find_text_failure()),
+            })?
+        }
+    };
+    if let Some(site_key) = create_site_key(name_bytes) {
+        // Safety: the place's cache; the cell is the frame's or its table's.
+        unsafe { keep_site_cell(site_cache, site_key, frame_base, variable_cell) };
+    }
+    Ok(variable_cell)
+}
+
+/// `linked_cell` gets the reference of the variable at `variable_cell`, which
+/// gets one of its value when it has none.
+///
+/// # Safety
+/// Both are cells of the program.
+unsafe fn share_named_cell(linked_cell: *mut ValueCell, variable_cell: *mut ValueCell) -> u64 {
+    // Safety: the caller's promise; the variable's value goes to its
+    // reference, and each use is one cell's.
+    unsafe {
+        if read_tag(variable_cell) != REFERENCE_TAG {
+            if read_tag(variable_cell) == UNSET_TAG {
+                (*variable_cell).cell_tag = u64::from(NULL_TAG);
+            }
+            let held_value = ItemValue::take_cell(read_cell_words(variable_cell));
+            (*variable_cell).cell_tag = u64::from(UNSET_TAG);
+            let Some(shared_value) = ReferenceValue::create_reference(held_value) else {
+                return write_failure(crate::script_memory::find_text_failure());
+            };
+            *variable_cell = ValueCell {
+                cell_payload: shared_value.into_address(),
+                cell_tag: u64::from(REFERENCE_TAG),
+            };
+        }
+        if read_tag(linked_cell) >= TEXT_TAG {
+            copy_cell(linked_cell, variable_cell);
+            return 0;
+        }
+        let shared_address = (*variable_cell).cell_payload;
+        let shared_value =
+            core::mem::ManuallyDrop::new(ReferenceValue::from_address(shared_address));
+        core::mem::forget((*shared_value).share_quickly());
+        *linked_cell = ValueCell {
+            cell_payload: shared_address,
+            cell_tag: u64::from(REFERENCE_TAG),
+        };
     }
     0
 }

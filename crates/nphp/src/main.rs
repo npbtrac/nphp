@@ -27,10 +27,13 @@ mod extension_place;
 mod joined_globals;
 mod known_functions;
 mod linked_variables;
+mod plain_loops;
+mod plain_names;
 mod program_walk;
 mod reference_blocks;
 mod settled_paths;
 mod shared_arguments;
+mod shared_names;
 mod shared_variables;
 // Shared with the runtime, which uses other parts of it.
 #[allow(dead_code)]

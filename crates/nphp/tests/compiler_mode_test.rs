@@ -782,8 +782,8 @@ fn refuse_like_interpreter_mode() {
             "a reference (\"&\") to an element of what a call gives",
         ),
         (
-            "<?php $a = 'b'; $c = &$$a;",
-            "a reference (\"&\") to a variable found by its name",
+            "<?php $a = 'b'; $c = &$$a; eval('$b = 1;');",
+            "\"&\", global or static beside eval, or a file whose name is worked out",
         ),
         (
             "<?php $a = &$b; eval('$a = 1;');",

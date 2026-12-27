@@ -109,6 +109,12 @@ fn find_slot_effect(
     file_depth: usize,
 ) -> SlotEffect {
     SlotEffect::WrittenSlots(match code_instruction {
+        // A variable whose reference nothing else has gets its value.
+        CodeInstruction::JumpIfShared {
+            first_slot,
+            slot_bits,
+            ..
+        } => crate::script_bytecode::list_marked_slots(first_slot, slot_bits).collect(),
         CodeInstruction::PrintText { .. }
         | CodeInstruction::EchoValue { .. }
         | CodeInstruction::GiveNotice { .. }

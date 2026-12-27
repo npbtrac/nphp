@@ -211,7 +211,8 @@ function that falls back changes only how its variables are found.
 |---|---|---|---|
 | `&` in every place (`$a = &$b`, `function name(&$parameter)`, `foreach (... as &$value)`) | two names for one value | only the variables used with `&` are general: every other one, also of the same function, is as fast as before; resolved in epic 19, story 3 (`reference_*.php` in `comparison/same_output/`) | resolved |
 | `use (&$variable)` | as above | the closure holds the reference, and gives it to each call ([closures](03-functions.md#closures-arrow-functions-and-functions-as-values)) | resolved |
-| `&` beside `eval` or a file whose name is worked out, and `&` of a variable found by its name (`&$$name`) | which variables share a value isn't known when compiling | refused when compiling until then (epic 19) | waits for references |
+| `&` of a variable found by its name (`&$$name`, `global $$name`, `&$GLOBALS[$key]`) | which variables share a value isn't known when compiling | the strings a name can be are followed; when any is possible, every variable of the scope looks for a reference, and loops have a second form without those looks, in which they run while none is shared; resolved in epic 19, story 4 (`found_*.php` in `comparison/same_output/`) | resolved |
+| `&` beside `eval` or a file whose name is worked out | as above | refused when compiling until then (epic 19) | waits for references |
 | `global`, `static` variables | a variable that lives outside the call | a slot in the script's own frame ([functions](03-functions.md#global-and-static-variables)) | resolved |
 | `eval`, `include`, `$$name` | they can read or write every variable of the function they are in | that function's variables are found by name too | resolved |
 | `extract`, `compact`, `get_defined_vars` | as above | as above | resolved |

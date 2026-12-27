@@ -258,8 +258,7 @@ Refused, with a message that names it:
   out, and in the code of those. In interpreter mode, which looks at a
   file again when its `include` runs, a script with `&`, `global` or
   `static` stops when a file changed since it was read;
-- `&$$name`, `&$GLOBALS['name']` and `$$name = &$value`, and a function
-  given `$$name` by reference; `EXTR_REFS`;
+- `EXTR_REFS`;
 - an element of what a call gives (`f(g()[0])`) for a parameter by
   reference; `[&$name] = f()`;
 - `set_error_handler` and `register_shutdown_function` for a function
@@ -273,10 +272,45 @@ The differences from PHP that are left:
   at once. PHP keeps a reference used once there, which only shows when
   `call_user_func_array` gives that array to a parameter by reference:
   nphp warns, PHP does not;
+- a `foreach` by reference whose variable gets another array in each
+  turn, which a second `foreach` by reference goes over there too: PHP
+  starts over with each new array, nphp goes on after the element it was
+  at;
 - two arrays that hold themselves, compared, are not equal; PHP stops
   with `Nesting level too deep`;
 - a circle of arrays is freed when the script ends, until epic 22 brings
   PHP's collector.
+
+#### Variables found by their names
+
+`&$$name`, `$$name = &$value`, `&$GLOBALS[$key]`, `global $$name` and
+`$$name` given to a parameter by reference work as in PHP, also for a
+variable the script makes that way. Which variables may become references
+is what decides how fast the others are, so nphp settles that before the
+script runs:
+
+- **All names are known** when they come from strings written in the
+  script, whatever way they take: a variable, a list, `foreach`, `?:`, a
+  parameter (`known_functions.rs`). Only the variables of those names look
+  for a reference then, as with `global $total`.
+- **Any other name** (joined, read, given by a call nphp can't follow) may
+  be any variable of the scope: for `global` and `$GLOBALS`, any of the
+  script's own. The variables of all other functions stay as they are.
+  Loops of that scope have two forms (`plain_loops.rs`): one as any other
+  loop's, which runs as long as none of its variables is shared, and one
+  that looks for a reference at each use. Once nothing else shares a
+  variable's reference, it is a plain value again (a function that linked
+  it with `global` has returned), and the loop stays in its first form.
+  A loop of the script's own also takes the second while a handler of
+  errors is set, which any warning may run.
+
+What is left to differ from PHP:
+
+- `$$name = $value` with `$name = 'value'` and no `$value` gives the
+  warning `Undefined variable $value` once more than PHP;
+- an operand PHP reads again after a warning: in `$a . $missing . $a`,
+  a handler that changes `$a`, itself a reference, changes the first
+  `$a` too in PHP, not in nphp.
 
 ### `global` and `static` variables
 
@@ -316,7 +350,11 @@ own code are new each time the file runs. At the top of the script,
 A function without `global`, `static` or `&` has the same instructions as
 before.
 
-Refused, with a message that names it: `global $$name`, `static
+`global $$name` links the variable of that name in the function and the
+script's own of the same name, which are made when they aren't there
+([names](#variables-found-by-their-names)).
+
+Refused, with a message that names it: `static
 $GLOBALS`; and both in the code of `eval` and of a file whose name is
 worked out. `global` is refused anywhere in a script that has one of
 those, `static` only in the function that runs them.

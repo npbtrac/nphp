@@ -87,14 +87,16 @@ fn hide_test_folder(run_answer: RunAnswer, folder_text: &str) -> RunAnswer {
     }
 }
 
-/// `&` beside code nphp can't see yet, and with a variable found by its
-/// name, is refused before the script runs: it would change the wrong value.
+/// `&` beside code nphp can't see yet is refused before the script runs: it
+/// would change the wrong value.
 #[test]
-fn refuse_beside_named_variables() {
+fn refuse_beside_arriving_code() {
     for (test_name, script_line) in [
-        ("name", "$n = 'a'; $c = &$$n;"),
-        ("name-target", "$n = 'a'; $$n = &$b;"),
-        ("globals", "$c = &$GLOBALS['a'];"),
+        ("name-eval", "$n = 'a'; $c = &$$n; eval('');"),
+        (
+            "global-eval",
+            "function f() { $n = 'a'; global $$n; eval(''); } f();",
+        ),
         ("eval", "eval('$a = 2;');"),
         ("eval-function", "function f() { eval('$x = 2;'); } f();"),
         ("path", "$p = 'none.php'; include $p;"),
@@ -142,6 +144,123 @@ fn find_shared_names() {
             "{test_name}: {run_answer:?}"
         );
         assert_eq!(run_answer.exit_code, Some(0), "{test_name}");
+    }
+}
+
+/// `&` and `global` with a name worked out while the script runs. More of
+/// it is checked against PHP in `comparison/same_output/found_*.php`.
+#[test]
+fn share_found_names() {
+    for (test_name, script_line, output_text) in [
+        ("share", "$n = 'a'; $c = &$$n; $c = 5; echo $a, $b;", "55"),
+        (
+            "share-target",
+            "$n = 'c'; $$n = &$b; $c = 5; echo $a, $b;",
+            "55",
+        ),
+        (
+            "share-new",
+            "$n = 'c'; $d = &$$n; echo $c === null ? 'null' : 'set';",
+            "null",
+        ),
+        (
+            "share-element",
+            "$n = 'l'; $c = &$$n['k']; $c = 5; echo $l['k'];",
+            "5",
+        ),
+        (
+            "share-global",
+            "$c = &$GLOBALS['a']; $c = 5; echo $a, $b;",
+            "55",
+        ),
+        (
+            "global-name",
+            "function f($n) { global $$n; $$n = 7; } f('b'); f('made'); echo $a, $made;",
+            "77",
+        ),
+        (
+            "parameter",
+            "function f(&$p) { $p++; } $n = 'a'; f($$n); f(${'c'}); echo $b, $c;",
+            "21",
+        ),
+    ] {
+        let script_text = format!("<?php $a = 1; $b = &$a; {script_line}\n");
+        let run_answer = run_both_modes(test_name, &[("main.php", &script_text)]);
+        assert_eq!(
+            run_answer.output_text, output_text,
+            "{test_name}: {run_answer:?}"
+        );
+        assert_eq!(run_answer.exit_code, Some(0), "{test_name}");
+    }
+}
+
+/// `$this` can't be such a name, and a name with no value or of an array
+/// warns once for each of the two variables `global` links.
+#[test]
+fn refuse_special_names() {
+    for (test_name, script_line) in [
+        ("this-global", "$n = 'this'; global $$n;"),
+        ("this-share", "$n = 'this'; $c = &$$n;"),
+        ("this-target", "$n = 'this'; $$n = &$c;"),
+    ] {
+        let script_text = format!("<?php function f() {{ {script_line} echo 'after'; }} f();");
+        let run_answer = run_both_modes(test_name, &[("main.php", &script_text)]);
+        assert!(
+            run_answer
+                .output_text
+                .contains("Uncaught Error: Cannot re-assign $this")
+                && !run_answer.output_text.contains("after"),
+            "{test_name}: {run_answer:?}"
+        );
+        assert_eq!(run_answer.exit_code, Some(FAILURE_EXIT_CODE), "{test_name}");
+    }
+    let run_answer = run_both_modes(
+        "unset-name",
+        &[(
+            "main.php",
+            "<?php function f() { global $$n; } f(); echo 'end';",
+        )],
+    );
+    let warning_text = "\nWarning: Undefined variable $n in ROOT/main.php on line 1\n";
+    assert_eq!(
+        run_answer.output_text,
+        format!("{warning_text}{warning_text}end")
+    );
+}
+
+/// Once a call is over, only the array has the reference of the element it
+/// was given: a copy of the array has its own value.
+#[test]
+fn end_shared_elements() {
+    for (test_name, call_text) in [
+        ("known-call", "bump($list[0]);"),
+        ("found-call", "$n = $g; $n($list[0]);"),
+        ("named-call", "$n = $g; $n(p: $list[0]);"),
+        ("spread-call", "bump(...$list);"),
+        ("found-spread", "$n = $g; $n(...$list);"),
+    ] {
+        let script_text = format!(
+            "<?php function bump(&$p) {{ $p++; }}\n\
+             function f($g) {{ $list = [1]; {call_text} $copy = $list; $list[0] = 'z'; echo $copy[0]; }}\n\
+             f('bump'); f('bump');"
+        );
+        let run_answer = run_both_modes(test_name, &[("main.php", &script_text)]);
+        assert_eq!(run_answer.output_text, "22", "{test_name}: {run_answer:?}");
+    }
+}
+
+/// PHP names a global variable read through `$GLOBALS` so, whether the
+/// script uses it with `&` or not.
+#[test]
+fn name_missing_globals() {
+    for (test_name, script_line) in [("plain", ""), ("shared", "$b = &$a; unset($a, $b);")] {
+        let script_text = format!("<?php {script_line} echo $GLOBALS['a'];");
+        let run_answer = run_both_modes(test_name, &[("main.php", &script_text)]);
+        assert_eq!(
+            run_answer.output_text,
+            "\nWarning: Undefined global variable $a in ROOT/main.php on line 1\n",
+            "{test_name}"
+        );
     }
 }
 
@@ -216,7 +335,6 @@ fn refuse_unbuilt_parameters() {
         ("direct-shutdown", "register_shutdown_function('f', $a);"),
         ("spread-call", "$l = ['f', $a]; call_user_func(...$l);"),
         ("direct-twice", "call_user_func('call_user_func', 'f', $a);"),
-        ("argument-name", "$n = 'a'; f($$n);"),
         ("argument-eval", "eval('f($a);');"),
         ("argument-path", "$p = 'none.php'; include $p;"),
     ] {

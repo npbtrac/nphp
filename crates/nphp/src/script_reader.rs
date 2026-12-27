@@ -366,6 +366,8 @@ struct ProgramReader {
     /// [`ScriptProgram::links_variables`] and
     /// [`ScriptProgram::static_count`].
     links_variables: bool,
+    /// [`ScriptProgram::shares_names`].
+    shares_names: bool,
     static_count: usize,
     /// Whether an element of a variable found by name is written, in the
     /// array that is in the variable.
@@ -478,6 +480,9 @@ impl ProgramReader {
             makes_closures: self.makes_closures,
             links_variables: self.links_variables,
             linked_global_slots: Vec::new(),
+            shares_names: self.shares_names,
+            sharing_scopes: Vec::new(),
+            links_known_names: false,
             static_count: self.static_count,
             static_start_items: Vec::new(),
             uses_globals: self.uses_globals,
@@ -489,9 +494,23 @@ impl ProgramReader {
                     .collect()
             }),
         };
+        #[cfg(not(nphp_runtime))]
+        let known_functions = script_program
+            .shares_names
+            .then(|| crate::known_functions::KnownFunctions::read_program(&mut script_program));
         share_arguments(&mut script_program)?;
         #[cfg(not(nphp_runtime))]
-        crate::linked_variables::link_variables(&mut script_program);
+        {
+            crate::plain_names::keep_plain_names(&mut script_program);
+            if crate::shared_names::has_worked_names(&mut script_program) {
+                // A call may give a variable by its name to `&$name`.
+                let known_functions = known_functions.unwrap_or_else(|| {
+                    crate::known_functions::KnownFunctions::read_program(&mut script_program)
+                });
+                crate::shared_names::find_sharing_scopes(&mut script_program, &known_functions);
+            }
+            crate::linked_variables::link_variables(&mut script_program);
+        }
         if script_program.uses_globals {
             settle_global_names(&mut script_program);
         }
@@ -1505,17 +1524,23 @@ impl<'reader> FileParser<'reader> {
             let name_token = self.peek_token();
             let line_number = name_token.line_number;
             let variable_name = match &name_token.token_kind {
-                TokenKind::VariableName(variable_name) => variable_name,
+                TokenKind::VariableName(variable_name) => variable_name.to_string(),
                 TokenKind::PunctuationMark(mark!("$")) => {
-                    return Err(self.create_error(
-                        ErrorKind::NotSupported,
-                        "global with a name that is worked out".to_string(),
-                        line_number,
-                    ));
+                    match self.parse_global_name(line_number, statement_list)? {
+                        Some(variable_name) => variable_name,
+                        None if !self.is_mark_next(mark!(",")) => return self.expect_list_end(),
+                        None => {
+                            self.skip_token();
+                            continue;
+                        }
+                    }
                 }
                 _ => return Err(self.create_unexpected_error(name_token, "a variable")),
             };
-            self.skip_token();
+            if matches!(name_token.token_kind, TokenKind::VariableName(_)) {
+                self.skip_token();
+            }
+            let variable_name = &variable_name[..];
             self.check_linked_name(variable_name, "global")?;
             // PHP makes a variable of that name, which nothing can read.
             if variable_name != "GLOBALS" {
@@ -1538,6 +1563,43 @@ impl<'reader> FileParser<'reader> {
             }
             self.skip_token();
         }
+    }
+
+    /// `$$name` or `${<name>}` after `global`: the name when it is written
+    /// in the script (`${'name'}`), else the statement that links the
+    /// variables that have it.
+    #[cfg(not(nphp_runtime))]
+    fn parse_global_name(
+        &mut self,
+        line_number: u32,
+        statement_list: &mut Vec<ScriptStatement>,
+    ) -> Result<Option<String>, ScriptError> {
+        let name_value = match self.parse_primary()? {
+            ScriptExpression::VariableByName { name_value, .. } => name_value,
+            ScriptExpression::VariableRead { variable_slot, .. } => {
+                let scope_names = &self.program_reader.find_scope().variable_names;
+                return Ok(scope_names.find_name(variable_slot).map(String::from));
+            }
+            _ => {
+                return Err(self.create_error(
+                    ErrorKind::SyntaxMistake,
+                    "unexpected value, expecting a variable".to_string(),
+                    line_number,
+                ));
+            }
+        };
+        self.note_reference(line_number);
+        self.program_reader.mark_any_variable();
+        self.program_reader.scope_items[0].finds_variables_by_name = true;
+        self.program_reader.uses_globals = true;
+        self.program_reader.shares_names = true;
+        statement_list.push(ScriptStatement::EvaluateExpression(
+            ScriptExpression::LinkNames {
+                name_value,
+                line_number,
+            },
+        ));
+        Ok(None)
     }
 
     /// After `static`: `$name = <value>, $other;`, as one statement each.
@@ -2341,9 +2403,10 @@ impl<'reader> FileParser<'reader> {
             .get_or_insert(reference_place);
     }
 
-    /// Refuses a reference to a variable found by its name.
+    /// Notes a reference of a variable found by its name, which code that
+    /// arrives while the script runs can't have yet.
     fn check_shared_target(
-        &self,
+        &mut self,
         shared_target: AssignTarget,
         mark_line: u32,
     ) -> Result<AssignTarget, ScriptError> {
@@ -2352,6 +2415,10 @@ impl<'reader> FileParser<'reader> {
             _ => &shared_target,
         };
         if matches!(base_target, AssignTarget::VariableSlot(_)) {
+            return Ok(shared_target);
+        }
+        if cfg!(not(nphp_runtime)) {
+            self.program_reader.shares_names = true;
             return Ok(shared_target);
         }
         Err(self.create_error(

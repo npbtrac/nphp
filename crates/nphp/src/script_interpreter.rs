@@ -154,8 +154,9 @@ use direct_calls::{MOST_OPERANDS, NumberPlace, NumberRoutine, PackedOperand};
 use number_steps::{NumberProgramList, WholeCastPlace, mark_number_loops, run_number_steps};
 #[cfg(not(nphp_runtime))]
 use quick_shared::{
-    change_shared_number, compute_shared_numbers, join_shared_changes, read_shared_number,
-    take_shared_element, turn_plain_walk, write_shared_number,
+    LinkCheck, change_shared_number, compute_shared_numbers, compute_whole_number,
+    join_shared_changes, read_shared_number, replace_shared_number, take_shared_element,
+    turn_plain_walk, write_shared_number,
 };
 
 /// Why a run stopped early.
@@ -1003,6 +1004,12 @@ fn prepare_bytecode(
                     variable_count,
                 );
                 add_known_compares(&mut run_instruction_items, &bytecode_program.constant_items);
+                #[cfg(not(nphp_runtime))]
+                add_text_choices(
+                    &mut run_instruction_items,
+                    &bytecode_program.constant_items,
+                    &joined_range,
+                );
                 list_whole_casts(
                     &mut whole_cast_places,
                     block_index,
@@ -1074,6 +1081,12 @@ fn number_named_places(
             RunInstruction::ReadByName { place_index, .. }
             | RunInstruction::WriteByName { place_index, .. }
             | RunInstruction::ReadByJoinedName { place_index, .. } => {
+                *place_index = named_place_count as u32;
+                named_place_count += 1;
+            }
+            #[cfg(not(nphp_runtime))]
+            RunInstruction::LinkByName { place_index, .. }
+            | RunInstruction::ChangeNamed { place_index, .. } => {
                 *place_index = named_place_count as u32;
                 named_place_count += 1;
             }
@@ -1615,6 +1628,13 @@ impl SharedWorld {
             .map(|(handler_value, ..)| handler_value.clone().give_value())
     }
 
+    /// Whether `set_error_handler` was called more often than
+    /// `restore_error_handler`.
+    #[cfg(not(nphp_runtime))]
+    pub(crate) fn has_set_handler(&self) -> bool {
+        !self.handler_store.handler_stack.is_empty()
+    }
+
     /// The levels the handler of the moment takes; none for no handler.
     #[cfg(not(nphp_runtime))]
     pub(crate) fn read_handler_levels(&self) -> Option<i64> {
@@ -1638,6 +1658,8 @@ impl SharedWorld {
         if !crate::script_memory::reserve_memory(crate::script_memory::HANDLER_ENTRY_SIZE) {
             return None;
         }
+        // A loop that looks for one looks again.
+        crate::reference_blocks::note_link();
         let old_handler = self.read_error_handler();
         let handler_store = &mut self.handler_store;
         handler_store.handler_stack.push((
@@ -2950,6 +2972,22 @@ impl PlaceKey {
         })
     }
 
+    /// The place that may be this name's, chosen with no jump: where a
+    /// name that changes with every turn is can't be guessed.
+    #[inline(always)]
+    fn choose_entry(&self, place_items: &[NamedPlace; NAMED_PLACE_COUNT]) -> usize {
+        place_items
+            .iter()
+            .enumerate()
+            .fold(0, |chosen_index, (place_index, named_place)| {
+                let is_same = (named_place.place_key.name_head ^ self.name_head)
+                    | (named_place.place_key.name_tail ^ self.name_tail)
+                    == 0;
+                core::hint::select_unpredictable(is_same, place_index, chosen_index)
+            })
+            % NAMED_PLACE_COUNT
+    }
+
     /// The key of the number on the right of a joined name.
     #[inline(always)]
     fn create_number_key(right_number: i64) -> PlaceKey {
@@ -3134,14 +3172,24 @@ impl ConstantPlaceList {
 /// place a search would find; in about 200 bytes a step.
 #[derive(Clone, Copy)]
 struct NamedPlaceList {
-    place_items: [Option<NamedPlace>; NAMED_PLACE_COUNT],
+    place_items: [NamedPlace; NAMED_PLACE_COUNT],
     next_index: usize,
 }
 
 impl Default for NamedPlaceList {
     fn default() -> NamedPlaceList {
         NamedPlaceList {
-            place_items: [None; NAMED_PLACE_COUNT],
+            place_items: [NamedPlace {
+                // No name's.
+                place_key: PlaceKey {
+                    name_head: 0,
+                    name_tail: 0,
+                    name_length: 0,
+                },
+                named_shape: 0,
+                call_depth: 0,
+                variable_place: VariablePlace::FrameSlot(0),
+            }; NAMED_PLACE_COUNT],
             next_index: 0,
         }
     }
@@ -3157,12 +3205,15 @@ impl NamedPlaceList {
         named_shape: u64,
         call_depth: u32,
     ) -> Option<VariablePlace> {
-        self.place_items.iter().flatten().find_map(|named_place| {
-            (named_place.place_key == place_key
+        let is_kept = |named_place: &&NamedPlace| {
+            named_place.place_key == place_key
                 && named_place.named_shape == named_shape
-                && named_place.call_depth == call_depth)
-                .then_some(named_place.variable_place)
-        })
+                && named_place.call_depth == call_depth
+        };
+        Some(&self.place_items[place_key.choose_entry(&self.place_items)])
+            .filter(is_kept)
+            .or_else(|| self.place_items.iter().find(is_kept))
+            .map(|named_place| named_place.variable_place)
     }
 
     /// Keeps a place found, in place of the oldest when the list is full.
@@ -3174,13 +3225,22 @@ impl NamedPlaceList {
         call_depth: u32,
         variable_place: VariablePlace,
     ) {
-        self.place_items[self.next_index] = Some(NamedPlace {
+        // Its own old place first: a name is in one place only.
+        let place_index = self
+            .place_items
+            .iter()
+            .position(|named_place| named_place.place_key == place_key)
+            .unwrap_or_else(|| {
+                let next_index = self.next_index;
+                self.next_index = (next_index + 1) % NAMED_PLACE_COUNT;
+                next_index
+            });
+        self.place_items[place_index] = NamedPlace {
             place_key,
             named_shape,
             call_depth,
             variable_place,
-        });
-        self.next_index = (self.next_index + 1) % NAMED_PLACE_COUNT;
+        };
     }
 }
 
@@ -3783,6 +3843,41 @@ enum RunInstruction {
         /// Its [`NamedPlaceList`] ([`number_named_places`]).
         place_index: u32,
     },
+    /// [`CodeInstruction::LinkByName`].
+    #[cfg(not(nphp_runtime))]
+    LinkByName {
+        linked_slot: u32,
+        name_operand: ValueOperand,
+        frame_index: u32,
+        /// Its [`NamedPlaceList`] ([`number_named_places`]).
+        place_index: u32,
+        is_stored: bool,
+        checked_slot: u32,
+        own_frame: u32,
+        /// What the step after it is ([`join_shared_changes`]).
+        next_check: LinkCheck,
+    },
+    /// `$$name <operator>= $right` through a reference that ends right
+    /// after (`global $$name; $$name += $right;` and `add($$name, $right)`
+    /// where the function is copied), in place of its
+    /// [`RunInstruction::LinkByName`] ([`join_named_changes`]): a whole
+    /// number the name's own place holds in a reference is changed there,
+    /// with no use counted. The steps after it stay, for any other.
+    #[cfg(not(nphp_runtime))]
+    ChangeNamed {
+        arithmetic_operator: ArithmeticOperator,
+        linked_slot: u32,
+        name_slot: u32,
+        frame_index: u32,
+        /// Its [`NamedPlaceList`] ([`number_named_places`]).
+        place_index: u32,
+        checked_slot: u32,
+        own_frame: u32,
+        /// [`NO_RESULT_SLOT`] for a number written in the script.
+        right_slot: u32,
+        after_index: u32,
+        right_number: i64,
+    },
     /// `target = $left + $right`.
     AddSlots {
         target_slot: u32,
@@ -4145,6 +4240,19 @@ enum RunInstruction {
         constant_index: u32,
         next_index: u32,
     },
+    /// `target = condition ? 'one' : 'other'` with two strings written in
+    /// the script: the string is chosen with no jump, which the processor
+    /// could not guess when the condition changes from turn to turn. The
+    /// steps it joins stay after it, for the conditions [`choose_text`]
+    /// doesn't know.
+    #[cfg(not(nphp_runtime))]
+    ChooseText {
+        condition_slot: u32,
+        target_slot: u32,
+        true_constant: u32,
+        false_constant: u32,
+        after_index: u32,
+    },
     /// Two steps in a row that each add a whole number to a variable
     /// (`$a++; $b--;`, `$a += 2; $b++;`): both at once on numbers. The
     /// second stays after it, for other values.
@@ -4356,6 +4464,16 @@ enum RunInstruction {
         target_slot: u32,
         left_slot: u32,
         right_slot: u32,
+    },
+    /// [`CodeInstruction::JumpIfShared`].
+    #[cfg(not(nphp_runtime))]
+    JumpIfShared {
+        starts_loop: bool,
+        looks_for_handler: bool,
+        first_slot: u32,
+        slot_bits: u64,
+        count_slot: u32,
+        target_index: u32,
     },
     /// [`CodeInstruction::JumpIfPresent`] (`??`).
     JumpIfPresent {
@@ -8803,6 +8921,25 @@ impl<'run> ScriptInterpreter<'run> {
                     }
                     go_to!(present_index)
                 }
+                #[cfg(not(nphp_runtime))]
+                RunInstruction::ChooseText {
+                    condition_slot,
+                    target_slot,
+                    true_constant,
+                    false_constant,
+                    after_index,
+                } => {
+                    if choose_text(
+                        &mut self.slot_cells,
+                        self.constant_values,
+                        (condition_slot, target_slot),
+                        [false_constant, true_constant],
+                    ) {
+                        go_to!(after_index)
+                    }
+                    // The jump as it is; one of the copies runs next.
+                    go_to_found!(self.run_first_step(block_index, find_next_index!()))
+                }
                 RunInstruction::CopyIfTrue {
                     condition_slot,
                     target_slot,
@@ -9192,6 +9329,36 @@ impl<'run> ScriptInterpreter<'run> {
                     };
                     self.copy_constant(target_slot, constant_index);
                     go_to!(end_index)
+                }
+                #[cfg(not(nphp_runtime))]
+                RunInstruction::JumpIfShared {
+                    starts_loop,
+                    looks_for_handler,
+                    first_slot,
+                    slot_bits,
+                    count_slot,
+                    target_index,
+                } => {
+                    let link_count = crate::reference_blocks::count_links();
+                    let known_count = match self.slot_cells.get(count_slot as usize) {
+                        Some(&ScriptValue::IntegerNumber(known_count)) if !starts_loop => {
+                            Some(known_count)
+                        }
+                        _ => None,
+                    };
+                    if known_count == Some(link_count) {
+                        go_next!()
+                    }
+                    // A handler that is set changes the count too.
+                    if quick_shared::has_shared_slot(&mut self.slot_cells, first_slot, slot_bits)
+                        || looks_for_handler && self.shared_world.borrow().has_set_handler()
+                    {
+                        go_to!(target_index)
+                    }
+                    if count_slot != NO_RESULT_SLOT {
+                        self.write_integer(count_slot, link_count);
+                    }
+                    go_next!()
                 }
                 RunInstruction::JumpIfPresent {
                     checked_slot,
@@ -9910,7 +10077,7 @@ impl<'run> ScriptInterpreter<'run> {
                     after_index,
                 } => {
                     if change_shared_number(
-                        &self.slot_cells,
+                        &mut self.slot_cells,
                         arithmetic_operator,
                         [shared_slot, right_slot],
                         right_number,
@@ -9929,19 +10096,107 @@ impl<'run> ScriptInterpreter<'run> {
                 RunInstruction::GeneralStep(CodeInstruction::ReadShared {
                     target_slot,
                     variable_slot,
-                    ..
-                }) if let Some(shared_number) =
-                    read_shared_number(&self.slot_cells, variable_slot) =>
-                {
-                    self.write_integer(target_slot, shared_number);
-                    go_next!()
+                    frame_index,
+                    is_quiet,
+                    is_taken,
+                }) => {
+                    if let Some(shared_number) = read_shared_number(&self.slot_cells, variable_slot)
+                    {
+                        self.write_integer(target_slot, shared_number);
+                        go_next!()
+                    }
+                    self.read_shared(
+                        target_slot,
+                        (variable_slot, frame_index),
+                        (is_quiet, is_taken),
+                    )
                 }
                 #[cfg(not(nphp_runtime))]
                 RunInstruction::GeneralStep(CodeInstruction::WriteShared {
                     variable_slot,
-                    source_operand: ValueOperand::SlotValue(source_slot),
-                }) if write_shared_number(&self.slot_cells, variable_slot, source_slot) => {
-                    go_next!()
+                    source_operand,
+                }) => {
+                    if let ValueOperand::SlotValue(source_slot) = source_operand
+                        && write_shared_number(&mut self.slot_cells, variable_slot, source_slot)
+                    {
+                        go_next!()
+                    }
+                    self.write_shared(variable_slot, source_operand)
+                }
+                #[cfg(not(nphp_runtime))]
+                RunInstruction::LinkByName {
+                    linked_slot,
+                    name_operand,
+                    frame_index,
+                    place_index,
+                    is_stored,
+                    checked_slot,
+                    own_frame,
+                    next_check,
+                } => {
+                    let checked_name = [checked_slot, own_frame];
+                    if let ValueOperand::SlotValue(name_slot) = name_operand
+                        && self
+                            .link_named_quickly(
+                                (linked_slot, is_stored),
+                                [name_slot, frame_index, place_index],
+                                checked_name,
+                            )
+                            .is_some()
+                    {
+                        let skips_check = match next_check {
+                            LinkCheck::OtherStep => false,
+                            LinkCheck::JumpIfOther => true,
+                        };
+                        if skips_check {
+                            let next_index = find_next_index!();
+                            go_to!(next_index + 1)
+                        }
+                        go_next!()
+                    }
+                    self.link_by_name(
+                        (linked_slot, is_stored),
+                        (name_operand, frame_index),
+                        checked_name,
+                    )
+                }
+                #[cfg(not(nphp_runtime))]
+                RunInstruction::ChangeNamed {
+                    arithmetic_operator,
+                    linked_slot,
+                    name_slot,
+                    frame_index,
+                    place_index,
+                    checked_slot,
+                    own_frame,
+                    right_slot,
+                    after_index,
+                    right_number,
+                } => {
+                    if self.change_named_quickly(
+                        arithmetic_operator,
+                        [linked_slot, name_slot, frame_index, place_index],
+                        (right_slot, right_number),
+                    ) {
+                        go_to!(after_index)
+                    }
+                    // The link as it is, then the steps after it.
+                    let checked_name = [checked_slot, own_frame];
+                    if self
+                        .link_named_quickly(
+                            (linked_slot, false),
+                            [name_slot, frame_index, place_index],
+                            checked_name,
+                        )
+                        .is_some()
+                    {
+                        go_next!()
+                    }
+                    self.link_by_name(
+                        (linked_slot, false),
+                        (ValueOperand::SlotValue(name_slot), frame_index),
+                        checked_name,
+                    )
                 }
                 RunInstruction::ItemStep(code_instruction) => {
                     let next_index = find_next_index!();
@@ -10901,6 +11156,21 @@ impl<'run> ScriptInterpreter<'run> {
                     ))
                 }
             }
+            #[cfg(not(nphp_runtime))]
+            CodeInstruction::JumpIfShared {
+                looks_for_handler,
+                first_slot,
+                slot_bits,
+                target_index,
+                ..
+            } => {
+                if quick_shared::has_shared_slot(&mut self.slot_cells, first_slot, slot_bits)
+                    || looks_for_handler && self.shared_world.borrow().has_set_handler()
+                {
+                    *instruction_index = target_index as usize;
+                }
+                Ok(())
+            }
             CodeInstruction::JumpIfPresent {
                 checked_slot,
                 jump_when,
@@ -11532,7 +11802,9 @@ impl<'run> ScriptInterpreter<'run> {
                 Ok(())
             }
             #[cfg(nphp_runtime)]
-            CodeInstruction::FillGlobal { .. } | CodeInstruction::ShareGlobal { .. } => Ok(()),
+            CodeInstruction::FillGlobal { .. }
+            | CodeInstruction::ShareGlobal { .. }
+            | CodeInstruction::LinkByName { .. } => Ok(()),
             #[cfg(not(nphp_runtime))]
             CodeInstruction::FillGlobal { global_slot } => {
                 let global_cell = &mut self.find_script_cells()[global_slot as usize];
@@ -11545,6 +11817,7 @@ impl<'run> ScriptInterpreter<'run> {
             | CodeInstruction::WriteShared { .. }
             | CodeInstruction::ShareSlot { .. }
             | CodeInstruction::ShareGlobal { .. }
+            | CodeInstruction::LinkByName { .. }
             | CodeInstruction::ShareSpread { .. }
             | CodeInstruction::BindResult { .. }
             | CodeInstruction::StartSharedWalk { .. }
@@ -12262,7 +12535,7 @@ impl<'run> ScriptInterpreter<'run> {
                 else {
                     return false;
                 };
-                named_value.write_over(source_value);
+                named_value.see_through_mut().write_over(source_value);
             }
         }
         true
@@ -12688,6 +12961,236 @@ impl<'run> ScriptInterpreter<'run> {
         Ok(())
     }
 
+    /// [`RunInstruction::ChangeNamed`]: `false`, with nothing done, for a
+    /// name this step did not find before and for any value but a whole
+    /// number in a reference. The slots are the link's, which has no value,
+    /// the name's, the frame's layout and the step's [`NamedPlaceList`].
+    #[cfg(not(nphp_runtime))]
+    #[inline(never)]
+    fn change_named_quickly(
+        &mut self,
+        arithmetic_operator: ArithmeticOperator,
+        [linked_slot, name_slot, frame_index, place_index]: [u32; 4],
+        (right_slot, right_number): (u32, i64),
+    ) -> bool {
+        let right_number = if right_slot == NO_RESULT_SLOT {
+            right_number
+        } else {
+            match read_shared_number(&self.slot_cells, right_slot) {
+                Some(right_number) => right_number,
+                None => return false,
+            }
+        };
+        let (ScriptValue::NoValue, ScriptValue::TextString(name_text)) = (
+            &self.slot_cells[linked_slot as usize],
+            self.slot_cells[name_slot as usize].see_through(),
+        ) else {
+            return false;
+        };
+        let Some(variable_place) = PlaceKey::create_key(name_text.find_bytes())
+            .and_then(|place_key| self.find_kept_place(place_index, place_key))
+        else {
+            return false;
+        };
+        let variable_cell = match (variable_place, frame_index) {
+            (VariablePlace::FrameSlot(global_slot), GLOBAL_FRAME) => {
+                &self.find_script_cells()[global_slot as usize]
+            }
+            (VariablePlace::FrameSlot(variable_slot), _) => {
+                &self.slot_cells[variable_slot as usize]
+            }
+            (VariablePlace::NamedItem(_), _) => return false,
+        };
+        match variable_cell {
+            ScriptValue::SharedValue(shared_value) => {
+                replace_shared_number(shared_value, |left_number| {
+                    compute_whole_number(arithmetic_operator, left_number, right_number)
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// [`CodeInstruction::LinkByName`] the quick way, of a variable that is
+    /// there, by a name that is a string: `None`, with nothing done, for
+    /// the long way. The slots are the name's, the frame's layout and the
+    /// step's [`NamedPlaceList`].
+    #[cfg(not(nphp_runtime))]
+    #[inline(never)]
+    fn link_named_quickly(
+        &mut self,
+        (linked_slot, is_stored): (u32, bool),
+        [name_slot, frame_index, place_index]: [u32; 3],
+        [checked_slot, own_frame]: [u32; 2],
+    ) -> Option<()> {
+        let ScriptValue::TextString(name_text) = self.slot_cells[name_slot as usize].see_through()
+        else {
+            return None;
+        };
+        // The string stays while its bytes are looked for: nothing here
+        // changes the slot it is in before the variable is found.
+        let place_key = PlaceKey::create_key(name_text.find_bytes());
+        let kept_place =
+            place_key.and_then(|place_key| self.find_kept_place(place_index, place_key));
+        let variable_place = match kept_place {
+            Some(variable_place) => variable_place,
+            None => {
+                let name_bytes = name_text.find_bytes();
+                if checked_slot != NO_RESULT_SLOT && !self.is_plain_name(name_bytes, own_frame) {
+                    return None;
+                }
+                let found_place = match frame_index {
+                    GLOBAL_FRAME => self
+                        .find_global_slot(name_bytes)
+                        .map(|global_slot| VariablePlace::FrameSlot(global_slot as u32)),
+                    _ if name_bytes == b"this" => None,
+                    _ => self.find_variable_place(name_bytes, frame_index),
+                };
+                let variable_place = found_place?;
+                if let Some(place_key) = place_key {
+                    self.keep_place(place_index, place_key, variable_place);
+                }
+                variable_place
+            }
+        };
+        let stored_value = is_stored.then(|| self.take_slot(linked_slot));
+        let variable_cell = match (variable_place, frame_index) {
+            (VariablePlace::FrameSlot(global_slot), GLOBAL_FRAME) => {
+                Some(&mut self.find_script_cells()[global_slot as usize])
+            }
+            (VariablePlace::FrameSlot(variable_slot), _) => {
+                Some(&mut self.slot_cells[variable_slot as usize])
+            }
+            (VariablePlace::NamedItem(item_index), _) => self
+                .named_scope_items
+                .last_mut()
+                .and_then(|named_scope| named_scope.variable_map.get_at_mut(item_index as usize)),
+        };
+        let Some(variable_cell) = variable_cell else {
+            unreachable!("the variable was found just above");
+        };
+        match stored_value {
+            Some(stored_value @ ScriptValue::SharedValue(_)) => {
+                *variable_cell = stored_value;
+                crate::reference_blocks::note_link();
+            }
+            Some(stored_value) => *variable_cell.see_through_mut() = stored_value,
+            None => {
+                // With no memory for the reference the long way fails.
+                let shared_value = match variable_cell {
+                    ScriptValue::SharedValue(shared_value) => {
+                        ScriptValue::SharedValue(shared_value.share_quickly())
+                    }
+                    variable_cell => shared_steps::share_cell(variable_cell).ok()?,
+                };
+                self.slot_cells[linked_slot as usize] = shared_value;
+                if let Some(checked_cell) = self.slot_cells.get_mut(checked_slot as usize) {
+                    *checked_cell = ScriptValue::BooleanValue(true);
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// Whether a name is that of no variable of the frame that runs, whose
+    /// layout is `own_frame`, and of none PHP doesn't let a script link.
+    #[cfg(not(nphp_runtime))]
+    fn is_plain_name(&self, name_bytes: &[u8], own_frame: u32) -> bool {
+        check_special_name(name_bytes, true).is_ok()
+            && self
+                .find_frame_names(own_frame)
+                .find_slot_by_bytes(name_bytes)
+                .is_none()
+    }
+
+    /// [`CodeInstruction::LinkByName`].
+    #[cfg(not(nphp_runtime))]
+    #[inline(never)]
+    fn link_by_name(
+        &mut self,
+        (linked_slot, is_stored): (u32, bool),
+        (name_operand, frame_index): (ValueOperand, u32),
+        [checked_slot, own_frame]: [u32; 2],
+    ) -> Result<(), InstructionFailure> {
+        if checked_slot != NO_RESULT_SLOT {
+            let is_plain = match self.view_link_name(name_operand) {
+                Some(ValueView::TextBytes(name_bytes)) => self.is_plain_name(name_bytes, own_frame),
+                _ => false,
+            };
+            self.write_slot(checked_slot, ScriptValue::BooleanValue(is_plain));
+            if !is_plain {
+                return Ok(());
+            }
+        }
+        let Some(name_view) = self.view_link_name(name_operand) else {
+            return Err(InstructionFailure::UnsetOperand(0));
+        };
+        let copied_name = find_name_bytes(name_view, &self.notice_list);
+        let name_bytes = copied_name.view_bytes();
+        check_special_name(name_bytes, true).map_err(describe_name_failure)?;
+        if self.find_variable_cell(name_bytes, frame_index).is_none() {
+            match frame_index {
+                GLOBAL_FRAME => self.write_global_value(name_bytes, ScriptValue::NullValue)?,
+                _ => self.write_named_value(name_bytes, frame_index, ScriptValue::NullValue)?,
+            }
+        }
+        let stored_value = is_stored.then(|| self.take_slot(linked_slot));
+        let Some(variable_cell) = self.find_variable_cell(name_bytes, frame_index) else {
+            return Ok(());
+        };
+        match stored_value {
+            // What a call gave that is no reference is only a value.
+            Some(stored_value @ ScriptValue::SharedValue(_)) => {
+                *variable_cell = stored_value;
+                crate::reference_blocks::note_link();
+            }
+            Some(stored_value) => *variable_cell.see_through_mut() = stored_value,
+            None => {
+                let shared_value = shared_steps::share_cell(variable_cell)?;
+                self.slot_cells[linked_slot as usize] = shared_value;
+            }
+        }
+        self.check_notices()
+    }
+
+    /// The value of a name, which may be a variable's that is a reference.
+    #[cfg(not(nphp_runtime))]
+    fn view_link_name(&self, name_operand: ValueOperand) -> Option<ValueView<'_>> {
+        match name_operand {
+            ValueOperand::SlotValue(name_slot) => {
+                view_value(self.slot_cells[name_slot as usize].see_through())
+            }
+            _ => self.view_operand(name_operand),
+        }
+    }
+
+    /// The variable named `name_bytes` of the frame that runs, or of the
+    /// script's own; `None` when there is none of that name yet.
+    #[cfg(not(nphp_runtime))]
+    fn find_variable_cell(
+        &mut self,
+        name_bytes: &[u8],
+        frame_index: u32,
+    ) -> Option<&mut ScriptValue> {
+        if frame_index == GLOBAL_FRAME {
+            return match self.find_global_place(name_bytes) {
+                GlobalPlace::FoundCell(global_cell) => Some(global_cell),
+                _ => None,
+            };
+        }
+        if let Some(variable_slot) = self
+            .find_frame_names(frame_index)
+            .find_slot_by_bytes(name_bytes)
+        {
+            return Some(&mut self.slot_cells[variable_slot as usize]);
+        }
+        let call_depth = self.call_depth;
+        self.named_scope_items
+            .last_mut()
+            .filter(|named_scope| named_scope.call_depth == call_depth)
+            .and_then(|named_scope| named_scope.variable_map.get_mut(name_bytes))
+    }
+
     /// Gives a variable of the frame a value, or its reference, when it has
     /// one.
     #[inline(always)]
@@ -12733,7 +13236,7 @@ impl<'run> ScriptInterpreter<'run> {
             .variable_map;
         // A variable made before keeps its name: no memory is taken for it.
         if let Some(named_value) = variable_map.get_mut_by_key(name_bytes, name_key) {
-            named_value.write_over(source_value);
+            named_value.see_through_mut().write_over(source_value);
             return Ok(());
         }
         if variable_map.count_items() >= MAX_NAMED_VARIABLES {
@@ -20158,6 +20661,31 @@ fn copy_constant_into(
     target_cell.put_copy(copied_value);
 }
 
+/// [`RunInstruction::ChooseText`]: `false`, with nothing done, for a
+/// condition the steps after it test.
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn choose_text(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    (condition_slot, target_slot): (u32, u32),
+    constant_indexes: [u32; 2],
+) -> bool {
+    let is_true = match slot_cells[condition_slot as usize] {
+        ScriptValue::IntegerNumber(condition_number) => condition_number != 0,
+        ScriptValue::BooleanValue(is_true) => is_true,
+        ScriptValue::NullValue => false,
+        ScriptValue::TextString(ref text_value) => !matches!(text_value.find_bytes(), b"" | b"0"),
+        ScriptValue::ArrayItems(ref array_value) => array_value.find_view().count_elements() != 0,
+        _ => return false,
+    };
+    let constant_index =
+        core::hint::select_unpredictable(is_true, constant_indexes[1], constant_indexes[0]);
+    let chosen_text = &constant_values[constant_index as usize];
+    slot_cells[target_slot as usize].put_copy(chosen_text);
+    true
+}
+
 /// [`CodeInstruction::UnsetSlot`].
 #[inline(always)]
 fn unset_slot_value(slot_cell: &mut ScriptValue, keeps_room: bool) {
@@ -21129,6 +21657,63 @@ fn add_known_compares(
                 } else {
                     copy_index as u32 + 2
                 },
+            };
+        }
+    }
+}
+
+/// The steps of `$name = condition ? 'one' : 'other'`, joined in one
+/// ([`RunInstruction::ChooseText`]).
+#[cfg(not(nphp_runtime))]
+fn add_text_choices(
+    run_instruction_items: &mut [RunInstruction],
+    constant_items: &[ScriptConstant],
+    joined_range: &Range<usize>,
+) {
+    let is_text = |constant_index: u32| {
+        matches!(
+            constant_items.get(constant_index as usize),
+            Some(ScriptConstant::TextBytes(_))
+        )
+    };
+    for jump_index in joined_range.clone() {
+        if let [
+            RunInstruction::JumpIfSlot {
+                condition_slot,
+                jump_when,
+                target_index,
+            },
+            RunInstruction::CopyConstant {
+                target_slot,
+                constant_index: next_constant,
+            },
+            RunInstruction::JumpAlways {
+                target_index: after_index,
+            },
+            RunInstruction::CopyConstant {
+                target_slot: other_slot,
+                constant_index: other_constant,
+            },
+            ..,
+        ] = run_instruction_items[jump_index..]
+            && target_index as usize == jump_index + 3
+            && after_index as usize == jump_index + 4
+            && target_slot == other_slot
+            && joined_range.contains(&(jump_index + 3))
+            && is_text(next_constant)
+            && is_text(other_constant)
+        {
+            let (true_constant, false_constant) = if jump_when {
+                (other_constant, next_constant)
+            } else {
+                (next_constant, other_constant)
+            };
+            run_instruction_items[jump_index] = RunInstruction::ChooseText {
+                condition_slot,
+                target_slot,
+                true_constant,
+                false_constant,
+                after_index,
             };
         }
     }
@@ -25493,6 +26078,22 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             target_index,
             turns_numbers: false,
         },
+        #[cfg(not(nphp_runtime))]
+        CodeInstruction::JumpIfShared {
+            starts_loop,
+            looks_for_handler,
+            first_slot,
+            slot_bits,
+            count_slot,
+            target_index,
+        } => RunInstruction::JumpIfShared {
+            starts_loop,
+            looks_for_handler,
+            first_slot,
+            slot_bits,
+            count_slot,
+            target_index,
+        },
         CodeInstruction::JumpIfPresent {
             checked_slot,
             jump_when,
@@ -25566,6 +26167,24 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             source_operand,
             frame_index,
             place_index: 0,
+        },
+        #[cfg(not(nphp_runtime))]
+        CodeInstruction::LinkByName {
+            linked_slot,
+            name_operand,
+            frame_index,
+            is_stored,
+            checked_slot,
+            own_frame,
+        } => RunInstruction::LinkByName {
+            linked_slot,
+            name_operand,
+            frame_index,
+            place_index: 0,
+            is_stored,
+            checked_slot,
+            own_frame,
+            next_check: LinkCheck::OtherStep,
         },
         // The keys of a path stay as they are: the step before reads them.
         CodeInstruction::ReadOffset { .. }

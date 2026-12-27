@@ -6,21 +6,28 @@
 //! always, unlike what [`crate::closure_sources`] finds.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
+use crate::plain_loops::{give_inner_lists, take_inner_lists};
 use crate::program_walk::{
     TreePart, visit_expression_parts, visit_statement_parts, visit_target_parts,
 };
+use crate::scope_names::ScopeNames;
 use crate::script_program::{
     AssignTarget, ScriptConstant, ScriptExpression, ScriptProgram, ScriptStatement,
 };
+use crate::shared_arguments::CALLING_NAMES;
 use crate::value_rules::ScopeUse;
 
 /// How often the program is read at most. When there is more to find then,
 /// nothing is known.
-const MAX_READ_ROUNDS: usize = 6;
+const MAX_READ_ROUNDS: usize = 10;
 
 /// How many levels of an expression are looked at.
 const MAX_VALUE_DEPTH: usize = 16;
+
+/// How many strings a value is known to be one of.
+const MAX_TEXT_ITEMS: usize = 32;
 
 /// Something that holds values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,8 +46,10 @@ enum KnownHolder {
 #[derive(Debug, Clone, Default, PartialEq)]
 struct CalledFunctions {
     function_items: BTreeSet<usize>,
-    /// Whether the value may be a string: its characters are names too.
-    has_text: bool,
+    /// The strings it may be.
+    text_items: BTreeSet<Vec<u8>>,
+    /// Whether it may be a string that isn't there: there are too many.
+    has_other_text: bool,
     /// Whether it may be any function.
     is_any: bool,
 }
@@ -48,7 +57,8 @@ struct CalledFunctions {
 impl CalledFunctions {
     const ANY_FUNCTION: CalledFunctions = CalledFunctions {
         function_items: BTreeSet::new(),
-        has_text: true,
+        text_items: BTreeSet::new(),
+        has_other_text: true,
         is_any: true,
     };
 
@@ -61,10 +71,25 @@ impl CalledFunctions {
             *self = CalledFunctions::ANY_FUNCTION;
             return true;
         }
-        let known_state = (self.function_items.len(), self.has_text);
+        let list_state = |called_functions: &CalledFunctions| {
+            (
+                called_functions.function_items.len(),
+                called_functions.text_items.len(),
+                called_functions.has_other_text,
+            )
+        };
+        let known_state = list_state(self);
         self.function_items.extend(&other_functions.function_items);
-        self.has_text |= other_functions.has_text;
-        (self.function_items.len(), self.has_text) != known_state
+        self.has_other_text |= other_functions.has_other_text;
+        if !self.has_other_text {
+            self.text_items
+                .extend(other_functions.text_items.iter().cloned());
+            self.has_other_text = self.text_items.len() > MAX_TEXT_ITEMS;
+        }
+        if self.has_other_text {
+            self.text_items.clear();
+        }
+        list_state(self) != known_state
     }
 }
 
@@ -79,6 +104,17 @@ pub struct KnownFunctions {
     /// The name of each function, in small letters; none for one without a
     /// body, whose result nothing is known of.
     body_names: Vec<Option<Vec<u8>>>,
+    /// Which parameters of each function are `&$name`: the last answer
+    /// stands for every value past its parameters.
+    shared_places: Vec<Vec<bool>>,
+    /// Whether what the calls give the parameters is followed, for the
+    /// names in them ([`Self::find_named_slots`]); they may have any value
+    /// otherwise.
+    follows_parameters: bool,
+    /// The default value of each parameter that is followed, by function.
+    default_functions: Vec<Vec<CalledFunctions>>,
+    /// The names of the variables of each scope.
+    scope_names: BTreeMap<Option<usize>, Rc<ScopeNames>>,
     has_changed: bool,
     /// Whether nothing is known.
     is_unknown: bool,
@@ -88,7 +124,13 @@ impl KnownFunctions {
     /// Reads the program, whose code is all there is: none arrives while it
     /// runs.
     pub fn read_program(script_program: &mut ScriptProgram) -> KnownFunctions {
-        let mut known_functions = KnownFunctions::default();
+        let mut known_functions = KnownFunctions {
+            follows_parameters: script_program.shares_names,
+            ..KnownFunctions::default()
+        };
+        known_functions
+            .scope_names
+            .insert(None, Rc::clone(&script_program.variable_names));
         // What `global` and `$GLOBALS['name']` name.
         for &global_slot in &script_program.global_slot_items {
             known_functions.open_variable(None, global_slot as usize);
@@ -107,20 +149,60 @@ impl KnownFunctions {
             }
             let function_body = script_function.function_body.as_ref();
             known_functions
+                .shared_places
+                .push(function_body.map_or(Vec::new(), |function_body| {
+                    let parameter_items = function_body.parameter_items.iter();
+                    parameter_items
+                        .map(|function_parameter| function_parameter.is_reference)
+                        .chain([function_body.is_rest_reference])
+                        .collect()
+                }));
+            known_functions
                 .body_names
                 .push(function_body.map(|_| lower_name));
             let Some(function_body) = function_body else {
                 continue;
             };
+            known_functions.scope_names.insert(
+                Some(function_index),
+                Rc::clone(&function_body.variable_names),
+            );
             let captured_slots = function_body
                 .captured_items
                 .iter()
                 .map(|captured_variable| captured_variable.variable_slot);
             let given_count = function_body.parameter_items.len()
                 + usize::from(function_body.rest_line.is_some());
+            // Any closure may be called from anywhere.
+            let follows_values = known_functions.follows_parameters && !script_function.is_unnamed;
             for given_slot in (0..given_count).chain(captured_slots) {
-                known_functions.open_variable(Some(function_index), given_slot);
+                let is_followed = follows_values
+                    && function_body
+                        .parameter_items
+                        .get(given_slot)
+                        .is_some_and(|function_parameter| !function_parameter.is_reference);
+                if !is_followed {
+                    known_functions.open_variable(Some(function_index), given_slot);
+                }
             }
+        }
+        // Once every function has its name.
+        for script_function in &script_program.function_items {
+            let function_body = script_function.function_body.as_ref();
+            let parameter_items =
+                function_body.map_or(&[][..], |function_body| &function_body.parameter_items);
+            let default_items = parameter_items
+                .iter()
+                .map(
+                    |function_parameter| match &function_parameter.default_value {
+                        Some(default_value) => {
+                            known_functions.find_functions(None, default_value, MAX_VALUE_DEPTH)
+                        }
+                        None => CalledFunctions::default(),
+                    },
+                )
+                .collect();
+            known_functions.default_functions.push(default_items);
         }
         for _ in 0..MAX_READ_ROUNDS {
             known_functions.has_changed = false;
@@ -158,24 +240,35 @@ impl KnownFunctions {
         called_functions.is_any || called_functions.function_items.contains(&function_index)
     }
 
+    /// The script's own variables, or those of the scope
+    /// (`is_script_variable`), that a name worked out in the scope may be:
+    /// `None` when that may be any.
+    pub fn find_named_slots(
+        &self,
+        scope_function: Option<usize>,
+        name_value: &ScriptExpression,
+        is_script_variable: bool,
+    ) -> Option<Vec<usize>> {
+        if self.is_unknown {
+            return None;
+        }
+        let name_functions = self.find_functions(scope_function, name_value, MAX_VALUE_DEPTH);
+        self.list_named_slots(
+            scope_function.filter(|_| !is_script_variable),
+            &name_functions,
+        )
+    }
+
+    /// The parts of the statements; what `return` gives, what `foreach`
+    /// walks, and the variables `global` and `static` link.
     fn read_statements(
         &mut self,
         scope_function: Option<usize>,
         statement_list: &mut [ScriptStatement],
     ) {
-        visit_statement_parts(statement_list, &mut |tree_part| {
-            self.read_part(scope_function, tree_part);
-        });
-        self.read_own_statements(scope_function, statement_list);
-    }
-
-    /// What `return` gives, and the variables `global` and `static` link.
-    fn read_own_statements(
-        &mut self,
-        scope_function: Option<usize>,
-        statement_list: &mut [ScriptStatement],
-    ) {
         for script_statement in statement_list {
+            // The elements of what is walked are its variable's values.
+            let mut walked_target = None;
             match script_statement {
                 ScriptStatement::ReturnValue {
                     return_value: Some(return_value),
@@ -193,11 +286,39 @@ impl KnownFunctions {
                 ScriptStatement::LinkVariable(linked_variable) => {
                     self.open_variable(scope_function, linked_variable.variable_slot);
                 }
+                ScriptStatement::WalkArray {
+                    walked_value,
+                    value_target,
+                    ..
+                } => {
+                    if let AssignTarget::VariableSlot(variable_slot) = value_target {
+                        let given_functions =
+                            self.find_functions(scope_function, walked_value, MAX_VALUE_DEPTH);
+                        self.add_functions(
+                            KnownHolder::ScopeVariable(scope_function, *variable_slot),
+                            &given_functions,
+                        );
+                        let no_target = AssignTarget::ElementList {
+                            pattern_items: Vec::new(),
+                        };
+                        walked_target = Some(core::mem::replace(value_target, no_target));
+                    }
+                }
                 _ => {}
             }
-            for body_list in script_statement.list_inner_lists() {
-                self.read_own_statements(scope_function, body_list);
+            let mut inner_lists = take_inner_lists(script_statement);
+            visit_statement_parts(core::slice::from_mut(script_statement), &mut |tree_part| {
+                self.read_part(scope_function, tree_part);
+            });
+            if let ScriptStatement::WalkArray { value_target, .. } = script_statement
+                && let Some(walked_target) = walked_target
+            {
+                *value_target = walked_target;
             }
+            for inner_list in &mut inner_lists {
+                self.read_statements(scope_function, inner_list);
+            }
+            give_inner_lists(script_statement, inner_lists);
         }
     }
 
@@ -219,7 +340,7 @@ impl KnownFunctions {
                     }
                     ScriptExpression::ShareVariable { variable_slot }
                     | ScriptExpression::WalkVariable { variable_slot }
-                    | ScriptExpression::SharedName { variable_slot } => {
+                    | ScriptExpression::SharedName { variable_slot, .. } => {
                         self.open_variable(scope_function, *variable_slot);
                     }
                     ScriptExpression::AssignByName {
@@ -229,14 +350,46 @@ impl KnownFunctions {
                     } => {
                         let given_functions =
                             self.find_functions(scope_function, assigned_value, MAX_VALUE_DEPTH);
-                        if let Some(named_holder) = find_named_holder(scope_function, name_value) {
-                            self.add_functions(named_holder, &given_functions);
+                        self.add_named(scope_function, name_value, &given_functions);
+                    }
+                    // `global $$name;`: both variables of the name.
+                    ScriptExpression::LinkNames { name_value, .. } => {
+                        let name_functions =
+                            self.find_functions(scope_function, name_value, MAX_VALUE_DEPTH);
+                        for named_scope in [scope_function, None] {
+                            match self.list_named_slots(named_scope, &name_functions) {
+                                Some(named_slots) => {
+                                    for named_slot in named_slots {
+                                        self.open_variable(named_scope, named_slot);
+                                    }
+                                }
+                                None => self.open_scope(named_scope),
+                            }
                         }
+                    }
+                    ScriptExpression::FunctionValue { name_value, .. } => {
+                        let called_functions =
+                            self.find_functions(scope_function, name_value, MAX_VALUE_DEPTH);
+                        self.open_parameters(&called_functions);
                     }
                     ScriptExpression::UseScope {
                         scope_use: ScopeUse::ExtractArray,
                         ..
                     } => self.open_scope(scope_function),
+                    // Its call was read before (`shared_arguments.rs`).
+                    ScriptExpression::ShareFound(found_argument) => {
+                        self.open_shared(scope_function, &found_argument.argument_value);
+                    }
+                    ScriptExpression::CallFunction { .. } | ScriptExpression::CallByName { .. } => {
+                        self.read_call(scope_function, script_expression, true);
+                    }
+                    // What such a call gives isn't followed.
+                    ScriptExpression::SpreadCall(_) => {
+                        self.open_parameters(&CalledFunctions::ANY_FUNCTION);
+                    }
+                    ScriptExpression::NamedCall(named_call) => {
+                        self.read_call(scope_function, &named_call.call_expression, false);
+                    }
                     _ => {}
                 }
                 visit_expression_parts(script_expression, &mut |inner_part| {
@@ -250,9 +403,7 @@ impl KnownFunctions {
                         self.open_variable(scope_function, *variable_slot);
                     }
                     AssignTarget::NamedVariable { name_value, .. } => {
-                        if let Some(named_holder) = find_named_holder(scope_function, name_value) {
-                            self.add_functions(named_holder, &CalledFunctions::ANY_FUNCTION);
-                        }
+                        self.add_named(scope_function, name_value, &CalledFunctions::ANY_FUNCTION);
                     }
                     _ => {}
                 }
@@ -261,6 +412,198 @@ impl KnownFunctions {
                 });
             }
         }
+    }
+
+    /// What a call does with its values: a parameter gets each, and what is
+    /// given to a parameter `&$name` may have any value after it.
+    /// `has_places`: each value is for the parameter at its place.
+    fn read_call(
+        &mut self,
+        scope_function: Option<usize>,
+        call_expression: &ScriptExpression,
+        has_places: bool,
+    ) {
+        let argument_items = match call_expression {
+            ScriptExpression::CallFunction { argument_items, .. }
+            | ScriptExpression::CallByName { argument_items, .. } => argument_items,
+            _ => return,
+        };
+        let has_places = has_places
+            && !argument_items.iter().any(|argument_value| {
+                matches!(argument_value, ScriptExpression::SpreadValue { .. })
+            });
+        let called_functions = match call_expression {
+            ScriptExpression::CallFunction { function_index, .. } => {
+                let Some(Some(body_name)) = self.body_names.get(*function_index) else {
+                    return;
+                };
+                let called_functions = self.find_named(body_name);
+                if has_places {
+                    self.give_parameters(scope_function, &called_functions, argument_items);
+                } else {
+                    self.open_parameters(&called_functions);
+                }
+                called_functions
+            }
+            ScriptExpression::CallByName { name_value, .. } => {
+                let called_functions =
+                    self.find_functions(scope_function, name_value, MAX_VALUE_DEPTH);
+                self.open_parameters(&called_functions);
+                // A function of PHP's that calls the one it gets.
+                if called_functions.text_items.iter().any(|name_bytes| {
+                    CALLING_NAMES.iter().any(|calling_name| {
+                        crate::value_rules::is_same_name(name_bytes, calling_name.as_bytes())
+                    })
+                }) {
+                    for argument_value in argument_items {
+                        let given_functions =
+                            self.find_functions(scope_function, argument_value, MAX_VALUE_DEPTH);
+                        self.open_parameters(&given_functions);
+                    }
+                }
+                called_functions
+            }
+            _ => return,
+        };
+        let takes_reference = |shared_places: &Vec<bool>, argument_index: usize| {
+            let shared_place = shared_places.get(argument_index);
+            !has_places && shared_places.contains(&true)
+                || shared_place.or(shared_places.last()) == Some(&true)
+        };
+        for (argument_index, argument_value) in argument_items.iter().enumerate() {
+            let is_shared = if called_functions.is_any {
+                self.shared_places
+                    .iter()
+                    .any(|shared_places| takes_reference(shared_places, argument_index))
+            } else {
+                called_functions.function_items.iter().any(|&called_index| {
+                    takes_reference(&self.shared_places[called_index], argument_index)
+                })
+            };
+            if is_shared {
+                self.open_shared(scope_function, argument_value);
+            }
+        }
+    }
+
+    /// The variable a value is, or is an element of, may have any value.
+    fn open_shared(&mut self, scope_function: Option<usize>, mut shared_value: &ScriptExpression) {
+        while let ScriptExpression::ReadOffset {
+            container_value, ..
+        } = shared_value
+        {
+            shared_value = container_value;
+        }
+        match shared_value {
+            ScriptExpression::VariableRead { variable_slot, .. } => {
+                self.open_variable(scope_function, *variable_slot);
+            }
+            ScriptExpression::VariableByName { name_value, .. } => {
+                self.add_named(scope_function, name_value, &CalledFunctions::ANY_FUNCTION);
+            }
+            _ => {}
+        }
+    }
+
+    /// The values of a direct call, for the parameters at their places; a
+    /// parameter with none has its default one.
+    fn give_parameters(
+        &mut self,
+        scope_function: Option<usize>,
+        called_functions: &CalledFunctions,
+        argument_items: &[ScriptExpression],
+    ) {
+        if !self.follows_parameters {
+            return;
+        }
+        for &called_index in &called_functions.function_items {
+            for parameter_index in 0..self.default_functions[called_index].len() {
+                let given_functions = match argument_items.get(parameter_index) {
+                    Some(argument_value) => {
+                        self.find_functions(scope_function, argument_value, MAX_VALUE_DEPTH)
+                    }
+                    None => self.default_functions[called_index][parameter_index].clone(),
+                };
+                self.add_functions(
+                    KnownHolder::ScopeVariable(Some(called_index), parameter_index),
+                    &given_functions,
+                );
+            }
+        }
+    }
+
+    /// The functions may be called with any values.
+    fn open_parameters(&mut self, called_functions: &CalledFunctions) {
+        if !self.follows_parameters {
+            return;
+        }
+        let opened_items: Vec<usize> = if called_functions.is_any {
+            (0..self.default_functions.len()).collect()
+        } else {
+            called_functions.function_items.iter().copied().collect()
+        };
+        for called_index in opened_items {
+            for parameter_index in 0..self.default_functions[called_index].len() {
+                self.open_variable(Some(called_index), parameter_index);
+            }
+        }
+    }
+
+    /// What a variable found by its name may have: every variable the name
+    /// may be, or any of the scope.
+    fn add_named(
+        &mut self,
+        scope_function: Option<usize>,
+        name_value: &ScriptExpression,
+        given_functions: &CalledFunctions,
+    ) {
+        let (named_scope, inner_name) = match name_value {
+            // It may have any value from the start.
+            ScriptExpression::GlobalName {
+                global_index: Some(_),
+                ..
+            } => return,
+            ScriptExpression::GlobalName { name_value, .. } => (None, &**name_value),
+            _ => (scope_function, name_value),
+        };
+        let name_functions = self.find_functions(scope_function, inner_name, MAX_VALUE_DEPTH);
+        match self.list_named_slots(named_scope, &name_functions) {
+            Some(named_slots) => {
+                for named_slot in named_slots {
+                    self.add_functions(
+                        KnownHolder::ScopeVariable(named_scope, named_slot),
+                        given_functions,
+                    );
+                }
+            }
+            None => self.add_functions(KnownHolder::AnyVariable(named_scope), given_functions),
+        }
+    }
+
+    /// The variables of a scope whose names a value may be, as text;
+    /// `None` when that may be any.
+    fn list_named_slots(
+        &self,
+        named_scope: Option<usize>,
+        name_functions: &CalledFunctions,
+    ) -> Option<Vec<usize>> {
+        if name_functions.is_any || name_functions.has_other_text {
+            return None;
+        }
+        let Some(scope_names) = self.scope_names.get(&named_scope) else {
+            return Some(Vec::new());
+        };
+        Some(
+            scope_names
+                .list_names()
+                .enumerate()
+                .filter(|(_, variable_name)| {
+                    is_number_text(variable_name)
+                        || name_functions.text_items.contains(variable_name.as_bytes())
+                })
+                .map(|(variable_slot, _)| variable_slot)
+                .collect(),
+        )
     }
 
     /// The variable may have any value.
@@ -301,8 +644,15 @@ impl KnownFunctions {
                 .flatten()
                 .copied()
                 .collect(),
-            has_text: false,
-            is_any: false,
+            ..CalledFunctions::default()
+        }
+    }
+
+    /// The functions of this name, and the name.
+    fn find_text(&self, name_bytes: &[u8]) -> CalledFunctions {
+        CalledFunctions {
+            text_items: BTreeSet::from([name_bytes.to_vec()]),
+            ..self.find_named(name_bytes)
         }
     }
 
@@ -338,17 +688,15 @@ impl KnownFunctions {
         match script_expression {
             ScriptExpression::CreateClosure(closure_creation) => CalledFunctions {
                 function_items: BTreeSet::from([closure_creation.function_index]),
-                has_text: false,
-                is_any: false,
+                ..CalledFunctions::default()
             },
-            ScriptExpression::FunctionValue { name_value, .. } => {
-                self.find_functions(scope_function, name_value, depth_left)
-            }
+            ScriptExpression::FunctionValue { name_value, .. } => CalledFunctions {
+                text_items: BTreeSet::new(),
+                has_other_text: false,
+                ..self.find_functions(scope_function, name_value, depth_left)
+            },
             ScriptExpression::ConstantValue(script_constant) => match script_constant {
-                ScriptConstant::TextBytes(name_bytes) => CalledFunctions {
-                    has_text: true,
-                    ..self.find_named(name_bytes)
-                },
+                ScriptConstant::TextBytes(name_bytes) => self.find_text(name_bytes),
                 ScriptConstant::ArrayItems(_) => CalledFunctions::ANY_FUNCTION,
                 ScriptConstant::NullValue
                 | ScriptConstant::BooleanValue(_)
@@ -369,13 +717,21 @@ impl KnownFunctions {
             ScriptExpression::ReadOffset {
                 container_value, ..
             } => {
-                let held_functions =
+                let mut held_functions =
                     self.find_functions(scope_function, container_value, depth_left);
-                if held_functions.has_text {
-                    CalledFunctions::ANY_FUNCTION
-                } else {
-                    held_functions
+                if held_functions.has_other_text {
+                    return CalledFunctions::ANY_FUNCTION;
                 }
+                let character_items: BTreeSet<u8> = held_functions
+                    .text_items
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .collect();
+                for text_character in character_items {
+                    held_functions.add_items(&self.find_text(&[text_character]));
+                }
+                held_functions
             }
             ScriptExpression::ArrayLiteral { element_items, .. } => find_all(
                 &mut element_items
@@ -432,21 +788,16 @@ impl KnownFunctions {
     }
 }
 
-/// The variables a worked-out name may name: the script's own in
-/// `$GLOBALS[<name>]`, else those of the scope. `None` for the one
-/// variable of `$GLOBALS['name']`, which may have any value from the start.
-fn find_named_holder(
-    scope_function: Option<usize>,
-    name_value: &ScriptExpression,
-) -> Option<KnownHolder> {
-    match name_value {
-        ScriptExpression::GlobalName {
-            global_index: Some(_),
-            ..
-        } => None,
-        ScriptExpression::GlobalName { .. } => Some(KnownHolder::AnyVariable(None)),
-        _ => Some(KnownHolder::AnyVariable(scope_function)),
-    }
+/// Whether a value that is no string may have this text: a number, `true`,
+/// `null` or an array. A hidden variable (`plain_names.rs`) has no name.
+fn is_number_text(variable_name: &str) -> bool {
+    !variable_name.starts_with('$')
+        && (matches!(variable_name, "INF" | "NAN" | "Array")
+            || !variable_name.starts_with(|first_character: char| {
+                first_character.is_ascii_alphabetic()
+                    || first_character == '_'
+                    || !first_character.is_ascii()
+            }))
 }
 
 #[cfg(test)]
@@ -512,7 +863,7 @@ function set_word($word) { return $word; }
 $joined = 'set' . '_word';
 $character = 'abc'[0];
 $changed = 'set'; $changed .= '_word';
-$walked = 5; foreach (['x'] as $walked) { }
+$walked = 5; foreach (['x' . $number] as $walked) { }
 $shared = 5; $second = &$shared;
 $merged = [5] + ['', 'set_word'];
 $linked = 5; function link_word() { global $linked; $linked = 'set_word'; }
@@ -527,7 +878,7 @@ $linked = 5; function link_word() { global $linked; $linked = 'set_word'; }
                     "linked"
                 ],
             ),
-            [true; 7]
+            [true, false, true, true, true, true, true]
         );
         assert_eq!(
             list_possible(
@@ -561,6 +912,87 @@ $found = 5; $name = 'found'; {any_write}
                 [true],
                 "{any_write}"
             );
+        }
+    }
+
+    #[test]
+    fn follow_given_variables() {
+        assert_eq!(
+            list_possible(
+                b"<?php
+function set_word($word) { return $word; }
+function change_word($size, &$word) { $word = 'set_word'; }
+function change_every(&...$word_items) { }
+$placed = 5; $named = 5; $found = 5; $gathered = 5; $kept = 5; $by_name = 'change_word';
+change_word($kept, $placed); change_word(word: $named, size: 1);
+$by_name(1, $found); change_every(1, 2, $gathered);
+",
+                &["placed", "named", "found", "gathered", "kept"],
+            ),
+            [true, true, true, true, false]
+        );
+    }
+
+    /// The script's own variables a name worked out in its function 0,
+    /// `global $$name;`, may be.
+    fn list_linked(script_source: &str) -> Option<Vec<String>> {
+        let mut script_program =
+            read_script_source(script_source.as_bytes(), "known_functions.php").expect("valid");
+        script_program.shares_names = true;
+        let known_functions = KnownFunctions::read_program(&mut script_program);
+        let name_value = ScriptExpression::VariableRead {
+            variable_slot: 0,
+            line_number: 1,
+        };
+        let named_slots = known_functions.find_named_slots(Some(0), &name_value, true)?;
+        let find_name = |variable_slot| script_program.variable_names.find_name(variable_slot);
+        Some(
+            named_slots
+                .into_iter()
+                .map(|named_slot| find_name(named_slot).expect("a variable").to_string())
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn follow_given_names() {
+        for (call_text, name_items) in [
+            ("link_name('first');", &["first"][..]),
+            (
+                "link_name(rand(0, 1) ? 'first' : 'second');",
+                &["first", "second"],
+            ),
+            (
+                "foreach (['first', 'third'] as $one) { link_name($one); }",
+                &["first", "third"],
+            ),
+            ("link_name();", &["second"]),
+            ("link_name(5);", &[]),
+            (
+                "function link_both($one) { link_name($one); } link_both('third');",
+                &["third"],
+            ),
+        ] {
+            let script_text = format!(
+                "<?php function link_name($name = 'second') {{ global $$name; }} \
+                 $first = $second = $third = 1; {call_text}"
+            );
+            let linked_names = list_linked(&script_text).expect(call_text);
+            assert_eq!(linked_names, name_items, "{call_text}");
+        }
+        for call_text in [
+            "link_name('fi' . 'rst');",
+            "link_name(...['first']);",
+            "link_name(name: 'first');",
+            "$found = 'link_name'; $found('first');",
+            "call_user_func('link_name', 'first');",
+            "$closure = link_name(...);",
+            "function give_names($given) { link_name($given); } $found = 'x' . 'y'; $found('a');",
+        ] {
+            let script_text = format!(
+                "<?php function link_name($name) {{ global $$name; }} $first = 1; {call_text}"
+            );
+            assert_eq!(list_linked(&script_text), None, "{call_text}");
         }
     }
 
