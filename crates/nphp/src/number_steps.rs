@@ -1261,6 +1261,7 @@ const NO_READ_SLOT: u16 = u16::MAX;
 const JOINED_STEP_PARTS: usize = 4;
 
 /// The copies there are of the loop of numbers ([`choose_loop`]).
+#[cfg(not(nphp_runtime))]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum StepLoop {
     /// With few steps.
@@ -1279,6 +1280,7 @@ enum StepLoop {
 struct NumberProgram {
     first_index: u32,
     /// The loop it runs in ([`choose_loop`]).
+    #[cfg(not(nphp_runtime))]
     step_loop: StepLoop,
     number_steps: Box<[NumberStep]>,
 }
@@ -1393,13 +1395,18 @@ impl NumberProgramList {
                     };
                 }
             }
+            #[cfg(not(nphp_runtime))]
             let (step_loop, number_steps) = choose_loop(
                 number_steps,
                 &step_items[first_index as usize..],
                 constant_values,
             );
+            // Code from `eval` in a compiled program has the wide loop alone.
+            #[cfg(nphp_runtime)]
+            let number_steps = join_number_steps(number_steps, constant_values);
             NumberProgram {
                 first_index,
+                #[cfg(not(nphp_runtime))]
                 step_loop,
                 number_steps,
             }
@@ -3309,6 +3316,7 @@ const FOLLOWED_JUMPS: usize = 4;
 
 /// One step in this many joined with the next, or a jump saved, makes the
 /// loop that has the joined steps the faster one.
+#[cfg(not(nphp_runtime))]
 const JOINED_STEP_SHARE: usize = 8;
 
 /// One step on a closure in this many makes the loop that has code for them
@@ -3324,17 +3332,16 @@ const CLOSURE_STEP_SHARE: usize = 64;
 /// as well: with them in the wide one, the processor's registers were given
 /// out in another way there, and every script took up to a tenth longer.
 /// Gives the loop a program runs in, with its steps as that loop has them.
+#[cfg(not(nphp_runtime))]
 fn choose_loop(
     mut number_steps: Box<[NumberStep]>,
     step_items: &[RunInstruction],
     constant_values: &[ScriptValue],
 ) -> (StepLoop, Box<[NumberStep]>) {
-    #[cfg(not(nphp_runtime))]
     let closure_count = number_steps
         .iter()
         .filter(|number_step| is_closure_step(number_step))
         .count();
-    #[cfg(not(nphp_runtime))]
     if closure_count != 0 && CLOSURE_STEP_SHARE * closure_count >= number_steps.len() {
         let mut joined_steps = join_number_steps(number_steps, constant_values);
         // From the first on: the step after one is still as it was made.
@@ -3347,7 +3354,6 @@ fn choose_loop(
         }
         return (StepLoop::ClosureLoop, joined_steps);
     }
-    #[cfg(not(nphp_runtime))]
     for number_step in &mut number_steps {
         if closure_count != 0 && is_closure_step(number_step) {
             *number_step = NumberStep::RunAside;
@@ -3380,6 +3386,7 @@ fn choose_loop(
 
 /// Whether a step calculates with what the comparison just before it gave:
 /// only the wide loop reads a boolean as 1 or 0.
+#[cfg(not(nphp_runtime))]
 fn has_counted_truths(number_steps: &[NumberStep]) -> bool {
     number_steps.array_windows().any(|[first_step, next_step]| {
         let (NumberStep::CompareNumberInto {
