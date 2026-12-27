@@ -11618,7 +11618,7 @@ impl BlockCompiler {
         self.release_temporary(result_slot);
     }
 
-    /// Lets go of a reference in a temporary value.
+    /// Lets go of the reference or the array in a temporary value.
     fn release_reference(&mut self, reference_slot: u32) {
         self.emit_instruction(
             CodeInstruction::UnsetSlot {
@@ -15518,6 +15518,20 @@ impl BlockCompiler {
             (read_kind, read_line),
             target_slot,
         );
+        // The array is the variable's alone again, or the next write to it
+        // would copy all of it.
+        if let ValueOperand::SlotValue(container_slot) = container_compiled.value_operand
+            && container_slot >= self.variable_count
+            && container_slot != target_slot
+            && matches!(
+                container_value,
+                ScriptExpression::VariableByName { .. }
+                    | ScriptExpression::CallFunction { .. }
+                    | ScriptExpression::CallByName { .. }
+            )
+        {
+            self.release_reference(container_slot);
+        }
     }
 
     /// [`Self::compile_offset_read`], once the keys are worked out.
