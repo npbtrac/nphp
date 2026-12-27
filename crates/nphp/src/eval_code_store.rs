@@ -57,12 +57,15 @@ pub(crate) struct EvalSpot<'spot> {
     pub(crate) line_number: u32,
     /// The variables of the scope that runs it, by slot.
     pub(crate) scope_names: &'spot Rc<ScopeNames>,
+    /// Whether its steps look for a reference in the scope's variables.
+    pub(crate) is_linked: bool,
 }
 
 struct KeptPlace<CodeKind> {
     file_name: String,
     file_path: String,
     line_number: u32,
+    is_linked: bool,
     scope_names: Rc<ScopeNames>,
     /// The code of each text.
     piece_table: PieceTable,
@@ -385,6 +388,7 @@ impl<CodeKind: KeptCode> EvalCodeStore<CodeKind> {
                     file_name: eval_spot.file_name.into(),
                     file_path: eval_spot.file_path.into(),
                     line_number: eval_spot.line_number,
+                    is_linked: eval_spot.is_linked,
                     scope_names: Rc::clone(eval_spot.scope_names),
                     piece_table: PieceTable::default(),
                     shape_items: Vec::new(),
@@ -459,6 +463,7 @@ impl<CodeKind: KeptCode> EvalCodeStore<CodeKind> {
     fn find_place(&self, eval_spot: EvalSpot<'_>) -> Option<usize> {
         self.place_items.iter().position(|kept_place| {
             kept_place.line_number == eval_spot.line_number
+                && kept_place.is_linked == eval_spot.is_linked
                 && (Rc::ptr_eq(&kept_place.scope_names, eval_spot.scope_names)
                     || kept_place.scope_names == *eval_spot.scope_names)
                 && has_same_bytes(
@@ -549,6 +554,7 @@ mod eval_code_store_tests {
             file_path: "/site/a.php",
             line_number,
             scope_names,
+            is_linked: false,
         }
     }
 

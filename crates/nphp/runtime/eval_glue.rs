@@ -29,6 +29,8 @@ use core::fmt::Write;
 use crate::closure_blocks::ClosureView;
 use crate::value_rules::{find_closure_address, number_closure};
 use crate::array_blocks::{ArrayFailure, ArrayValue};
+use crate::array_items::ItemValue;
+use crate::reference_blocks::ReferenceValue;
 use crate::error_handlers::{HandlerEntry, create_handler_state, find_handler_state};
 use crate::function_names::{
     find_function_record, find_table_function, find_table_place, visit_table_functions,
@@ -39,7 +41,7 @@ use crate::included_files::{
 use crate::named_arguments::check_required_arguments;
 use crate::scope_rules::add_listed_text;
 use crate::native_layout::{
-    ARRAY_TAG, CLOSURE_TAG, DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_CLOSURE_ADDRESS, EVAL_FIND_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_LIST_ADDRESS, EVAL_PARAMETER_ADDRESS, EVAL_PLACE_ADDRESS, EVAL_SPOT_ADDRESS, EVAL_STATE_ADDRESS, FALSE_TAG, FLOAT_TAG, GLOBAL_USE_ADDRESS, INTEGER_TAG, NULL_TAG, RETURN_CELL_ADDRESS, TEXT_TAG, UNSET_TAG,
+    ARRAY_TAG, CLOSURE_TAG, DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_CLOSURE_ADDRESS, EVAL_FIND_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_LIST_ADDRESS, EVAL_PARAMETER_ADDRESS, EVAL_PLACE_ADDRESS, EVAL_SPOT_ADDRESS, EVAL_STATE_ADDRESS, FALSE_TAG, FLOAT_TAG, GLOBAL_USE_ADDRESS, INTEGER_TAG, NULL_TAG, REFERENCE_TAG, RETURN_CELL_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
 use crate::number_cells::{NumberPair, call_number};
 use crate::number_functions::NumberCall;
@@ -63,7 +65,7 @@ use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
     BEGUN_REPORT_KIND, FATAL_KIND, FEW_ARGUMENTS_KIND, OWN_LIMIT_KIND, STOP_PLACE_MARK, ValueCell, find_heap_state,
     keep_message, take_pending_messages,
-    read_tag, release_value, view_cell, write_exit_call, write_failure, write_message,
+    read_tag, release_value, view_cell, write_exit_call, write_failure, write_message, find_held_cell,
 };
 use crate::value_rules::{
     check_special_name, EVAL_FUNCTION_BASE, FunctionFailure, MAX_CONSTANTS, OWN_FUNCTION_ITEMS, OperationFailure,
@@ -123,6 +125,8 @@ struct EvalState {
     taken_handler_items: RefCell<Vec<HandlerEntry>>,
     /// How many interpreters this piece started, for their seeds.
     seed_count: Cell<u64>,
+    /// How many variables keep the values of `static` ones.
+    static_count: Cell<u64>,
     /// The `eval` (or include with a worked-out path) the compiled code
     /// runs now, and its kind, for [`report_memory_failure`]; null when
     /// none.
@@ -458,6 +462,40 @@ impl EvalHost for CompiledHost {
         })
     }
 
+    fn has_references(&mut self, _variable_count: usize) -> bool {
+        // Safety: a cell of the frame, which runs the code now.
+        let is_shared = |variable_slot: &u32| unsafe {
+            read_tag(self.frame_base.add(*variable_slot as usize)) == REFERENCE_TAG
+        };
+        if self.slot_items.iter().any(is_shared) {
+            return true;
+        }
+        let mut is_found = false;
+        if !self.store_cell.is_null() {
+            // Safety: the hidden cell is unset or points at the scope's
+            // hash table.
+            unsafe {
+                visit_ordered_cells(self.store_cell, |_, variable_cell| {
+                    is_found |= read_tag(variable_cell) == REFERENCE_TAG;
+                });
+            }
+        }
+        is_found
+    }
+
+    fn share_global_value(&mut self, variable_name: &[u8]) -> Result<ScriptValue, InstructionFailure> {
+        let Some(global_host) = find_global_host() else {
+            return Ok(ScriptValue::NullValue);
+        };
+        let mut variable_cell = global_host.find_variable(variable_name);
+        if variable_cell.is_null() || read_tag(variable_cell) == UNSET_TAG {
+            global_host.write_variable(variable_name, &ScriptValue::NullValue)?;
+            variable_cell = global_host.find_variable(variable_name);
+        }
+        // Safety: the variable's cell, which has a value.
+        unsafe { share_cell_value(variable_cell) }
+    }
+
     fn take_named_values(&mut self) -> Result<NamedValues, InstructionFailure> {
         let mut named_values = NamedValues::default();
         if self.store_cell.is_null() {
@@ -472,7 +510,7 @@ impl EvalHost for CompiledHost {
                 if read_tag(variable_cell) == UNSET_TAG || read_result.is_err() {
                     return;
                 }
-                read_result = take_cell_value(variable_cell).map(|variable_value| {
+                read_result = take_named_cell(variable_name, variable_cell).map(|variable_value| {
                     named_values.insert(variable_name.into(), variable_value);
                 });
             });
@@ -497,7 +535,7 @@ impl EvalHost for CompiledHost {
         unsafe {
             match find_stored_cell(self.store_cell, variable_name) {
                 Some(variable_cell) if read_tag(variable_cell) != UNSET_TAG => {
-                    take_cell_value(variable_cell).map(Some)
+                    take_named_cell(variable_name, variable_cell).map(Some)
                 }
                 _ => Ok(None),
             }
@@ -559,14 +597,22 @@ impl EvalHost for CompiledHost {
         let is_unset = matches!(new_value, ScriptValue::NoValue);
         check_special_name(variable_name, !is_unset)
             .map_err(crate::script_interpreter::describe_name_failure)?;
-        match find_global_host() {
-            Some(global_host)
-                if !is_unset || !global_host.find_variable(variable_name).is_null() =>
-            {
-                global_host.write_variable(variable_name, &new_value)
-            }
-            _ => Ok(()),
+        let Some(global_host) = find_global_host() else {
+            return Ok(());
+        };
+        let variable_cell = global_host.find_variable(variable_name);
+        if variable_cell.is_null() && is_unset {
+            return Ok(());
         }
+        if !variable_cell.is_null()
+            && read_tag(variable_cell) == REFERENCE_TAG
+            && !is_unset
+            && !new_value.is_reference()
+        {
+            // Safety: the variable's cell, whose reference has a value.
+            return unsafe { write_cell_value(find_held_cell(variable_cell), &new_value) };
+        }
+        global_host.write_variable(variable_name, &new_value)
     }
 
     fn list_global_values(
@@ -582,7 +628,7 @@ impl EvalHost for CompiledHost {
         let is_listed = unsafe {
             visit_scope_variables(frame_base, name_table, |variable_name, variable_cell| {
                 if read_result.is_ok() {
-                    read_result = read_cell_value(variable_cell).map(|variable_value| {
+                    read_result = read_variable_value(variable_cell).map(|variable_value| {
                         global_items.push((variable_name.into(), variable_value));
                     });
                 }
@@ -1303,6 +1349,12 @@ pub unsafe extern "C" fn nphp_list_eval_texts(text_list: *mut ArrayValue, list_k
 
 /// This piece's state, made the first time; the piece for names can
 /// find the functions code from `eval` declares from then on.
+/// The number of the next variable that keeps a `static` one's value.
+pub fn take_static_number() -> u64 {
+    let static_count = &find_eval_state().static_count;
+    static_count.replace(static_count.get() + 1)
+}
+
 fn find_eval_state() -> &'static EvalState {
     let state_field = EVAL_STATE_ADDRESS as *mut *const EvalState;
     // Safety: the program keeps 8 bytes at this address for the state,
@@ -1317,11 +1369,12 @@ fn find_eval_state() -> &'static EvalState {
                 shared_world: Rc::new(RefCell::new(SharedWorld::create_world(
                     constant_store,
                     IncludedStore::default(),
-                    *(GLOBAL_USE_ADDRESS as *const u64) != 0,
+                    [*(GLOBAL_USE_ADDRESS as *const u64) != 0; 2].into(),
                 ))),
                 found_name_items: RefCell::new(Vec::new()),
                 taken_handler_items: RefCell::new(Vec::new()),
                 seed_count: Cell::new(0),
+                static_count: Cell::new(0),
                 running_site: Cell::new(core::ptr::null()),
                 running_kind: Cell::new(0),
                 table_name_items: RefCell::new(Vec::new()),
@@ -1738,6 +1791,45 @@ unsafe fn read_cell_value(value_cell: *const ValueCell) -> Result<ScriptValue, I
     })
 }
 
+/// The value of a variable, or its reference.
+///
+/// # Safety
+/// As [`read_cell_value`].
+unsafe fn read_variable_value(value_cell: *mut ValueCell) -> Result<ScriptValue, InstructionFailure> {
+    // Safety: the caller's promise.
+    unsafe {
+        if read_tag(value_cell) == REFERENCE_TAG {
+            return share_cell_value(value_cell);
+        }
+        read_cell_value(value_cell)
+    }
+}
+
+/// The reference of a variable, which is made when it has none.
+///
+/// # Safety
+/// As [`read_cell_value`].
+unsafe fn share_cell_value(value_cell: *mut ValueCell) -> Result<ScriptValue, InstructionFailure> {
+    // Safety: the caller's promise; the value goes to its reference, whose
+    // use stays the cell's.
+    unsafe {
+        if read_tag(value_cell) != REFERENCE_TAG {
+            let held_value = ItemValue::take_cell(crate::value_cells::read_cell_words(value_cell));
+            *value_cell = create_unset_cell();
+            let shared_value = ReferenceValue::create_reference(held_value).ok_or_else(|| {
+                InstructionFailure::OperationFailed(crate::script_memory::find_text_failure())
+            })?;
+            *value_cell = ValueCell {
+                cell_payload: shared_value.into_address(),
+                cell_tag: u64::from(REFERENCE_TAG),
+            };
+        }
+        let shared_value =
+            core::mem::ManuallyDrop::new(ReferenceValue::from_address((*value_cell).cell_payload));
+        Ok(ScriptValue::SharedValue(ReferenceValue::clone(&shared_value)))
+    }
+}
+
 /// The value of a variable, for code that gives it back when it ends: an
 /// array is moved, so that the code changes it where it is, with no copy.
 ///
@@ -1745,14 +1837,41 @@ unsafe fn read_cell_value(value_cell: *const ValueCell) -> Result<ScriptValue, I
 /// As [`read_cell_value`].
 #[inline(always)]
 unsafe fn take_cell_value(value_cell: *mut ValueCell) -> Result<ScriptValue, InstructionFailure> {
-    // Safety: the caller's promise; the array's use goes with it.
+    // Safety: the caller's promise; the array's use goes with it, and a
+    // reference's.
     unsafe {
+        if read_tag(value_cell) == REFERENCE_TAG {
+            let taken_reference = ReferenceValue::from_address((*value_cell).cell_payload);
+            *value_cell = create_unset_cell();
+            return Ok(ScriptValue::SharedValue(taken_reference));
+        }
         if read_tag(value_cell) == ARRAY_TAG {
             let taken_array = ArrayValue::from_address((*value_cell).cell_payload);
             *value_cell = create_unset_cell();
             return Ok(ScriptValue::ArrayItems(taken_array));
         }
         read_cell_value(value_cell)
+    }
+}
+
+/// [`take_cell_value`] of a variable made by name. One that no script can
+/// name (of a `static` variable) is gone from the scope then: the code may
+/// end without giving it back.
+///
+/// # Safety
+/// As [`take_cell_value`]'s.
+unsafe fn take_named_cell(
+    variable_name: &[u8],
+    variable_cell: *mut ValueCell,
+) -> Result<ScriptValue, InstructionFailure> {
+    // Safety: the caller's promise; the value is let go of once.
+    unsafe {
+        let taken_value = take_cell_value(variable_cell)?;
+        if !crate::value_rules::is_listed_name(variable_name) {
+            release_value(variable_cell);
+            *variable_cell = create_unset_cell();
+        }
+        Ok(taken_value)
     }
 }
 
@@ -1825,8 +1944,21 @@ unsafe fn write_left_value(
         }
         return Ok(());
     }
+    if let ScriptValue::SharedValue(shared_value) = script_value {
+        let new_cell = ValueCell {
+            cell_payload: shared_value.clone().into_address(),
+            cell_tag: u64::from(REFERENCE_TAG),
+        };
+        // Safety: the caller passes a cell; its value is let go of once.
+        unsafe {
+            release_value(target_cell);
+            *target_cell = new_cell;
+        }
+        return Ok(());
+    }
     // A string the code didn't change is there already.
     if let ScriptValue::TextString(text_value) = script_value
+        && read_tag(target_cell) == TEXT_TAG
         // Safety: the caller passes a cell.
         && let ValueView::TextBytes(text_bytes) = unsafe { view_cell(target_cell) }
         && text_bytes == text_value.find_bytes()

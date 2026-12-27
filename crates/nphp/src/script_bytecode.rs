@@ -1414,27 +1414,23 @@ impl BytecodeProgram {
         })
     }
 
-    /// Whether it is `other_program` but for the steps of its blocks.
+    /// Whether it is `other_program` but for the steps of its block: both
+    /// are only code outside functions, so what the functions' blocks and
+    /// the calls copied from them have is not there.
     pub(crate) fn is_same_beside_steps(&self, other_program: &BytecodeProgram) -> bool {
-        self.block_items.len() == other_program.block_items.len()
-            && self.block_items.iter().zip(&other_program.block_items).all(
-                |(left_block, right_block)| {
-                    left_block.place_items == right_block.place_items
-                        && left_block.file_index == right_block.file_index
-                        && left_block.frame_index == right_block.frame_index
-                        && left_block.body_function == right_block.body_function
-                },
-            )
+        let ([left_block], [right_block]) = (&self.block_items[..], &other_program.block_items[..])
+        else {
+            return false;
+        };
+        left_block.place_items == right_block.place_items
+            && self.inline_site_items.is_empty()
+            && other_program.inline_site_items.is_empty()
+            && left_block.file_index == right_block.file_index
             && self.frame_items == other_program.frame_items
-            && self.function_block_items == other_program.function_block_items
-            && self.few_block_items == other_program.few_block_items
-            && self.skipped_block_items == other_program.skipped_block_items
-            && self.function_start_items == other_program.function_start_items
             && self.text_items == other_program.text_items
             && self.constant_items == other_program.constant_items
             && self.constant_site_count == other_program.constant_site_count
             && self.place_path_items == other_program.place_path_items
-            && self.inline_site_items == other_program.inline_site_items
             && self.reaches_globals == other_program.reaches_globals
             && self.outside_slot_items == other_program.outside_slot_items
             && self.named_call_items == other_program.named_call_items
@@ -1659,7 +1655,9 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         0,
         &mut file_block_items,
     );
+    // Code from `eval` in a function finds them by name too.
     let name_store_slot = (script_program.finds_variables_by_name
+        || script_program.uses_eval
         || !block_compiler.shared_global_slots.is_empty())
     .then(|| block_compiler.allocate_temporary());
     let mut frame_items = vec![FrameLayout {
@@ -4603,11 +4601,7 @@ pub fn find_set_variables(
                 out_words.fill(0);
             }
             CodeInstruction::IncludeFile { .. } => {
-                for &variable_slot in &unset_scope.slot_items {
-                    if let Some(out_word) = out_words.get_mut(variable_slot / 64) {
-                        *out_word &= !(1 << (variable_slot % 64));
-                    }
-                }
+                unset_scope.slot_items.clear_slots(&mut out_words);
             }
             _ => {}
         }
@@ -4689,11 +4683,9 @@ pub fn find_set_variables(
     if unset_scope.reaches_outside {
         set_variable_map.word_items.fill(0);
     }
-    for &variable_slot in &unset_scope.outside_slots {
+    if word_count != 0 {
         for map_words in set_variable_map.word_items.chunks_exact_mut(word_count) {
-            if let Some(map_word) = map_words.get_mut(variable_slot / 64) {
-                *map_word &= !(1 << (variable_slot % 64));
-            }
+            unset_scope.outside_slots.clear_slots(map_words);
         }
     }
     set_variable_map
@@ -5890,16 +5882,6 @@ fn find_taken_slot(taken_variable: &ScriptExpression) -> Option<u32> {
     }
 }
 
-/// Before the steps that link a variable found by its name: the reader
-/// refuses them in code that arrives while the script runs, and the piece
-/// of a compiled program that runs `eval` is that much shorter.
-#[inline(always)]
-fn check_linked_name() {
-    if cfg!(nphp_runtime) {
-        unreachable!("code that arrives while the script runs links no names");
-    }
-}
-
 /// The slot of a variable used with `&`.
 fn find_shared_slot(shared_target: &AssignTarget) -> Option<u32> {
     match shared_target {
@@ -7061,10 +7043,17 @@ impl BlockCompiler {
                     self.compile_into(given_value, value_slot);
                     continue;
                 }
-                CapturedValue::ValueIfSet(taken_variable) => ClosureStep::CopyIfSet {
-                    source_slot: find_taken_slot(taken_variable)
-                        .expect("an arrow function takes variables along"),
-                },
+                CapturedValue::ValueIfSet(taken_variable) => {
+                    match find_taken_slot(taken_variable) {
+                        Some(source_slot) => ClosureStep::CopyIfSet { source_slot },
+                        // A variable linked by `global` or `static` always has
+                        // a value.
+                        None => {
+                            self.compile_into(taken_variable, value_slot);
+                            continue;
+                        }
+                    }
+                }
                 CapturedValue::NewReference(start_value) => {
                     self.compile_into(start_value, value_slot);
                     ClosureStep::WrapValue
@@ -11861,7 +11850,6 @@ impl BlockCompiler {
         (linked_slot, is_stored): (u32, bool),
         line_number: u32,
     ) {
-        check_linked_name();
         self.emit_instruction(
             CodeInstruction::LinkByName {
                 linked_slot,
@@ -11900,7 +11888,6 @@ impl BlockCompiler {
     #[cold]
     #[inline(never)]
     fn compile_name_link(&mut self, name_value: &ScriptExpression, line_number: u32) {
-        check_linked_name();
         let name_compiled = self.compile_link_name(name_value);
         let global_name = self.push_known_name(name_compiled, None);
         let linked_slot = self.allocate_temporary();
@@ -17081,9 +17068,17 @@ impl BlockCompiler {
                 line_number: name_line,
             } => {
                 let name_compiled = self.compile_waiting_value(name_value);
-                let right_compiled = self.compile_waiting_value(right_value);
+                let mut right_compiled = self.compile_waiting_value(right_value);
                 self.settle_late_reads(&[Some(name_compiled)]);
                 let name_operand = self.compile_steady_name(name_value, Some(name_compiled));
+                if let ScriptExpression::SharedName {
+                    is_global: false, ..
+                } = &**name_value
+                {
+                    // A variable of the scope: the right side comes first.
+                    self.settle_late_reads(&[Some(right_compiled)]);
+                    right_compiled = self.copy_unsure_value(right_compiled, line_number);
+                }
                 // A name the reader made for a variable has no line.
                 let read_line = match *name_line {
                     0 => line_number,
@@ -17126,13 +17121,10 @@ impl BlockCompiler {
         // PHP reads the right side before the variable: where both are
         // variables that may have no value, the right one's warning comes
         // first.
-        if let ValueOperand::SlotValue(right_slot) = right_compiled.value_operand
-            && right_compiled.read_line > 0
-            && right_slot != variable_slot
-            && !self.surely_set_slots.contains(&right_slot)
+        if right_compiled.value_operand != ValueOperand::SlotValue(variable_slot)
             && !self.surely_set_slots.contains(&variable_slot)
         {
-            right_compiled = self.copy_read_value(right_compiled, line_number);
+            right_compiled = self.copy_unsure_value(right_compiled, line_number);
         }
         self.emit_combine(
             variable_slot,
@@ -17140,6 +17132,23 @@ impl BlockCompiler {
             (right_compiled, line_number),
             line_number,
         );
+    }
+
+    /// A copy of a variable that may have no value, for its warning to come
+    /// before what is read next; any other value as it is.
+    fn copy_unsure_value(
+        &mut self,
+        compiled_value: CompiledValue,
+        line_number: u32,
+    ) -> CompiledValue {
+        match compiled_value.value_operand {
+            ValueOperand::SlotValue(value_slot)
+                if compiled_value.read_line > 0 && !self.surely_set_slots.contains(&value_slot) =>
+            {
+                self.copy_read_value(compiled_value, line_number)
+            }
+            _ => compiled_value,
+        }
     }
 
     /// The operation of `<operator>=` on `value_slot`, which is read on

@@ -398,7 +398,10 @@ pub fn run_script_program(
     let shared_world = Rc::new(RefCell::new(SharedWorld::create_world(
         ConstantStore::default(),
         included_store,
-        prepared_program.bytecode_program.reaches_globals,
+        (
+            prepared_program.bytecode_program.reaches_globals,
+            prepared_program.script_program.links_globals,
+        ),
     )));
     let mut script_interpreter = create_interpreter(
         &prepared_program,
@@ -748,7 +751,9 @@ impl KeptCode for PreparedProgram {
             && self
                 .bytecode_program
                 .is_same_beside_steps(&other_code.bytecode_program)
-            && self.script_program == other_code.script_program
+            && self
+                .script_program
+                .is_same_plain_code(&other_code.script_program)
     }
 
     fn list_step_numbers(&self) -> Box<[i64]> {
@@ -786,7 +791,11 @@ impl KeptCode for PreparedProgram {
         // Code read at the same place again often has the same variables:
         // it shares what describes it.
         let shares_program = match last_code {
-            Some(last_program) if last_program.script_program == self.script_program => {
+            Some(last_program)
+                if self
+                    .script_program
+                    .is_same_plain_code(&last_program.script_program) =>
+            {
                 self.script_program = Rc::clone(&last_program.script_program);
                 true
             }
@@ -1337,6 +1346,8 @@ pub(crate) struct SharedWorld {
     /// Whether a function of the script, or of code that arrived, may
     /// reach the script's own variables through `$GLOBALS`.
     reaches_globals: bool,
+    /// Whether one of them may give one of those a reference.
+    links_globals: bool,
     /// How many interpreters run inside each other, for `eval` or for
     /// a call between code from `eval` and the script.
     nesting_depth: u32,
@@ -1521,10 +1532,11 @@ impl SharedWorld {
     pub(crate) fn create_world(
         constant_store: ConstantStore,
         included_store: IncludedStore,
-        reaches_globals: bool,
+        (reaches_globals, links_globals): (bool, bool),
     ) -> SharedWorld {
         SharedWorld {
             reaches_globals,
+            links_globals,
             constant_store,
             included_store,
             kept_file_list: None,
@@ -2294,6 +2306,15 @@ pub(crate) trait EvalHost {
         shared_slots: Option<&[u32]>,
         slot_cells: &mut [ScriptValue],
     ) -> Result<(), InstructionFailure>;
+    /// Whether a variable of the scope that runs the code, which has
+    /// `variable_count` slots, is a reference, or may be.
+    fn has_references(&mut self, variable_count: usize) -> bool;
+    /// A reference to the script's own variable of this name, which has it
+    /// from then on; it is made, with `null`, when there is none.
+    fn share_global_value(
+        &mut self,
+        variable_name: &[u8],
+    ) -> Result<ScriptValue, InstructionFailure>;
     /// The variables the scope made by name, for code that can reach any
     /// of them: it gives back those it leaves.
     fn take_named_values(&mut self) -> Result<NamedValues, InstructionFailure>;
@@ -2322,6 +2343,7 @@ pub(crate) trait EvalHost {
         is_taken: bool,
     ) -> Result<Option<ScriptValue>, InstructionFailure>;
     /// `$GLOBALS[<name>] = <value>`; [`ScriptValue::NoValue`] for `unset`.
+    /// A reference is given to the variable itself, whatever it had.
     fn write_global_value(
         &mut self,
         variable_name: &[u8],
@@ -2355,14 +2377,21 @@ enum GlobalPlace<'cell> {
 
 /// The value of a variable, or with `is_taken` the array it has, `[]` left
 /// in its place; `None` when it has none.
-fn copy_or_take(variable_cell: &mut ScriptValue, is_taken: bool) -> Option<ScriptValue> {
-    match variable_cell.see_through_mut() {
+fn copy_or_take(
+    variable_cell: &mut ScriptValue,
+    is_taken: bool,
+) -> Result<Option<ScriptValue>, InstructionFailure> {
+    Ok(match variable_cell.see_through_mut() {
         ScriptValue::NoValue => None,
         ScriptValue::ArrayItems(array_value) if is_taken => {
             Some(ScriptValue::ArrayItems(core::mem::take(array_value)))
         }
+        #[cfg(nphp_runtime)]
+        ScriptValue::SharedValue(shared_value) => {
+            Some(shared_steps::copy_or_take_shared(shared_value, is_taken)?)
+        }
         found_value => Some(found_value.clone()),
-    }
+    })
 }
 
 /// The variables of the frame that runs, for `compact` and `extract`.
@@ -10464,7 +10493,7 @@ impl<'run> ScriptInterpreter<'run> {
                     global_slot,
                     is_taken,
                     ..
-                }) if let Some(found_value) = copy_or_take(
+                }) if let Ok(Some(found_value)) = copy_or_take(
                     &mut self.find_script_cells()[global_slot as usize],
                     is_taken,
                 ) =>
@@ -10477,9 +10506,11 @@ impl<'run> ScriptInterpreter<'run> {
                     source_operand: ValueOperand::SlotValue(source_slot),
                 }) if !matches!(self.slot_cells[source_slot as usize], ScriptValue::NoValue) => {
                     let source_value = self.slot_cells[source_slot as usize].clone();
-                    *self.find_script_cells()[global_slot as usize].see_through_mut() =
-                        source_value;
-                    go_next!()
+                    match self.find_script_cells()[global_slot as usize].write_through(source_value)
+                    {
+                        Some(()) => go_next!(),
+                        None => Err(create_text_failure()),
+                    }
                 }
                 // `$GLOBALS[$name]` of a variable the script names, by a
                 // name worked out: its slot is found by the place kept
@@ -11841,9 +11872,7 @@ impl<'run> ScriptInterpreter<'run> {
                 Ok(())
             }
             #[cfg(nphp_runtime)]
-            CodeInstruction::FillGlobal { .. }
-            | CodeInstruction::ShareGlobal { .. }
-            | CodeInstruction::LinkByName { .. } => Ok(()),
+            CodeInstruction::FillGlobal { .. } | CodeInstruction::ShareGlobal { .. } => Ok(()),
             #[cfg(not(nphp_runtime))]
             CodeInstruction::FillGlobal { global_slot } => {
                 let global_cell = &mut self.find_script_cells()[global_slot as usize];
@@ -12565,7 +12594,7 @@ impl<'run> ScriptInterpreter<'run> {
         let source_value = self.slot_cells[source_slot as usize].clone();
         match variable_place {
             VariablePlace::FrameSlot(variable_slot) => {
-                return self.write_through(variable_slot, source_value).is_some();
+                self.write_through(variable_slot, source_value).is_some()
             }
             VariablePlace::NamedItem(item_index) => {
                 let call_depth = self.call_depth;
@@ -12579,10 +12608,9 @@ impl<'run> ScriptInterpreter<'run> {
                 else {
                     return false;
                 };
-                named_value.see_through_mut().write_over(source_value);
+                named_value.write_through(source_value).is_some()
             }
         }
-        true
     }
 
     /// A new number for the shape of the variables made by name: a place
@@ -13152,14 +13180,14 @@ impl<'run> ScriptInterpreter<'run> {
     }
 
     /// [`CodeInstruction::LinkByName`].
-    #[cfg(not(nphp_runtime))]
     #[inline(never)]
     fn link_by_name(
         &mut self,
         (linked_slot, is_stored): (u32, bool),
         (name_operand, frame_index): (ValueOperand, u32),
-        [checked_slot, own_frame]: [u32; 2],
+        #[cfg_attr(nphp_runtime, allow(unused_variables))] [checked_slot, own_frame]: [u32; 2],
     ) -> Result<(), InstructionFailure> {
+        #[cfg(not(nphp_runtime))]
         if checked_slot != NO_RESULT_SLOT {
             let is_plain = match self.view_link_name(name_operand) {
                 Some(ValueView::TextBytes(name_bytes)) => self.is_plain_name(name_bytes, own_frame),
@@ -13176,6 +13204,17 @@ impl<'run> ScriptInterpreter<'run> {
         let copied_name = find_name_bytes(name_view, &self.notice_list);
         let name_bytes = copied_name.view_bytes();
         check_special_name(name_bytes, true).map_err(describe_name_failure)?;
+        if frame_index == GLOBAL_FRAME {
+            if is_stored {
+                let stored_value = self.take_slot(linked_slot);
+                self.write_global_value(name_bytes, stored_value)?;
+                crate::reference_blocks::note_link();
+            } else {
+                let shared_value = self.share_global_value(name_bytes)?;
+                self.slot_cells[linked_slot as usize] = shared_value;
+            }
+            return self.check_notices();
+        }
         if self.find_variable_cell(name_bytes, frame_index).is_none() {
             match frame_index {
                 GLOBAL_FRAME => self.write_global_value(name_bytes, ScriptValue::NullValue)?,
@@ -13192,7 +13231,9 @@ impl<'run> ScriptInterpreter<'run> {
                 *variable_cell = stored_value;
                 crate::reference_blocks::note_link();
             }
-            Some(stored_value) => *variable_cell.see_through_mut() = stored_value,
+            Some(stored_value) => variable_cell
+                .write_through(stored_value)
+                .ok_or_else(create_text_failure)?,
             None => {
                 let shared_value = shared_steps::share_cell(variable_cell)?;
                 self.slot_cells[linked_slot as usize] = shared_value;
@@ -13202,7 +13243,6 @@ impl<'run> ScriptInterpreter<'run> {
     }
 
     /// The value of a name, which may be a variable's that is a reference.
-    #[cfg(not(nphp_runtime))]
     fn view_link_name(&self, name_operand: ValueOperand) -> Option<ValueView<'_>> {
         match name_operand {
             ValueOperand::SlotValue(name_slot) => {
@@ -13214,7 +13254,6 @@ impl<'run> ScriptInterpreter<'run> {
 
     /// The variable named `name_bytes` of the frame that runs, or of the
     /// script's own; `None` when there is none of that name yet.
-    #[cfg(not(nphp_runtime))]
     fn find_variable_cell(
         &mut self,
         name_bytes: &[u8],
@@ -13243,15 +13282,7 @@ impl<'run> ScriptInterpreter<'run> {
     /// one. `None` past a memory limit.
     #[inline(always)]
     fn write_through(&mut self, variable_slot: u32, new_value: ScriptValue) -> Option<()> {
-        let variable_cell = &mut self.slot_cells[variable_slot as usize];
-        #[cfg(nphp_runtime)]
-        if let ScriptValue::SharedValue(shared_value) = variable_cell {
-            shared_value.replace_value(create_item(new_value)?);
-            return Some(());
-        }
-        let old_value = core::mem::replace(variable_cell.see_through_mut(), new_value);
-        drop(old_value);
-        Some(())
+        self.slot_cells[variable_slot as usize].write_through(new_value)
     }
 
     /// Gives the variable named `name_bytes` in the frame that runs a
@@ -13291,8 +13322,9 @@ impl<'run> ScriptInterpreter<'run> {
             .variable_map;
         // A variable made before keeps its name: no memory is taken for it.
         if let Some(named_value) = variable_map.get_mut_by_key(name_bytes, name_key) {
-            named_value.see_through_mut().write_over(source_value);
-            return Ok(());
+            return named_value
+                .write_through(source_value)
+                .ok_or_else(create_text_failure);
         }
         if variable_map.count_items() >= MAX_NAMED_VARIABLES {
             return Err(describe_name_failure(NameFailure::TooManyNames));
@@ -13335,7 +13367,7 @@ impl<'run> ScriptInterpreter<'run> {
         (is_quiet, is_taken): (bool, bool),
     ) -> Result<(), InstructionFailure> {
         let global_cell = &mut self.find_script_cells()[global_slot as usize];
-        let found_value = match copy_or_take(global_cell, is_taken) {
+        let found_value = match copy_or_take(global_cell, is_taken)? {
             Some(found_value) => found_value,
             None => {
                 if !is_quiet {
@@ -13361,8 +13393,9 @@ impl<'run> ScriptInterpreter<'run> {
         source_operand: ValueOperand,
     ) -> Result<(), InstructionFailure> {
         let source_value = self.read_operand_value(source_operand)?;
-        *self.find_script_cells()[global_slot as usize].see_through_mut() = source_value;
-        Ok(())
+        self.find_script_cells()[global_slot as usize]
+            .write_through(source_value)
+            .ok_or_else(create_text_failure)
     }
 
     #[cold]
@@ -13438,7 +13471,8 @@ impl<'run> ScriptInterpreter<'run> {
         let Some(global_slot) = self.find_global_slot(name_text.find_bytes()) else {
             return false;
         };
-        let Some(found_value) = copy_or_take(&mut self.find_script_cells()[global_slot], is_taken)
+        let Ok(Some(found_value)) =
+            copy_or_take(&mut self.find_script_cells()[global_slot], is_taken)
         else {
             return false;
         };
@@ -13460,8 +13494,9 @@ impl<'run> ScriptInterpreter<'run> {
             ScriptValue::NoValue => return false,
             source_value => source_value.clone(),
         };
-        *self.find_script_cells()[global_slot].see_through_mut() = source_value;
-        true
+        self.find_script_cells()[global_slot]
+            .write_through(source_value)
+            .is_some()
     }
 
     /// [`RunInstruction::AddGlobalJoined`] the quick way
@@ -13585,7 +13620,9 @@ impl<'run> ScriptInterpreter<'run> {
             .into_iter()
             .flat_map(|named_scope| named_scope.variable_map.iter())
         {
-            if !matches!(named_value, ScriptValue::NoValue) {
+            if !matches!(named_value, ScriptValue::NoValue)
+                && crate::value_rules::is_listed_name(name_bytes)
+            {
                 visit_value(name_bytes, named_value)?;
             }
         }
@@ -13608,13 +13645,11 @@ impl<'run> ScriptInterpreter<'run> {
         else {
             unreachable!("a name is a string");
         };
-        let variable_value = self.slot_cells[variable_slot as usize]
-            .see_through()
-            .clone();
-        if matches!(variable_value, ScriptValue::NoValue) {
+        let variable_value = copy_or_take(&mut self.slot_cells[variable_slot as usize], false)?;
+        let Some(variable_value) = variable_value else {
             self.warn_compact(CompactNotice::UndefinedName(name_bytes));
             return self.check_messages();
-        }
+        };
         let item_value = create_item(variable_value).ok_or_else(create_text_failure)?;
         let ScriptValue::ArrayItems(result_array) = &mut self.slot_cells[target_slot as usize]
         else {
@@ -18792,6 +18827,10 @@ impl<'run> ScriptInterpreter<'run> {
     }
 }
 
+/// How many variables made by name are looked at for a reference before
+/// code that arrives runs: a scope with more may have one.
+const MOST_SEARCHED_NAMES: usize = 64;
+
 /// What arrives while the script runs: the code of an `eval`, or a file
 /// an include with a worked-out path names (the path, and the word).
 pub(crate) enum CodeSource<'source> {
@@ -18834,13 +18873,11 @@ pub(crate) fn run_eval_in(
     scope_names: &Rc<ScopeNames>,
 ) -> Result<EvalOutcome, InstructionFailure> {
     let variable_count = scope_names.count_names();
+    let is_script_scope = eval_host.is_script_running();
+    // A function the code calls may link the script's own variables.
+    let is_linked = eval_host.has_references(variable_count)
+        || is_script_scope && shared_world.borrow().links_globals;
     let mut value_buffer = ValueBuffer::default();
-    let nothing_done = |given_value| EvalOutcome {
-        eval_value: given_value,
-        made_values: Vec::new(),
-        left_values: None,
-        message_items: Vec::new(),
-    };
     let notice_list = NoticeList::default();
     // The include's word and file, for a stack trace.
     let mut include_frame = None;
@@ -18851,13 +18888,14 @@ pub(crate) fn run_eval_in(
                     format_value(view_argument(code_value), &mut value_buffer, &notice_list);
                 // PHP gives `false` for no code at all.
                 if code_bytes.is_empty() {
-                    return Ok(nothing_done(ScriptValue::BooleanValue(false)));
+                    return Ok(create_plain_outcome(ScriptValue::BooleanValue(false)));
                 }
                 let eval_spot = EvalSpot {
                     file_name: eval_place.file_name,
                     file_path: eval_place.file_path,
                     line_number: eval_place.line_number,
                     scope_names,
+                    is_linked,
                 };
                 // The same text at the same place was read before.
                 let kept_program = shared_world
@@ -18869,23 +18907,12 @@ pub(crate) fn run_eval_in(
                 }
                 let (code_names, name_length) = name_eval_code(eval_place);
                 let (code_name, code_path) = code_names.split_at(name_length);
-                let direct_program = read_direct_program(
-                    code_bytes,
-                    true,
+                let prepared_program = read_new_code(
+                    (code_bytes, true),
                     code_name,
                     (code_path, code_path),
-                    scope_names,
-                );
-                let prepared_program = match direct_program {
-                    Some((eval_program, bytecode_program)) => {
-                        prepare_bytecode(eval_program, bytecode_program)
-                    }
-                    None => prepare_program(
-                        read_eval_code(code_bytes, code_name, code_path, scope_names).map_err(
-                            |script_error| stop_at_reading(script_error, code_path.into()),
-                        )?,
-                    ),
-                };
+                    (scope_names, is_linked),
+                )?;
                 if !shared_world
                     .borrow_mut()
                     .eval_code
@@ -18901,156 +18928,19 @@ pub(crate) fn run_eval_in(
                 (prepared_program, ScriptValue::NullValue)
             }
             CodeSource::IncludedFile(path_value, include_kind) => {
-                let include_word = include_kind.find_word();
-                let path_bytes =
-                    format_value(view_argument(path_value), &mut value_buffer, &notice_list);
-                if path_bytes.is_empty() {
-                    return Err(describe_failure(
-                        Some(Some(ThrownClass::ValueError)),
-                        String::from("Path must not be empty"),
-                        None,
-                    ));
-                }
-                // PHP opens the path up to its first 0 byte, and finds nothing.
-                if let Some(zero_offset) = path_bytes.iter().position(|&path_byte| path_byte == 0) {
-                    let shown_name =
-                        String::from_utf8_lossy(&path_bytes[..zero_offset]).into_owned();
-                    return fail_include(include_kind, (&shown_name, &shown_name), None);
-                }
-                let include_name = copy_path_text(path_bytes);
-                let include_path = resolve_include_path(eval_place.file_path, &include_name);
-                // PHP opens a file by its real path, once it knows it.
-                let (real_path, was_included, is_path_known, mut opened_file) = {
-                    let shared_world = &mut *shared_world.borrow_mut();
-                    let (real_path, opened_file) =
-                        shared_world.path_store.find_real_path(&include_path);
-                    match real_path {
-                        Some(real_path) => {
-                            let was_included =
-                                shared_world.included_store.mark_included(&real_path);
-                            (real_path, was_included, true, opened_file)
-                        }
-                        // Only a file that is there is included; one the
-                        // program carries may be nowhere else.
-                        None => {
-                            let was_included =
-                                shared_world.included_store.is_included(&include_path);
-                            (
-                                include_path.as_str().into(),
-                                was_included,
-                                false,
-                                opened_file,
-                            )
-                        }
+                let included_code = find_included_code(
+                    shared_world,
+                    (path_value, include_kind),
+                    eval_place,
+                    (scope_names, is_linked),
+                )?;
+                match included_code {
+                    IncludedAnswer::FoundCode(included_program, real_path) => {
+                        include_frame = Some((include_kind.find_word(), real_path));
+                        (included_program, ScriptValue::IntegerNumber(1))
                     }
-                };
-                if include_kind.is_once() && was_included {
-                    return Ok(nothing_done(ScriptValue::BooleanValue(true)));
+                    IncludedAnswer::NothingRuns(eval_outcome) => return Ok(eval_outcome),
                 }
-                let file_name = name_include_file(eval_place.file_name, &include_name);
-                let included_place = IncludedPlace {
-                    file_path: &include_path,
-                    file_name: &file_name,
-                    real_path: &real_path,
-                    scope_names,
-                };
-                // A file included before may be again: its code is kept.
-                let kept_program = match was_included {
-                    true => shared_world
-                        .borrow_mut()
-                        .included_code
-                        .find_code(included_place),
-                    false => None,
-                };
-                if let Some(kept_program) = kept_program {
-                    include_frame = Some((include_word, Rc::clone(&real_path)));
-                    break 'find_program (kept_program, ScriptValue::IntegerNumber(1));
-                }
-                let is_kept = was_included
-                    && shared_world
-                        .borrow_mut()
-                        .included_code
-                        .has_place(&include_path);
-                let checked_file = match is_kept {
-                    true => FileCheck::read_file(&include_path, read_file_second(), || {
-                        opened_file
-                            .take()
-                            .or_else(|| OpenedFile::open_file(&include_path).ok())
-                    }),
-                    false => None,
-                };
-                let (file_check, read_result) = match checked_file {
-                    Some((file_check, source_bytes)) => (Some(file_check), Ok(source_bytes)),
-                    None => (
-                        None,
-                        match opened_file {
-                            Some(opened_file) => opened_file.read_bytes(),
-                            None => read_file_bytes(&include_path),
-                        },
-                    ),
-                };
-                let source_bytes = match read_result {
-                    Ok(source_bytes) => source_bytes,
-                    Err(error_reason) => match find_open_failure(&error_reason) {
-                        Some(php_reason) => {
-                            let opened_name = match error_reason.as_str() {
-                                "no such file" | "the path is too long" if !is_path_known => {
-                                    include_name.clone()
-                                }
-                                _ => String::from(&*real_path),
-                            };
-                            return fail_include(
-                                include_kind,
-                                (&opened_name, &include_name),
-                                Some(php_reason),
-                            );
-                        }
-                        None => {
-                            return Err(stop_with_error(ScriptError::create_error(
-                                ErrorKind::FileProblem,
-                                format!("{include_word}(\"{include_name}\"): {error_reason}"),
-                                eval_place.file_name,
-                                eval_place.line_number,
-                            )));
-                        }
-                    },
-                };
-                let direct_program = read_direct_program(
-                    &source_bytes,
-                    false,
-                    &file_name,
-                    (&include_path, &real_path),
-                    scope_names,
-                );
-                let mut included_program = match direct_program {
-                    Some((included_program, bytecode_program)) => {
-                        prepare_bytecode(included_program, bytecode_program)
-                    }
-                    None => prepare_program(
-                        read_included_code(
-                            &source_bytes,
-                            &file_name,
-                            (&include_path, &real_path),
-                            scope_names,
-                        )
-                        .map_err(|script_error| {
-                            stop_at_reading(script_error, String::from(&*real_path))
-                        })?,
-                    ),
-                };
-                if file_check.is_some() {
-                    included_program.free_spare_room();
-                }
-                let included_program = Rc::new(included_program);
-                if let Some(file_check) = file_check {
-                    shared_world.borrow_mut().included_code.keep_code(
-                        included_place,
-                        (file_check, source_bytes.len()),
-                        &included_program,
-                    );
-                }
-                include_frame = Some((include_word, Rc::clone(&real_path)));
-                (included_program, ScriptValue::IntegerNumber(1))
             }
         }
     };
@@ -19061,7 +18951,9 @@ pub(crate) fn run_eval_in(
     let shared_slot_items = prepared_program.script_program.shared_slot_items.as_deref();
     let mut slot_cells = create_first_cells(&prepared_program);
     if prepared_program.bytecode_program.reaches_globals {
-        shared_world.borrow_mut().reaches_globals = true;
+        let mut shared_world = shared_world.borrow_mut();
+        shared_world.reaches_globals = true;
+        shared_world.links_globals |= prepared_program.script_program.links_globals;
     }
     let mut given_slots = Vec::new();
     let named_values = take_scope_values(
@@ -19070,7 +18962,6 @@ pub(crate) fn run_eval_in(
         &mut slot_cells,
         &mut given_slots,
     )?;
-    let is_script_scope = eval_host.is_script_running();
     let mut random_source = RandomSource::create_from_seed(random_seed);
     // The interpreter ends with its block, where it is: a `drop` of it
     // would copy all of it first. What it leaves is read where it is too:
@@ -19137,12 +19028,14 @@ pub(crate) fn run_eval_in(
             .filter(|named_scope| named_scope.call_depth == 0)
             .map(|named_scope| named_scope.variable_map)
             .unwrap_or_default();
-        let (left_values, made_values) = split_left_values(
+        let (left_values, mut made_values) = split_left_values(
             &prepared_program.script_program,
             left_cells,
             left_scope,
             &nested_interpreter.given_slot_items,
         );
+        // Its `static` variables are new each time it runs.
+        made_values.retain(|(variable_name, _)| crate::value_rules::is_listed_name(variable_name));
         release_values(left_cells);
         let eval_value = match nested_interpreter.file_return_value.take() {
             Some(return_value) => return_value,
@@ -19164,6 +19057,204 @@ pub(crate) fn run_eval_in(
         left_values,
         message_items: Vec::new(),
     })
+}
+
+/// What an include finds ([`find_included_code`]).
+enum IncludedAnswer {
+    /// The file's code, and the file's real path.
+    FoundCode(Rc<PreparedProgram>, Rc<str>),
+    /// No code runs: the include gives this.
+    NothingRuns(EvalOutcome),
+}
+
+/// What code that arrives gives when none of it runs.
+fn create_plain_outcome(eval_value: ScriptValue) -> EvalOutcome {
+    EvalOutcome {
+        eval_value,
+        made_values: Vec::new(),
+        left_values: None,
+        message_items: Vec::new(),
+    }
+}
+
+/// Reads and compiles code from `eval` (`is_eval_code`), or of an included
+/// file, that wasn't read before. Its scope has the variables of
+/// `scope_names`; `is_linked`: any of them may be a reference.
+#[cold]
+#[inline(never)]
+fn read_new_code(
+    (source_bytes, is_eval_code): (&[u8], bool),
+    code_name: &str,
+    (code_path, real_path): (&str, &str),
+    (scope_names, is_linked): (&Rc<ScopeNames>, bool),
+) -> Result<PreparedProgram, InstructionFailure> {
+    let code_places = (code_path, real_path);
+    if !is_linked
+        && let Some((direct_program, bytecode_program)) = read_direct_program(
+            source_bytes,
+            is_eval_code,
+            code_name,
+            code_places,
+            scope_names,
+        )
+    {
+        return Ok(prepare_bytecode(direct_program, bytecode_program));
+    }
+    let read_result = match is_eval_code {
+        true => read_eval_code(source_bytes, code_name, code_path, (scope_names, is_linked)),
+        false => read_included_code(
+            source_bytes,
+            code_name,
+            code_places,
+            (scope_names, is_linked),
+        ),
+    };
+    let script_program = read_result
+        .map_err(|script_error| stop_at_reading(script_error, String::from(real_path)))?;
+    Ok(prepare_program(script_program))
+}
+
+/// The code of the file an include names, read now or before.
+#[inline(never)]
+fn find_included_code(
+    shared_world: &Rc<RefCell<SharedWorld>>,
+    (path_value, include_kind): (&ScriptValue, IncludeKind),
+    eval_place: &EvalPlace<'_>,
+    (scope_names, is_linked): (&Rc<ScopeNames>, bool),
+) -> Result<IncludedAnswer, InstructionFailure> {
+    let mut value_buffer = ValueBuffer::default();
+    let notice_list = NoticeList::default();
+    let include_word = include_kind.find_word();
+    let path_bytes = format_value(view_argument(path_value), &mut value_buffer, &notice_list);
+    if path_bytes.is_empty() {
+        return Err(describe_failure(
+            Some(Some(ThrownClass::ValueError)),
+            String::from("Path must not be empty"),
+            None,
+        ));
+    }
+    // PHP opens the path up to its first 0 byte, and finds nothing.
+    if let Some(zero_offset) = path_bytes.iter().position(|&path_byte| path_byte == 0) {
+        let shown_name = String::from_utf8_lossy(&path_bytes[..zero_offset]).into_owned();
+        return fail_include(include_kind, (&shown_name, &shown_name), None)
+            .map(IncludedAnswer::NothingRuns);
+    }
+    let include_name = copy_path_text(path_bytes);
+    let include_path = resolve_include_path(eval_place.file_path, &include_name);
+    // PHP opens a file by its real path, once it knows it.
+    let (real_path, was_included, is_path_known, mut opened_file) = {
+        let shared_world = &mut *shared_world.borrow_mut();
+        let (real_path, opened_file) = shared_world.path_store.find_real_path(&include_path);
+        match real_path {
+            Some(real_path) => {
+                let was_included = shared_world.included_store.mark_included(&real_path);
+                (real_path, was_included, true, opened_file)
+            }
+            // Only a file that is there is included; one the
+            // program carries may be nowhere else.
+            None => {
+                let was_included = shared_world.included_store.is_included(&include_path);
+                (
+                    include_path.as_str().into(),
+                    was_included,
+                    false,
+                    opened_file,
+                )
+            }
+        }
+    };
+    if include_kind.is_once() && was_included {
+        return Ok(IncludedAnswer::NothingRuns(create_plain_outcome(
+            ScriptValue::BooleanValue(true),
+        )));
+    }
+    let file_name = name_include_file(eval_place.file_name, &include_name);
+    let included_place = IncludedPlace {
+        file_path: &include_path,
+        file_name: &file_name,
+        real_path: &real_path,
+        scope_names,
+        is_linked,
+    };
+    // A file included before may be again: its code is kept.
+    let kept_program = match was_included {
+        true => shared_world
+            .borrow_mut()
+            .included_code
+            .find_code(included_place),
+        false => None,
+    };
+    if let Some(kept_program) = kept_program {
+        return Ok(IncludedAnswer::FoundCode(kept_program, real_path));
+    }
+    let is_kept = was_included
+        && shared_world
+            .borrow_mut()
+            .included_code
+            .has_place(&include_path);
+    let checked_file = match is_kept {
+        true => FileCheck::read_file(&include_path, read_file_second(), || {
+            opened_file
+                .take()
+                .or_else(|| OpenedFile::open_file(&include_path).ok())
+        }),
+        false => None,
+    };
+    let (file_check, read_result) = match checked_file {
+        Some((file_check, source_bytes)) => (Some(file_check), Ok(source_bytes)),
+        None => (
+            None,
+            match opened_file {
+                Some(opened_file) => opened_file.read_bytes(),
+                None => read_file_bytes(&include_path),
+            },
+        ),
+    };
+    let source_bytes = match read_result {
+        Ok(source_bytes) => source_bytes,
+        Err(error_reason) => match find_open_failure(&error_reason) {
+            Some(php_reason) => {
+                let opened_name = match error_reason.as_str() {
+                    "no such file" | "the path is too long" if !is_path_known => {
+                        include_name.clone()
+                    }
+                    _ => String::from(&*real_path),
+                };
+                return fail_include(
+                    include_kind,
+                    (&opened_name, &include_name),
+                    Some(php_reason),
+                )
+                .map(IncludedAnswer::NothingRuns);
+            }
+            None => {
+                return Err(stop_with_error(ScriptError::create_error(
+                    ErrorKind::FileProblem,
+                    format!("{include_word}(\"{include_name}\"): {error_reason}"),
+                    eval_place.file_name,
+                    eval_place.line_number,
+                )));
+            }
+        },
+    };
+    let mut included_program = read_new_code(
+        (&source_bytes, false),
+        &file_name,
+        (&include_path, &real_path),
+        (scope_names, is_linked),
+    )?;
+    if file_check.is_some() {
+        included_program.free_spare_room();
+    }
+    let included_program = Rc::new(included_program);
+    if let Some(file_check) = file_check {
+        shared_world.borrow_mut().included_code.keep_code(
+            included_place,
+            (file_check, source_bytes.len()),
+            &included_program,
+        );
+    }
+    Ok(IncludedAnswer::FoundCode(included_program, real_path))
 }
 
 /// Takes the values of the scope that runs code that arrives, for that
@@ -19665,6 +19756,48 @@ impl EvalHost for ScriptInterpreter<'_> {
         self.take_scope_slots(shared_slots, slot_cells)
     }
 
+    fn has_references(&mut self, variable_count: usize) -> bool {
+        #[cfg(not(nphp_runtime))]
+        if crate::reference_blocks::count_links() == 0 {
+            return false;
+        }
+        self.slot_cells[..variable_count]
+            .iter()
+            .any(ScriptValue::is_reference)
+            || self.find_named_scope().is_some_and(|named_scope| {
+                named_scope.variable_map.count_items() > MOST_SEARCHED_NAMES
+                    || named_scope
+                        .variable_map
+                        .iter()
+                        .any(|(_, named_value)| named_value.is_reference())
+            })
+    }
+
+    fn share_global_value(
+        &mut self,
+        variable_name: &[u8],
+    ) -> Result<ScriptValue, InstructionFailure> {
+        match self.find_global_place(variable_name) {
+            GlobalPlace::FoundCell(global_cell) => {
+                if matches!(global_cell, ScriptValue::NoValue) {
+                    *global_cell = ScriptValue::NullValue;
+                }
+                return shared_steps::share_cell(global_cell);
+            }
+            GlobalPlace::HostScope => {
+                if let Some(eval_host) = &mut self.eval_host {
+                    return eval_host.share_global_value(variable_name);
+                }
+            }
+            GlobalPlace::MissingName => {}
+        }
+        self.write_global_value(variable_name, ScriptValue::NullValue)?;
+        match self.find_global_place(variable_name) {
+            GlobalPlace::FoundCell(global_cell) => shared_steps::share_cell(global_cell),
+            _ => Ok(ScriptValue::NullValue),
+        }
+    }
+
     fn take_named_values(&mut self) -> Result<NamedValues, InstructionFailure> {
         Ok(self
             .find_named_scope()
@@ -19705,7 +19838,7 @@ impl EvalHost for ScriptInterpreter<'_> {
         is_taken: bool,
     ) -> Result<Option<ScriptValue>, InstructionFailure> {
         match self.find_global_place(variable_name) {
-            GlobalPlace::FoundCell(global_cell) => Ok(copy_or_take(global_cell, is_taken)),
+            GlobalPlace::FoundCell(global_cell) => copy_or_take(global_cell, is_taken),
             GlobalPlace::MissingName => Ok(None),
             GlobalPlace::HostScope => match &mut self.eval_host {
                 Some(eval_host) => eval_host.read_global_value(variable_name, is_taken),
@@ -19724,9 +19857,11 @@ impl EvalHost for ScriptInterpreter<'_> {
         match self.find_global_place(variable_name) {
             GlobalPlace::FoundCell(global_cell) => {
                 // `unset` lets go of a reference, not of its value.
-                match is_unset {
+                match is_unset || new_value.is_reference() {
                     true => *global_cell = new_value,
-                    false => *global_cell.see_through_mut() = new_value,
+                    false => global_cell
+                        .write_through(new_value)
+                        .ok_or_else(create_text_failure)?,
                 }
                 return Ok(());
             }

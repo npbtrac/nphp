@@ -1615,11 +1615,10 @@ impl TextValue {
     }
 }
 
-/// In a compiled program, code that arrives while it runs is refused where
-/// it would share a variable with the script. A function it declares may use
-/// `&`, and its slots may be references then, whose values aren't of this
-/// type: the steps of such variables look through them (`shared_steps.rs`),
-/// and no other step meets one.
+/// In a compiled program, code that arrives while it runs may have
+/// references in its slots, whose values aren't of this type: the steps of
+/// variables that may be one look through them (`shared_steps.rs`, and
+/// those that find a variable by its name), and no other step meets one.
 #[cfg(nphp_runtime)]
 impl ScriptValue {
     #[inline(always)]
@@ -1632,8 +1631,28 @@ impl ScriptValue {
         self
     }
 
+    /// Gives the variable, or its reference, a value; `None` past a memory
+    /// limit.
+    #[inline(always)]
+    pub fn write_through(&mut self, new_value: ScriptValue) -> Option<()> {
+        if let ScriptValue::SharedValue(shared_value) = self {
+            shared_value.replace_value(crate::item_crossing::create_item(new_value)?);
+            return Some(());
+        }
+        self.write_over(new_value);
+        Some(())
+    }
+
+    /// The value as a copy of its scope has it: a reference only one place
+    /// uses is a value like any other. Past a memory limit it stays one.
     #[inline(always)]
     pub fn copy_item(&self) -> ScriptValue {
+        if let ScriptValue::SharedValue(shared_value) = self
+            && shared_value.is_last()
+            && let Some(held_value) = crate::item_crossing::read_item(shared_value.find_value())
+        {
+            return held_value;
+        }
         self.clone()
     }
 

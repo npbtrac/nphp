@@ -43,7 +43,6 @@ impl ScriptInterpreter<'_> {
                 self.slot_cells[target_slot as usize] = shared_value;
                 Ok(())
             }
-            #[cfg(not(nphp_runtime))]
             CodeInstruction::LinkByName {
                 linked_slot,
                 name_operand,
@@ -160,17 +159,8 @@ impl ScriptInterpreter<'_> {
     ) -> Result<(), InstructionFailure> {
         let variable_cell = &mut self.slot_cells[variable_slot as usize];
         let found_value = match variable_cell {
-            ScriptValue::SharedValue(shared_value) => {
-                let held_value = shared_value.find_value();
-                if is_taken && held_value.view_array().is_some() {
-                    let empty_array = ItemValue::create_array(ArrayValue::create_empty());
-                    take_item(shared_value.swap_value(empty_array))
-                } else {
-                    read_item(held_value)
-                }
-                .ok_or_else(create_text_failure)?
-            }
-            _ => match copy_or_take(variable_cell, is_taken) {
+            ScriptValue::SharedValue(shared_value) => copy_or_take_shared(shared_value, is_taken)?,
+            _ => match copy_or_take(variable_cell, is_taken)? {
                 Some(found_value) => found_value,
                 None => {
                     if !is_quiet {
@@ -433,6 +423,21 @@ pub(super) fn turn_shared_loop(
     let value_item = value_cell.find_item_mut()?;
     // Safety: the slot has the record of the loop, which goes on.
     unsafe { crate::walk_records::turn_quickly(record_number as u64, walked_item, value_item) }
+}
+
+/// `copy_or_take` of a reference's value.
+pub(super) fn copy_or_take_shared(
+    shared_value: &ReferenceValue,
+    is_taken: bool,
+) -> Result<ScriptValue, InstructionFailure> {
+    let held_value = shared_value.find_value();
+    if is_taken && held_value.view_array().is_some() {
+        let empty_array = ItemValue::create_array(ArrayValue::create_empty());
+        take_item(shared_value.swap_value(empty_array))
+    } else {
+        read_item(held_value)
+    }
+    .ok_or_else(create_text_failure)
 }
 
 /// The reference of a variable, which is made when it has none: `null`

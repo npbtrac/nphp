@@ -100,6 +100,11 @@ pub fn note_link() {
     LINK_COUNT.with(|link_count| link_count.set(link_count.get().wrapping_add(1)));
 }
 
+/// Nothing in a compiled program keeps where links are.
+#[cfg(nphp_runtime)]
+#[inline(always)]
+pub fn note_link() {}
+
 const REFERENCE_SIZE: usize = size_of::<ReferenceBlock>();
 const _: () = assert!(REFERENCE_SIZE == 24);
 // Compiled code counts a reference's uses there.
@@ -113,7 +118,6 @@ impl ReferenceValue {
     /// A reference used once, with a value; `None` past a memory limit.
     pub fn create_reference(held_value: ItemValue) -> Option<ReferenceValue> {
         let block_address = NonNull::new(allocate_bytes(REFERENCE_SIZE) as *mut ReferenceBlock)?;
-        #[cfg(not(nphp_runtime))]
         note_link();
         // Safety: the block was just given, for this.
         unsafe {
@@ -281,6 +285,14 @@ impl ItemValue {
         // Safety: the reference is live as long as the element is, and the
         // element is the caller's to change.
         unsafe { &mut *held_address }
+    }
+
+    /// Gives the variable, or its reference, a value: `None` never, here.
+    #[cfg(not(nphp_runtime))]
+    #[inline(always)]
+    pub fn write_through(&mut self, new_value: ItemValue) -> Option<()> {
+        self.see_through_mut().write_over(new_value);
+        Some(())
     }
 
     /// The element as a copy of its array has it: a reference only one

@@ -32,12 +32,15 @@ pub(crate) struct IncludedPlace<'place> {
     pub(crate) real_path: &'place str,
     /// The variables of the scope that includes it, by slot.
     pub(crate) scope_names: &'place Rc<ScopeNames>,
+    /// Whether its steps look for a reference in the scope's variables.
+    pub(crate) is_linked: bool,
 }
 
 struct KeptPiece<CodeKind> {
     file_name: String,
     real_path: Rc<str>,
     scope_names: Rc<ScopeNames>,
+    is_linked: bool,
     file_check: FileCheck,
     byte_count: usize,
     /// Grows with each piece kept: the oldest has the lowest.
@@ -77,6 +80,7 @@ impl<CodeKind> IncludedCode<CodeKind> {
         let kept_piece = file_pieces.iter_mut().find(|kept_piece| {
             (Rc::ptr_eq(&kept_piece.scope_names, included_place.scope_names)
                 || kept_piece.scope_names == *included_place.scope_names)
+                && kept_piece.is_linked == included_place.is_linked
                 && kept_piece.file_name == included_place.file_name
                 && *kept_piece.real_path == *included_place.real_path
         })?;
@@ -137,6 +141,7 @@ impl<CodeKind> IncludedCode<CodeKind> {
                 file_name: included_place.file_name.into(),
                 real_path: included_place.real_path.into(),
                 scope_names: Rc::clone(included_place.scope_names),
+                is_linked: included_place.is_linked,
                 file_check,
                 byte_count,
                 kept_number: self.last_number,
@@ -212,6 +217,7 @@ mod included_code_tests {
             file_name: "part.php",
             real_path: &file_path,
             scope_names: &scope_items[scope_index],
+            is_linked: false,
         };
         let read_check = || {
             let open_file = || OpenedFile::open_file(&file_path).ok();

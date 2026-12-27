@@ -157,6 +157,10 @@ impl SharedNames {
                     ScriptExpression::LinkPlainName { name_value, .. } => {
                         self.note_worked_name(name_value, true, known_names);
                     }
+                    ScriptExpression::EvalCode { .. } | ScriptExpression::IncludePath { .. } => {
+                        self.shares_own = true;
+                        self.shares_globals = true;
+                    }
                     _ => {}
                 }
             }
@@ -171,7 +175,7 @@ type KnownNames<'known> = Option<(&'known KnownFunctions, Option<usize>)>;
 /// written for that or worked out.
 pub fn has_worked_names(script_program: &mut ScriptProgram) -> bool {
     if !script_program.shares_names {
-        return false;
+        return script_program.uses_eval && !script_program.is_arriving_code;
     }
     let file_lists = script_program
         .file_items

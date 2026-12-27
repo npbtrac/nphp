@@ -18,17 +18,20 @@
 //! or not, so no script can overflow the stack or loop while it is read.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+#[cfg(not(nphp_runtime))]
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use nphp_extension::ConstantValue;
 
 use crate::array_blocks::ArrayKey;
+#[cfg(nphp_runtime)]
+use crate::eval_glue::take_static_number;
 use crate::extension_registry::find_function_name;
 use crate::name_lists;
 use crate::path_store::FolderStore;
@@ -44,7 +47,7 @@ use crate::script_program::{
     ClosureCreation, CombineOperator, ConditionBranch, FixedKind, FunctionBody, FunctionParameter,
     IncludeKind, LinkedPlace, LinkedVariable, LogicOperator, MatchArm, NameMap, NamedCall,
     PatternElement, ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction, ScriptProgram,
-    ScriptStatement, SharedCall, SharedUse, SwitchCase, TemplatePart, UnsetScope,
+    ScriptStatement, SharedCall, SharedUse, SlotSet, SwitchCase, TemplatePart, UnsetScope,
     has_shared_pattern,
 };
 use crate::shared_variables::{settle_global_names, share_arguments};
@@ -115,12 +118,13 @@ pub fn read_script_source(
 /// `variable_names`: they are its first ones, by slot, and it finds
 /// variables by name. Its path, `code_path`, is its `__FILE__`, as in
 /// `/site/main.php(3) : eval()'d code`: its folder is the file's, where an
-/// `include` in it looks.
+/// `include` in it looks. `is_linked`: any of the scope's variables may be
+/// a reference while it runs.
 pub fn read_eval_code(
     code_bytes: &[u8],
     code_name: &str,
     code_path: &str,
-    variable_names: &Rc<ScopeNames>,
+    (variable_names, is_linked): (&Rc<ScopeNames>, bool),
 ) -> Result<ScriptProgram, ScriptError> {
     let source_bytes = open_eval_code(code_bytes);
     let mut program_reader = ProgramReader::create_reader();
@@ -131,7 +135,7 @@ pub fn read_eval_code(
         program_reader,
         &source_bytes,
         (code_name, code_path),
-        variable_names,
+        (variable_names, is_linked),
     )
 }
 
@@ -153,7 +157,7 @@ pub fn read_included_code(
     source_bytes: &[u8],
     file_name: &str,
     (file_path, real_path): (&str, &str),
-    variable_names: &Rc<ScopeNames>,
+    (variable_names, is_linked): (&Rc<ScopeNames>, bool),
 ) -> Result<ScriptProgram, ScriptError> {
     let mut program_reader = ProgramReader::create_reader();
     program_reader.first_real_path = Some(real_path.to_string());
@@ -161,7 +165,7 @@ pub fn read_included_code(
         program_reader,
         source_bytes,
         (file_name, file_path),
-        variable_names,
+        (variable_names, is_linked),
     )
 }
 
@@ -171,9 +175,12 @@ fn read_arriving_code(
     mut program_reader: ProgramReader,
     source_bytes: &[u8],
     (code_name, code_path): (&str, &str),
-    variable_names: &Rc<ScopeNames>,
+    (variable_names, is_linked): (&Rc<ScopeNames>, bool),
 ) -> Result<ScriptProgram, ScriptError> {
     program_reader.is_eval_code = true;
+    if is_linked {
+        program_reader.sharing_scopes.push(None);
+    }
     program_reader.fixes_place_paths = true;
     program_reader.scope_items[0].variable_names = ScopeNames::share_names(variable_names);
     program_reader.shared_variable_count = variable_names.count_names();
@@ -237,8 +244,8 @@ struct VariableScope {
     /// Whether it includes a file that is looked at again when the include
     /// runs ([`ProgramReader::checks_files`]).
     includes_checked: bool,
-    /// Where it first uses `&`: the file's name and the line.
-    reference_place: Option<CallPlace>,
+    /// Whether it gives a reference to a variable found by its name.
+    links_names: bool,
     /// The variables an arrow function names, which it takes along: not
     /// those only `compact('name')` does. `None` in every other scope.
     arrow_slots: Option<Vec<usize>>,
@@ -247,22 +254,10 @@ struct VariableScope {
     /// `None` in every other scope.
     closure_statics: Option<Vec<(usize, ScriptExpression)>>,
     /// A function's `static` variables, by slot.
-    #[cfg(not(nphp_runtime))]
-    static_slot_items: BTreeSet<usize>,
+    static_slot_items: SlotSet,
 }
 
 impl VariableScope {
-    /// Refuses `&` in a scope whose variables code that arrives while the
-    /// script runs reaches, which may use `&` on others (epic 19, story 3).
-    fn refuse_named_references(&self, is_reached_outside: bool) -> Result<(), ScriptError> {
-        match &self.reference_place {
-            Some(reference_place) if self.runs_arriving_code || is_reached_outside => {
-                Err(refuse_named_reference(reference_place))
-            }
-            _ => Ok(()),
-        }
-    }
-
     /// The names of its variables, once its code is read.
     fn take_names(&mut self) -> Rc<ScopeNames> {
         let mut variable_names = core::mem::take(&mut self.variable_names);
@@ -273,13 +268,91 @@ impl VariableScope {
     }
 }
 
-fn refuse_named_reference(reference_place: &CallPlace) -> ScriptError {
-    ScriptError::create_error(
-        ErrorKind::NotSupported,
-        "\"&\", global or static beside eval, or a file whose name is worked out",
-        &reference_place.file_name,
-        reference_place.line_number,
-    )
+/// Whether the value is written in the script, and working it out does
+/// nothing else: it is the same whenever that happens.
+pub fn is_written_value(script_expression: &ScriptExpression) -> bool {
+    match script_expression {
+        ScriptExpression::ConstantValue(_) => true,
+        // `-1`.
+        ScriptExpression::ArithmeticValue {
+            arithmetic_operator: ArithmeticOperator::MultiplyOperator,
+            left_value,
+            right_value,
+            ..
+        } => [left_value, right_value].iter().all(|side_value| {
+            matches!(
+                ***side_value,
+                ScriptExpression::ConstantValue(
+                    ScriptConstant::IntegerNumber(_) | ScriptConstant::FloatNumber(_)
+                )
+            )
+        }),
+        ScriptExpression::ArrayLiteral { element_items, .. } => {
+            element_items.iter().all(|array_element| {
+                !array_element.is_spread
+                    && array_element.key_value.as_ref().is_none_or(|key_value| {
+                        matches!(
+                            key_value,
+                            ScriptExpression::ConstantValue(
+                                ScriptConstant::IntegerNumber(_) | ScriptConstant::TextBytes(_)
+                            )
+                        )
+                    })
+                    && is_written_value(&array_element.element_value)
+            })
+        }
+        _ => false,
+    }
+}
+
+/// The number of the next variable that keeps a `static` one's value in code
+/// that arrives while a script runs: no two have one name.
+#[cfg(not(nphp_runtime))]
+fn take_static_number() -> u64 {
+    static LAST_STATIC_NUMBER: AtomicU64 = AtomicU64::new(0);
+    LAST_STATIC_NUMBER.fetch_add(1, Ordering::Relaxed)
+}
+
+/// `<place> = <value>;`, where the place is a variable as it is read.
+fn create_write_step(
+    written_place: ScriptExpression,
+    written_value: ScriptExpression,
+) -> ScriptStatement {
+    ScriptStatement::EvaluateExpression(match written_place {
+        ScriptExpression::VariableByName {
+            name_value,
+            line_number,
+        } => ScriptExpression::AssignByName {
+            name_value,
+            assigned_value: Box::new(written_value),
+            line_number,
+        },
+        ScriptExpression::VariableRead {
+            variable_slot,
+            line_number,
+        } => ScriptExpression::AssignVariable {
+            variable_slot,
+            assigned_value: Box::new(written_value),
+            line_number,
+        },
+        _ => unreachable!("it is a variable"),
+    })
+}
+
+/// `$name = &<place>;`, where the place is a variable as it is read.
+fn create_link_step(
+    variable_slot: usize,
+    linked_place: ScriptExpression,
+    line_number: u32,
+) -> Option<ScriptStatement> {
+    let (source_target, _) = create_assign_target(linked_place, Vec::new()).ok()?;
+    Some(ScriptStatement::EvaluateExpression(
+        ScriptExpression::AssignReference {
+            assign_target: AssignTarget::VariableSlot(variable_slot),
+            source_target,
+            line_number,
+        },
+    ))
 }
 
 /// Where a function is first called: the file's name and the line.
@@ -341,7 +414,7 @@ struct ProgramReader {
     /// The first name that each call by name gives a value
     /// (`$name(size: 1)`, `call_user_func('name', size: 1)`): the functions
     /// with such a parameter may be what it calls.
-    found_argument_names: BTreeSet<Box<str>>,
+    found_argument_names: ScopeNames,
     /// Whether the program is code that arrives while the script runs
     /// (from `eval`, or an include with a worked-out path).
     is_eval_code: bool,
@@ -361,15 +434,16 @@ struct ProgramReader {
     global_name_items: Vec<String>,
     global_index_map: NameMap<String, usize>,
     uses_globals: bool,
-    /// Where the first `global` of a function is.
-    global_place: Option<CallPlace>,
+    /// [`ScriptProgram::links_globals`].
+    links_globals: bool,
     /// [`ScriptProgram::links_variables`] and
     /// [`ScriptProgram::static_count`].
     links_variables: bool,
     /// [`ScriptProgram::shares_names`].
     shares_names: bool,
-    /// Where that is done first.
-    shared_name_place: Option<CallPlace>,
+    /// [`ScriptProgram::sharing_scopes`], in code that arrives while the
+    /// script runs.
+    sharing_scopes: Vec<Option<u32>>,
     static_count: usize,
     /// Whether an element of a variable found by name is written, in the
     /// array that is in the variable.
@@ -421,7 +495,7 @@ impl ProgramReader {
                     || (script_function.function_body.is_some()
                         && is_php_function(&script_function.function_name)));
         }
-        if !self.found_argument_names.is_empty() {
+        if self.found_argument_names.count_names() != 0 {
             for script_function in &mut self.function_items {
                 script_function.is_called |=
                     script_function
@@ -429,7 +503,9 @@ impl ProgramReader {
                         .as_ref()
                         .is_some_and(|function_body| {
                             function_body.list_parameter_names().any(|parameter_name| {
-                                self.found_argument_names.contains(parameter_name)
+                                self.found_argument_names
+                                    .find_slot(parameter_name)
+                                    .is_some()
                             })
                         });
             }
@@ -438,19 +514,12 @@ impl ProgramReader {
             self.function_items[name_index].call_index = start_index;
             self.function_items[start_index].is_called |= self.function_items[name_index].is_called;
         }
-        if let Some(global_place) = &self.global_place
-            && uses_eval
-        {
-            return Err(refuse_named_reference(global_place));
-        }
-        if let Some(shared_name_place) = &self.shared_name_place
-            && uses_eval
-            && self.uses_globals
-        {
-            return Err(refuse_named_reference(shared_name_place));
-        }
         let mut script_scope = self.scope_items.swap_remove(0);
-        script_scope.refuse_named_references(uses_eval)?;
+        if self.is_eval_code
+            && (script_scope.runs_arriving_code || script_scope.links_names || self.links_globals)
+        {
+            self.sharing_scopes.push(None);
+        }
         // Variables only `$GLOBALS` names come after the script's own.
         let global_slot_items: Vec<u32> = self
             .global_name_items
@@ -468,7 +537,7 @@ impl ProgramReader {
             script_scope
                 .unset_scope
                 .outside_slots
-                .insert(global_slot_items[global_index] as usize);
+                .add_slot(global_slot_items[global_index] as usize);
         }
         script_scope.unset_scope.reaches_outside = self.unsets_any_global;
         let mut script_program = ScriptProgram {
@@ -489,7 +558,8 @@ impl ProgramReader {
             links_variables: self.links_variables,
             linked_global_slots: Vec::new(),
             shares_names: self.shares_names,
-            sharing_scopes: Vec::new(),
+            sharing_scopes: self.sharing_scopes,
+            links_globals: self.links_globals,
             links_known_names: false,
             static_count: self.static_count,
             static_start_items: Vec::new(),
@@ -503,12 +573,11 @@ impl ProgramReader {
             }),
         };
         #[cfg(not(nphp_runtime))]
-        let known_functions = script_program
-            .shares_names
+        let known_functions = (script_program.shares_names && !script_program.is_arriving_code)
             .then(|| crate::known_functions::KnownFunctions::read_program(&mut script_program));
         share_arguments(&mut script_program)?;
         #[cfg(not(nphp_runtime))]
-        {
+        if !script_program.is_arriving_code {
             crate::plain_names::keep_plain_names(&mut script_program);
             if crate::shared_names::has_worked_names(&mut script_program) {
                 // A call may give a variable by its name to `&$name`.
@@ -652,8 +721,7 @@ impl ProgramReader {
             returned_type: None,
             gives_reference: false,
             notice_items,
-            #[cfg(not(nphp_runtime))]
-            static_slot_items: BTreeSet::new(),
+            static_slot_items: SlotSet::default(),
             program_reader: self,
         };
         let statement_list = file_parser.parse_statement_list(ListEnd::FileEnd)?;
@@ -765,6 +833,14 @@ impl ProgramReader {
         self.uses_globals = true;
         self.scope_items[0].finds_variables_by_name = true;
         ScriptExpression::ListGlobals { line_number }
+    }
+
+    /// Notes that a variable found by its name is given a reference: one of
+    /// the scope being read, or of the script's own.
+    fn note_shared_name(&mut self) {
+        self.shares_names = true;
+        self.links_globals |= self.uses_globals;
+        self.find_scope().links_names = true;
     }
 
     /// `unset($GLOBALS[<name>])` with this name.
@@ -1104,8 +1180,7 @@ struct FileParser<'reader> {
     /// What PHP warns about in how the file is written, so far.
     notice_items: Vec<SourceNotice>,
     /// The `static` variables of the file's own code, by slot.
-    #[cfg(not(nphp_runtime))]
-    static_slot_items: BTreeSet<usize>,
+    static_slot_items: SlotSet,
     program_reader: &'reader mut ProgramReader,
 }
 
@@ -1416,10 +1491,7 @@ impl<'reader> FileParser<'reader> {
             }
             TokenKind::NameWord(_) if word_kind == word!("global") => {
                 self.skip_token();
-                self.refuse_arriving_link(source_token.line_number)?;
-                #[cfg(not(nphp_runtime))]
-                self.parse_global(statement_list)?;
-                Ok(())
+                self.parse_global(statement_list)
             }
             TokenKind::NameWord(_)
                 if word_kind == word!("static")
@@ -1429,10 +1501,7 @@ impl<'reader> FileParser<'reader> {
                     ) =>
             {
                 self.skip_token();
-                self.refuse_arriving_link(source_token.line_number)?;
-                #[cfg(not(nphp_runtime))]
-                self.parse_static(statement_list)?;
-                Ok(())
+                self.parse_static(statement_list)
             }
             TokenKind::CastMark("void") => {
                 self.skip_token();
@@ -1510,20 +1579,7 @@ impl<'reader> FileParser<'reader> {
         }
     }
 
-    /// Refuses `global` and `static` in code that arrives while the script
-    /// runs, which is all the code the program's runtime reads.
-    fn refuse_arriving_link(&self, line_number: u32) -> Result<(), ScriptError> {
-        match self.program_reader.is_eval_code {
-            true => Err(refuse_named_reference(&CallPlace {
-                file_name: self.file_name.to_string(),
-                line_number,
-            })),
-            false => Ok(()),
-        }
-    }
-
     /// After `global`: `$name, $other;`, as one statement each.
-    #[cfg(not(nphp_runtime))]
     fn parse_global(
         &mut self,
         statement_list: &mut Vec<ScriptStatement>,
@@ -1552,19 +1608,9 @@ impl<'reader> FileParser<'reader> {
             self.check_linked_name(variable_name, "global")?;
             // PHP makes a variable of that name, which nothing can read.
             if variable_name != "GLOBALS" {
-                self.note_reference(line_number);
-                let global_place = CallPlace {
-                    file_name: self.file_name.to_string(),
-                    line_number,
-                };
-                self.program_reader.global_place.get_or_insert(global_place);
-                let global_index = self.program_reader.find_global_index(variable_name);
-                self.program_reader.uses_globals = true;
-                self.add_linked(
-                    variable_name,
-                    (LinkedPlace::GlobalVariable(global_index), None),
-                    statement_list,
-                );
+                self.program_reader.uses_references = true;
+                self.program_reader.links_globals = true;
+                self.add_global(variable_name, line_number, statement_list);
             }
             if !self.is_mark_next(mark!(",")) {
                 return self.expect_list_end();
@@ -1576,7 +1622,6 @@ impl<'reader> FileParser<'reader> {
     /// `$$name` or `${<name>}` after `global`: the name when it is written
     /// in the script (`${'name'}`), else the statement that links the
     /// variables that have it.
-    #[cfg(not(nphp_runtime))]
     fn parse_global_name(
         &mut self,
         line_number: u32,
@@ -1596,11 +1641,11 @@ impl<'reader> FileParser<'reader> {
                 ));
             }
         };
-        self.note_reference(line_number);
+        self.program_reader.uses_references = true;
         self.program_reader.mark_any_variable();
         self.program_reader.scope_items[0].finds_variables_by_name = true;
         self.program_reader.uses_globals = true;
-        self.note_shared_name(line_number);
+        self.program_reader.note_shared_name();
         statement_list.push(ScriptStatement::EvaluateExpression(
             ScriptExpression::LinkNames {
                 name_value,
@@ -1611,7 +1656,6 @@ impl<'reader> FileParser<'reader> {
     }
 
     /// After `static`: `$name = <value>, $other;`, as one statement each.
-    #[cfg(not(nphp_runtime))]
     fn parse_static(
         &mut self,
         statement_list: &mut Vec<ScriptStatement>,
@@ -1631,7 +1675,7 @@ impl<'reader> FileParser<'reader> {
                     line_number,
                 ));
             }
-            self.note_reference(line_number);
+            self.program_reader.uses_references = true;
             let variable_slot = self.program_reader.find_variable_slot(variable_name);
             let initial_value = if self.is_mark_next(mark!("=")) {
                 self.skip_token();
@@ -1643,15 +1687,17 @@ impl<'reader> FileParser<'reader> {
                 Some(_) => &mut self.program_reader.find_scope().static_slot_items,
                 None => &mut self.static_slot_items,
             };
-            if !static_slot_items.insert(variable_slot) {
+            if !static_slot_items.add_slot(variable_slot) {
                 return Err(self.create_error(
                     ErrorKind::DeclarationMistake,
                     format!("Duplicate declaration of static variable ${variable_name}"),
                     line_number,
                 ));
             }
-            if self.program_reader.find_scope().closure_statics.is_some() {
-                statement_list.extend(self.create_closure_static(
+            if self.program_reader.is_eval_code
+                || self.program_reader.find_scope().closure_statics.is_some()
+            {
+                statement_list.extend(self.create_static(
                     variable_slot,
                     initial_value,
                     line_number,
@@ -1662,17 +1708,21 @@ impl<'reader> FileParser<'reader> {
                 self.skip_token();
                 continue;
             }
-            // One slot for its value, and one for whether it has its first.
-            let static_index = self.program_reader.static_count;
-            self.program_reader.static_count += 2;
-            self.add_linked(
-                variable_name,
-                (
-                    LinkedPlace::StaticVariable(static_index),
-                    Some(initial_value),
-                ),
-                statement_list,
-            );
+            #[cfg(not(nphp_runtime))]
+            {
+                // One slot for its value, and one for whether it has its
+                // first.
+                let static_index = self.program_reader.static_count;
+                self.program_reader.static_count += 2;
+                self.add_linked(
+                    variable_name,
+                    (
+                        LinkedPlace::StaticVariable(static_index),
+                        Some(initial_value),
+                    ),
+                    statement_list,
+                );
+            }
             if !self.is_mark_next(mark!(",")) {
                 return self.expect_list_end();
             }
@@ -1680,68 +1730,98 @@ impl<'reader> FileParser<'reader> {
         }
     }
 
-    /// `static $name = <value>;` in a closure, which has one of its own
-    /// for each closure made: the closure takes along a reference that
-    /// keeps it.
-    #[cfg(not(nphp_runtime))]
-    fn create_closure_static(
+    /// `static $name = <value>;` where no slot of the program's own frame
+    /// keeps the value: a variable with a name no script can write does,
+    /// and the statement gives `$name` a reference to it. In a closure,
+    /// which has one of its own for each closure made, that is one it
+    /// takes along; in a function that code arriving while the script runs
+    /// declares, one of the script's own, which lives as long as the
+    /// function; in that code itself, whose `static` variables are new each
+    /// time it runs, one of its scope.
+    fn create_static(
         &mut self,
         variable_slot: usize,
         initial_value: ScriptExpression,
         line_number: u32,
     ) -> Vec<ScriptStatement> {
         let mut statement_list = Vec::new();
-        let value_slot = match crate::linked_variables::is_written_value(&initial_value) {
-            true => self.add_closure_static(initial_value),
-            false => {
-                // Its first value is worked out once, by the first call
-                // that comes here.
-                let value_slot = self
-                    .add_closure_static(ScriptExpression::ConstantValue(ScriptConstant::NullValue));
-                let ready_slot = self.add_closure_static(ScriptExpression::ConstantValue(
-                    ScriptConstant::BooleanValue(false),
-                ));
-                let create_step = |assigned_slot, assigned_value| {
-                    ScriptStatement::EvaluateExpression(ScriptExpression::AssignVariable {
-                        variable_slot: assigned_slot,
-                        assigned_value: Box::new(assigned_value),
-                        line_number,
-                    })
-                };
-                statement_list.push(ScriptStatement::IfBranch {
-                    branch_items: vec![ConditionBranch {
-                        condition_value: ScriptExpression::NotValue(Box::new(
-                            ScriptExpression::VariableRead {
-                                variable_slot: ready_slot,
-                                line_number,
-                            },
-                        )),
-                        body_list: vec![
-                            create_step(value_slot, initial_value),
-                            create_step(
-                                ready_slot,
-                                ScriptExpression::ConstantValue(ScriptConstant::BooleanValue(true)),
-                            ),
-                        ],
-                    }],
-                    else_list: Vec::new(),
-                });
-                value_slot
-            }
-        };
-        statement_list.push(ScriptStatement::EvaluateExpression(
-            ScriptExpression::AssignReference {
-                assign_target: AssignTarget::VariableSlot(variable_slot),
-                source_target: AssignTarget::VariableSlot(value_slot),
+        let is_closure = self.program_reader.find_scope().closure_statics.is_some();
+        let value_place = if is_closure && is_written_value(&initial_value) {
+            let value_slot = self.add_closure_static(initial_value);
+            ScriptExpression::VariableRead {
+                variable_slot: value_slot,
                 line_number,
-            },
-        ));
+            }
+        } else {
+            // Its first value is worked out once, by the first call that
+            // comes here: the second variable says whether it was.
+            let [value_place, ready_place] = [(); 2].map(|()| self.add_static_place(line_number));
+            statement_list.push(ScriptStatement::IfBranch {
+                branch_items: vec![ConditionBranch {
+                    condition_value: ScriptExpression::NotValue(Box::new(
+                        ScriptExpression::CheckPresent {
+                            checked_items: vec![ready_place.clone()],
+                        },
+                    )),
+                    body_list: [
+                        (value_place.clone(), initial_value),
+                        (
+                            ready_place,
+                            ScriptExpression::ConstantValue(ScriptConstant::BooleanValue(true)),
+                        ),
+                    ]
+                    .into_iter()
+                    .map(|(written_place, written_value)| {
+                        create_write_step(written_place, written_value)
+                    })
+                    .collect(),
+                }],
+                else_list: Vec::new(),
+            });
+            value_place
+        };
+        statement_list.extend(create_link_step(variable_slot, value_place, line_number));
         statement_list
+    }
+
+    /// One more variable that keeps a value for a `static` one, with none
+    /// yet: how it is read.
+    fn add_static_place(&mut self, line_number: u32) -> ScriptExpression {
+        let is_closure = self.program_reader.find_scope().closure_statics.is_some();
+        if is_closure {
+            let variable_slot =
+                self.add_closure_static(ScriptExpression::ConstantValue(ScriptConstant::NullValue));
+            return ScriptExpression::VariableRead {
+                variable_slot,
+                line_number,
+            };
+        }
+        let static_name = format!(
+            "{}{}",
+            crate::value_rules::CLOSURE_STATIC_MARK,
+            take_static_number()
+        );
+        if self.running_function.is_none() {
+            let variable_slot = self
+                .program_reader
+                .find_scope()
+                .variable_names
+                .add_name(&static_name);
+            return ScriptExpression::VariableRead {
+                variable_slot,
+                line_number,
+            };
+        }
+        let name_value =
+            ScriptExpression::ConstantValue(ScriptConstant::TextBytes(static_name.into_bytes()));
+        ScriptExpression::VariableByName {
+            name_value: Box::new(self.program_reader.create_global_name(name_value)),
+            line_number,
+        }
     }
 
     /// One more reference the closure being read has of its own; gives its
     /// slot, whose name no script can write.
-    #[cfg(not(nphp_runtime))]
     fn add_closure_static(&mut self, start_value: ScriptExpression) -> usize {
         let function_scope = self.program_reader.find_scope();
         let closure_statics = function_scope.closure_statics.get_or_insert_default();
@@ -1753,6 +1833,34 @@ impl<'reader> FileParser<'reader> {
         let static_slot = function_scope.variable_names.add_name(&static_name);
         closure_statics.push((static_slot, start_value));
         static_slot
+    }
+
+    /// `global $name;`.
+    fn add_global(
+        &mut self,
+        variable_name: &str,
+        line_number: u32,
+        statement_list: &mut Vec<ScriptStatement>,
+    ) {
+        #[cfg(not(nphp_runtime))]
+        if !self.program_reader.is_eval_code {
+            let global_index = self.program_reader.find_global_index(variable_name);
+            self.program_reader.uses_globals = true;
+            self.add_linked(
+                variable_name,
+                (LinkedPlace::GlobalVariable(global_index), None),
+                statement_list,
+            );
+            return;
+        }
+        let name_value =
+            ScriptExpression::ConstantValue(ScriptConstant::TextBytes(variable_name.into()));
+        let global_place = ScriptExpression::VariableByName {
+            name_value: Box::new(self.program_reader.create_global_name(name_value)),
+            line_number,
+        };
+        let variable_slot = self.program_reader.find_variable_slot(variable_name);
+        statement_list.extend(create_link_step(variable_slot, global_place, line_number));
     }
 
     #[cfg(not(nphp_runtime))]
@@ -1771,7 +1879,6 @@ impl<'reader> FileParser<'reader> {
         })));
     }
 
-    #[cfg(not(nphp_runtime))]
     fn check_linked_name(&self, variable_name: &str, link_word: &str) -> Result<(), ScriptError> {
         if variable_name != "this" {
             return Ok(());
@@ -1785,7 +1892,6 @@ impl<'reader> FileParser<'reader> {
     }
 
     /// The end of a statement where `,` could go on.
-    #[cfg(not(nphp_runtime))]
     fn expect_list_end(&mut self) -> Result<(), ScriptError> {
         match self.peek_token().token_kind {
             TokenKind::PunctuationMark(mark!(";")) | TokenKind::CloseTag => {
@@ -1821,7 +1927,7 @@ impl<'reader> FileParser<'reader> {
                     self.program_reader
                         .find_unset_scope()
                         .slot_items
-                        .insert(*variable_slot);
+                        .add_slot(*variable_slot);
                 }
                 AssignTarget::NamedVariable { name_value, .. } => match **name_value {
                     ScriptExpression::GlobalName { global_index, .. } => {
@@ -2064,7 +2170,7 @@ impl<'reader> FileParser<'reader> {
     ) -> Result<ScriptExpression, ScriptError> {
         let return_value =
             return_value.unwrap_or(ScriptExpression::ConstantValue(ScriptConstant::NullValue));
-        let shared_value = self.share_expression(return_value, line_number)?;
+        let shared_value = self.share_expression(return_value)?;
         Ok(match shared_value.is_shared_element() {
             true => shared_value,
             false => create_shared_call(shared_value, SharedUse::GivenReference, line_number),
@@ -2353,7 +2459,7 @@ impl<'reader> FileParser<'reader> {
         self.expect_mark(mark!(")"))?;
         let walked_value = if value_target.has_shared_target() {
             // What a function that gives a reference gives is walked itself.
-            match self.share_expression(walked_value, line_number)? {
+            match self.share_expression(walked_value)? {
                 ScriptExpression::ShareVariable { variable_slot } => {
                     ScriptExpression::WalkVariable { variable_slot }
                 }
@@ -2382,8 +2488,8 @@ impl<'reader> FileParser<'reader> {
         if !self.is_mark_next(mark!("&")) {
             return self.parse_walk_target();
         }
-        let mark_line = self.take_line();
-        self.note_reference(mark_line);
+        self.skip_token();
+        self.program_reader.uses_references = true;
         let start_line = self.peek_token().line_number;
         let shared_target = match self.parse_walk_target()? {
             AssignTarget::ElementList { .. } => {
@@ -2393,61 +2499,32 @@ impl<'reader> FileParser<'reader> {
                     start_line,
                 ));
             }
-            shared_target => self.check_shared_target(shared_target, mark_line)?,
+            shared_target => self.note_linked_target(shared_target),
         };
         Ok(AssignTarget::SharedTarget(Box::new(shared_target)))
     }
 
-    /// Keeps where the scope's first `&` is.
-    fn note_reference(&mut self, mark_line: u32) {
-        let reference_place = CallPlace {
-            file_name: self.file_name.to_string(),
-            line_number: mark_line,
-        };
-        self.program_reader.uses_references = true;
-        self.program_reader
-            .find_scope()
-            .reference_place
-            .get_or_insert(reference_place);
-    }
-
-    /// Notes that a variable found by its name is given a reference. It may
-    /// be one of the script's own, which code that arrives while the script
-    /// runs reads as plain ones.
-    fn note_shared_name(&mut self, line_number: u32) {
-        let shared_name_place = CallPlace {
-            file_name: self.file_name.to_string(),
-            line_number,
-        };
-        self.program_reader.shares_names = true;
-        self.program_reader
-            .shared_name_place
-            .get_or_insert(shared_name_place);
-    }
-
-    /// Notes a reference of a variable found by its name, which code that
-    /// arrives while the script runs can't have yet.
-    fn check_shared_target(
-        &mut self,
-        shared_target: AssignTarget,
-        mark_line: u32,
-    ) -> Result<AssignTarget, ScriptError> {
+    /// Notes a reference of a variable found by its name.
+    fn note_shared_target(&mut self, shared_target: AssignTarget) -> AssignTarget {
         let base_target = match &shared_target {
             AssignTarget::TextOffset { base_target, .. } => &**base_target,
             _ => &shared_target,
         };
-        if matches!(base_target, AssignTarget::VariableSlot(_)) {
-            return Ok(shared_target);
+        if !matches!(base_target, AssignTarget::VariableSlot(_)) {
+            self.program_reader.note_shared_name();
         }
-        if cfg!(not(nphp_runtime)) {
-            self.note_shared_name(mark_line);
-            return Ok(shared_target);
+        shared_target
+    }
+
+    /// What is given another reference: one of the script's variables, by
+    /// `$GLOBALS`, lets go of the one it had, as `unset` does.
+    fn note_linked_target(&mut self, linked_target: AssignTarget) -> AssignTarget {
+        if let AssignTarget::NamedVariable { name_value, .. } = &linked_target
+            && let ScriptExpression::GlobalName { global_index, .. } = **name_value
+        {
+            self.program_reader.mark_global_unset(global_index);
         }
-        Err(self.create_error(
-            ErrorKind::NotSupported,
-            "a reference (\"&\") to a variable found by its name".to_string(),
-            mark_line,
-        ))
+        self.note_shared_target(linked_target)
     }
 
     /// A value whose elements become references: the variable or the
@@ -2455,24 +2532,21 @@ impl<'reader> FileParser<'reader> {
     fn share_expression(
         &mut self,
         script_expression: ScriptExpression,
-        line_number: u32,
     ) -> Result<ScriptExpression, ScriptError> {
         let Some(changed_target) = find_changed_target(&script_expression) else {
             return Ok(script_expression);
         };
-        self.note_reference(line_number);
+        self.program_reader.uses_references = true;
         self.program_reader.find_unset_scope().changes_in_place = true;
-        Ok(
-            match self.check_shared_target(changed_target, line_number)? {
-                AssignTarget::VariableSlot(variable_slot) => {
-                    ScriptExpression::ShareVariable { variable_slot }
-                }
-                element_target => ScriptExpression::ShareElement {
-                    element_target,
-                    is_argument: false,
-                },
+        Ok(match self.note_shared_target(changed_target) {
+            AssignTarget::VariableSlot(variable_slot) => {
+                ScriptExpression::ShareVariable { variable_slot }
+            }
+            element_target => ScriptExpression::ShareElement {
+                element_target,
+                is_argument: false,
             },
-        )
+        })
     }
 
     /// After `&`: the variable or the element to share, or the call of a
@@ -2481,7 +2555,7 @@ impl<'reader> FileParser<'reader> {
         &mut self,
         mark_line: u32,
     ) -> Result<Result<AssignTarget, ScriptExpression>, ScriptError> {
-        self.note_reference(mark_line);
+        self.program_reader.uses_references = true;
         let start_line = self.peek_token().line_number;
         let primary_value = self.parse_primary()?;
         self.refuse_whole_globals(&primary_value, mark_line)?;
@@ -2491,7 +2565,7 @@ impl<'reader> FileParser<'reader> {
             false => primary_value,
         };
         match self.create_changed_target(start_value, key_items) {
-            Ok((shared_target, _)) => self.check_shared_target(shared_target, mark_line).map(Ok),
+            Ok((shared_target, _)) => Ok(Ok(self.note_shared_target(shared_target))),
             Err((
                 call_value @ (ScriptExpression::CallFunction { .. }
                 | ScriptExpression::NamedCall(_)
@@ -2694,7 +2768,7 @@ impl<'reader> FileParser<'reader> {
         let mut source_value = Box::new(self.parse_choice()?);
         self.leave_nesting();
         if has_shared_pattern(&pattern_items) {
-            source_value = Box::new(self.share_expression(*source_value, operator_line)?);
+            source_value = Box::new(self.share_expression(*source_value)?);
             if source_value.is_call_result() {
                 return Err(self.create_error(
                     ErrorKind::NotSupported,
@@ -3850,7 +3924,7 @@ impl<'reader> FileParser<'reader> {
             if let Some(first_name) = argument_list.name_items.first() {
                 self.program_reader
                     .found_argument_names
-                    .insert(first_name.argument_name.as_str().into());
+                    .add_name(&first_name.argument_name);
             }
             inner_value = argument_list.create_found_call(inner_value);
             let key_items = self.parse_key_list()?;
@@ -4245,7 +4319,7 @@ impl<'reader> FileParser<'reader> {
         line_number: u32,
     ) -> Result<ScriptExpression, ScriptError> {
         let mark_line = self.take_line();
-        let assign_target = self.check_shared_target(assign_target, mark_line)?;
+        let assign_target = self.note_linked_target(assign_target);
         Ok(match self.parse_shared_value(mark_line)? {
             Ok(source_target) => ScriptExpression::AssignReference {
                 assign_target,
@@ -5063,22 +5137,17 @@ impl<'reader> FileParser<'reader> {
             .collect();
         // A `static` of a name after `use` is one too many, as a second
         // `static` is.
-        #[cfg(not(nphp_runtime))]
-        function_scope.static_slot_items.extend(
-            captured_items
-                .iter()
-                .map(|captured_variable| captured_variable.variable_slot),
-        );
+        for captured_variable in &captured_items {
+            function_scope
+                .static_slot_items
+                .add_slot(captured_variable.variable_slot);
+        }
         if parameter_items
             .iter()
             .any(|function_parameter| function_parameter.is_reference)
             || use_items.iter().any(|use_item| use_item.is_reference)
         {
             self.program_reader.uses_references = true;
-            function_scope.reference_place = Some(CallPlace {
-                file_name: self.file_name.to_string(),
-                line_number,
-            });
         }
         self.program_reader.scope_items.push(function_scope);
         let outer_scope = core::mem::take(&mut self.control_scope);
@@ -5116,7 +5185,14 @@ impl<'reader> FileParser<'reader> {
             .pop()
             .expect("the function's scope was pushed");
         let statement_list = body_result?;
-        function_scope.refuse_named_references(false)?;
+        self.program_reader.links_globals |= function_scope.runs_arriving_code;
+        if self.program_reader.is_eval_code
+            && (function_scope.runs_arriving_code || function_scope.links_names)
+        {
+            self.program_reader
+                .sharing_scopes
+                .push(Some(function_index as u32));
+        }
         if function_scope.includes_checked {
             let checked_function_items = &mut self.program_reader.checked_function_items;
             checked_function_items.push(function_index);
@@ -5381,7 +5457,7 @@ impl<'reader> FileParser<'reader> {
             }
             let variable_slot = self.program_reader.find_variable_slot(variable_name);
             value_items.push(CapturedValue::GivenValue(if *is_reference {
-                self.note_reference(*line_number);
+                self.program_reader.uses_references = true;
                 ScriptExpression::ShareVariable { variable_slot }
             } else {
                 ScriptExpression::VariableRead {
@@ -5897,11 +5973,10 @@ impl<'reader> FileParser<'reader> {
     /// What [`Self::is_new_element_next`] saw: only a parameter by reference
     /// can have it.
     fn parse_new_element(&mut self) -> Result<ScriptExpression, ScriptError> {
-        let start_line = self.peek_token().line_number;
         let element_target = self.parse_walk_target()?;
         self.program_reader.gives_new_elements = true;
         Ok(ScriptExpression::ShareElement {
-            element_target: self.check_shared_target(element_target, start_line)?,
+            element_target: self.note_shared_target(element_target),
             is_argument: true,
         })
     }
@@ -6049,7 +6124,7 @@ impl<'reader> FileParser<'reader> {
             {
                 self.program_reader
                     .found_argument_names
-                    .insert(first_name.argument_name.as_str().into());
+                    .add_name(&first_name.argument_name);
             }
             // They work on the variables here, whatever their names are.
             if matches!(lower_name, "compact" | "extract" | "get_defined_vars") {

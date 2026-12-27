@@ -23,8 +23,8 @@ use crate::direct_lexer::{DirectKind, DirectToken, DirectTokens, read_direct_tok
 use crate::extension_registry::{find_constant, find_function_name};
 use crate::scope_names::ScopeNames;
 use crate::script_program::{
-    AssignTarget, CombineOperator, IncludeKind, LogicOperator, ScriptConstant, ScriptFile,
-    ScriptFunction, ScriptProgram, UnsetScope,
+    AssignTarget, CombineOperator, LogicOperator, ScriptConstant, ScriptFile, ScriptFunction,
+    ScriptProgram, UnsetScope,
 };
 use crate::script_reader::{
     create_extension_constant, find_folder_path, is_php_constant, is_php_function,
@@ -132,6 +132,7 @@ pub fn read_direct_program(
         linked_global_slots: Vec::new(),
         shares_names: false,
         sharing_scopes: Vec::new(),
+        links_globals: false,
         links_known_names: false,
         static_count: 0,
         static_start_items: Vec::new(),
@@ -193,7 +194,7 @@ fn find_unset_scope(direct_tokens: &DirectTokens) -> Option<UnsetScope> {
                 DirectKind::VariableSlot => {
                     unset_scope
                         .slot_items
-                        .insert(inner_token.token_number as usize);
+                        .add_slot(inner_token.token_number as usize);
                 }
                 _ if inner_token.is_mark(mark!(",")) => {}
                 _ => return None,
@@ -2348,36 +2349,17 @@ impl DirectReader<'_> {
                 return self.read_match(wanted_slot);
             }
         }
-        let include_kind = if word_kind == word!("include") {
-            Some(IncludeKind::IncludeEach)
-        } else if word_kind == word!("require_once") {
-            Some(IncludeKind::RequireOnce)
-        } else if word_kind == word!("require") {
-            Some(IncludeKind::RequireEach)
-        } else if word_kind == word!("include_once") {
-            Some(IncludeKind::IncludeOnce)
-        } else {
-            None
-        };
-        if let Some(include_kind) = include_kind {
-            self.enter_nesting()?;
-            let path_value = self.read_expression(None)?;
-            self.nesting_depth -= 1;
-            let path_compiled = self.finish_value(path_value)?;
-            return Some(PendingValue::create_called(
-                PendingKind::LastInstruction(
-                    CodeInstruction::IncludePath {
-                        target_slot: 0,
-                        path_operand: path_compiled.value_operand,
-                        frame_index: 0,
-                        file_index: 0,
-                        line_number,
-                        include_kind,
-                    },
-                    create_place(line_number, [path_compiled.read_line, 0]),
-                ),
-                line_number,
-            ));
+        // What it includes may give any variable here a reference, which the
+        // other reader's steps look for.
+        if [
+            word!("include"),
+            word!("require_once"),
+            word!("require"),
+            word!("include_once"),
+        ]
+        .contains(&word_kind)
+        {
+            return None;
         }
         if is_call {
             return None;
@@ -3230,7 +3212,7 @@ mod direct_reader_tests {
             );
         }
         let mut whole_program: ScriptProgram =
-            read_included_code(source_bytes, code_name, code_places, &outer_names)
+            read_included_code(source_bytes, code_name, code_places, (&outer_names, false))
                 .unwrap_or_else(|script_error| panic!("{code_name}: {script_error}"));
         let whole_bytecode = compile_bytecode(&mut whole_program);
         // Their order says nothing: no instruction has their numbers.
