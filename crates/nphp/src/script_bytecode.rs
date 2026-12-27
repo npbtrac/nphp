@@ -2519,7 +2519,6 @@ fn copy_plain_body(
             CodeInstruction::ReadShared {
                 target_slot,
                 variable_slot,
-                is_taken: false,
                 ..
             } if variable_slot == value_slot => CodeInstruction::CopyValue {
                 target_slot,

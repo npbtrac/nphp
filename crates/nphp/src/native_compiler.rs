@@ -14821,7 +14821,6 @@ fn find_shared_change(
         CodeInstruction::ReadShared {
             target_slot,
             variable_slot: shared_slot,
-            is_taken: false,
             ..
         },
         change_step,
