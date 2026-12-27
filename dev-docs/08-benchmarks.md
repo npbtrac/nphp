@@ -3412,8 +3412,10 @@ compiled, and `eval` with none of it 13% slower interpreted:
   read and write, the 50 files of `script-epic-12-include.php` took 852 KB
   of machine code (520 KB before), and the program over 10% of PHP's memory
   on GitHub's machines, its limit. Outside loops and functions these steps,
-  the arithmetic on what they read and the release of an old value now only
-  call a routine, and all warnings of a program share one: 520 KB again.
+  the arithmetic on what they read, `rand` and the release of an old value
+  now only call a routine, and all warnings and errors of a program share
+  one: 464 KB. Linux's count of a program's memory differs by up to 100 KB
+  from one of those machines to another, so a limit needs that much room.
 - **The step that adds an instruction is there once** in the part of a
   compiled program that reads `eval` code: 37 KB less of it, in the same
   time.
