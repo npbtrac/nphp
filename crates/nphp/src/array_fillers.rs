@@ -123,12 +123,28 @@ impl ArrayValue {
                 }
             };
         }
+        ArrayValue::create_short_run(
+            item_count,
+            (item_run.first_number, item_run.number_step),
+            create_item,
+        )
+    }
+
+    /// [`Self::create_run_list`] one by one: apart from it, so that its
+    /// usual way keeps no registers.
+    #[allow(dead_code)]
+    #[inline(never)]
+    fn create_short_run(
+        item_count: usize,
+        (first_number, number_step): (i64, i64),
+        create_item: impl Fn(i64) -> ItemValue,
+    ) -> Option<ArrayValue> {
         let mut list_filler = ListFiller::create_filler(item_count)?;
-        let mut item_number = item_run.first_number;
+        let mut item_number = first_number;
         for _ in 0..item_count {
             // Safety: as many as the list was made for.
             unsafe { list_filler.add_item(create_item(item_number)) };
-            item_number = item_number.wrapping_add(item_run.number_step);
+            item_number = item_number.wrapping_add(number_step);
         }
         Some(list_filler.finish_list())
     }

@@ -1200,7 +1200,7 @@ fn count_range_floats(start_float: f64, last_float: f64, float_step: f64) -> f64
 }
 
 /// [`create_float_range`] with no message: `None` past a memory limit, and
-/// for one that is too long.
+/// for one that is too long. The numbers are finite.
 #[inline(never)]
 pub fn fill_float_range(start_float: f64, last_float: f64, float_step: f64) -> Option<ArrayValue> {
     // Of two that are the same the step may be anything.
@@ -1209,30 +1209,52 @@ pub fn fill_float_range(start_float: f64, last_float: f64, float_step: f64) -> O
     } else {
         count_range_floats(start_float, last_float, float_step)
     };
-    if wanted_count >= MOST_RANGE_COUNT as f64 {
+    if wanted_count.is_nan() || wanted_count >= MOST_RANGE_COUNT as f64 {
         return None;
     }
     // Halves up, as PHP rounds it: of a number from 1 up the sum is exact,
     // or past the next whole one either way.
-    let number_count = (wanted_count + 0.5) as u32 as usize;
-    let signed_step = if start_float > last_float {
-        -float_step
-    } else {
-        float_step
+    // Safety: it is from 1 up, and less than an `i32` can be.
+    let number_count = unsafe { (wanted_count + 0.5).to_int_unchecked::<i32>() };
+    let is_down = start_float > last_float;
+    let signed_step = if is_down { -float_step } else { float_step };
+    let is_past_end = |number_index: i32| {
+        let range_float = start_float + f64::from(number_index) * signed_step;
+        if is_down {
+            range_float < last_float
+        } else {
+            range_float > last_float
+        }
     };
-    let find_float = |number_index: usize| start_float + number_index as f64 * signed_step;
-    let (high_float, low_float) = (start_float.max(last_float), start_float.min(last_float));
+    #[cfg(any(not(nphp_runtime), nphp_takes_spares))]
+    if number_count >= RUN_STEP as i32 && !is_past_end(number_count - 1) && has_fused_path() {
+        // Safety: the processor has AVX2.
+        return unsafe {
+            ArrayValue::create_float_list(number_count as usize, start_float, signed_step)
+        };
+    }
     // Each is as far as the one before or farther, so only the last ones
     // can be past the end.
     let mut given_count = number_count;
-    while given_count > 1 && !(low_float..=high_float).contains(&find_float(given_count - 1)) {
+    while given_count > 1 && is_past_end(given_count - 1) {
         given_count -= 1;
     }
-    #[cfg(any(not(nphp_runtime), nphp_takes_spares))]
-    if given_count >= RUN_STEP && given_count == number_count && has_fused_path() {
-        // Safety: the processor has AVX2.
-        return unsafe { ArrayValue::create_float_list(given_count, start_float, signed_step) };
-    }
+    fill_float_list(
+        (number_count as usize, given_count as usize),
+        start_float,
+        signed_step,
+    )
+}
+
+/// The first of [`fill_float_range`]'s numbers, one by one: apart from it,
+/// so that its usual way keeps no registers. The list has room for as many
+/// as PHP's has.
+#[inline(never)]
+fn fill_float_list(
+    (number_count, given_count): (usize, usize),
+    start_float: f64,
+    signed_step: f64,
+) -> Option<ArrayValue> {
     let mut list_filler = ListFiller::create_filler(number_count)?;
     // Safety: as many as the list was made for, or fewer.
     unsafe {
@@ -1242,7 +1264,7 @@ pub fn fill_float_range(start_float: f64, last_float: f64, float_step: f64) -> O
         )));
         for number_index in 1..given_count {
             list_filler.add_item(ItemValue::create_number(NumberValue::FloatNumber(
-                find_float(number_index),
+                start_float + number_index as f64 * signed_step,
             )));
         }
     }

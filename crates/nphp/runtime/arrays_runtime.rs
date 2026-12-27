@@ -125,6 +125,7 @@ use value_types::CallRule;
 /// # Safety
 /// The first `call_facts & 0xFF` addresses are of cells with values.
 #[unsafe(no_mangle)]
+#[inline(never)]
 pub unsafe extern "C" fn nphp_call_array(
     first_cell: *const ValueCell,
     second_cell: *const ValueCell,

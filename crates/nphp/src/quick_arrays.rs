@@ -626,6 +626,10 @@ fn create_whole_run(start_number: i64, last_number: i64, number_step: i64) -> Op
     .map(ItemValue::create_array)
 }
 
+/// The farthest two whole numbers are for [`create_float_run`]: more than
+/// PHP's longest range of steps of 1.
+const MOST_FLOAT_DISTANCE: f64 = (1_u64 << 40) as f64;
+
 /// `range` of whole numbers with a step that is a float.
 #[inline(always)]
 fn create_float_run(
@@ -638,9 +642,14 @@ fn create_float_run(
     };
     let (start_float, last_float) = (start_number as f64, last_number as f64);
     let float_distance = (start_float - last_float).abs();
-    // A step with nothing after its point gives whole numbers.
-    if !(float_step > 0.0 && float_step <= float_distance) || float_step == float_step as i64 as f64
+    if !(float_step > 0.0 && float_step <= float_distance && float_distance <= MOST_FLOAT_DISTANCE)
     {
+        return None;
+    }
+    // Safety: no more than the distance, which an `i64` holds.
+    let whole_step = unsafe { float_step.to_int_unchecked::<i64>() };
+    // A step with nothing after its point gives whole numbers.
+    if float_step == whole_step as f64 {
         return None;
     }
     fill_float_range(start_float, last_float, float_step)
