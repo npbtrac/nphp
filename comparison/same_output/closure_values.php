@@ -176,3 +176,24 @@ restore_error_handler();
 restore_error_handler();
 register_shutdown_function(function ($value) use (&$held) { echo "end $value $held\n"; }, 'one');
 $held = 'last';
+
+// Arrow functions take along what `global` and `static` linked.
+$linked_total = 3;
+function take_static()
+{
+    static $kept_count = 4, $empty_value;
+    $kept_count++;
+    $read_kept = fn() => $kept_count . '-' . ($empty_value ?? 'none');
+    $kept_count++;
+
+    return $read_kept() . '-' . $kept_count;
+}
+function take_global()
+{
+    global $linked_total, $missing_total;
+    $read_linked = fn() => fn() => $linked_total . '-' . ($missing_total ?? 'none');
+    $linked_total++;
+
+    return $read_linked()();
+}
+echo take_static(), ' ', take_static(), ' ', take_global(), ' ', take_global(), ' ', $linked_total, "\n";

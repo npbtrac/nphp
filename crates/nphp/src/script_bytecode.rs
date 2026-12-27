@@ -6731,10 +6731,17 @@ impl BlockCompiler {
                     self.compile_into(given_value, value_slot);
                     continue;
                 }
-                CapturedValue::ValueIfSet(taken_variable) => ClosureStep::CopyIfSet {
-                    source_slot: find_taken_slot(taken_variable)
-                        .expect("an arrow function takes variables along"),
-                },
+                CapturedValue::ValueIfSet(taken_variable) => {
+                    match find_taken_slot(taken_variable) {
+                        Some(source_slot) => ClosureStep::CopyIfSet { source_slot },
+                        // A variable linked by `global` or `static` always has
+                        // a value.
+                        None => {
+                            self.compile_into(taken_variable, value_slot);
+                            continue;
+                        }
+                    }
+                }
                 CapturedValue::NewReference(start_value) => {
                     self.compile_into(start_value, value_slot);
                     ClosureStep::WrapValue
