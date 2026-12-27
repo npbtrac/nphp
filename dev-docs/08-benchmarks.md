@@ -3408,14 +3408,17 @@ compiled, and `eval` with none of it 13% slower interpreted:
   another to it, as PHP adds in place. The short ways for numbers and the
   copies of function bodies didn't know such a read at first, and
   `found-references.php` took twice the time. They do now.
-- **Code that runs once is short.** With the look for a reference in each
-  read and write, the 50 files of `script-epic-12-include.php` took 852 KB
-  of machine code (520 KB before), and the program over 10% of PHP's memory
-  on GitHub's machines, its limit. Outside loops and functions these steps,
-  the arithmetic on what they read, `rand` and the release of an old value
-  now only call a routine, and all warnings and errors of a program share
-  one: 464 KB. Linux's count of a program's memory differs by up to 100 KB
-  from one of those machines to another, so a limit needs that much room.
+- **Code that runs once is short.** `script-epic-12-include.php` has 50
+  files, and how much memory its compiled program is said to use depends on
+  how many pages of it Linux maps: from 1,770 to 2,800 KiB in 30 runs on
+  GitHub's machines, on every branch, so it passed its limit (10% of PHP's,
+  about 2,470 KiB) only by chance. With every page mapped it took about
+  2,600 KiB before references, and more with a look for a reference in each
+  read and write. Outside loops and functions, reads, writes, arithmetic on
+  values of unknown kinds, `rand`, includes, releases of old values and the
+  looks for warnings and errors now call routines the whole program shares,
+  and each text and path is kept once: 416 KB of machine code (520 before
+  references, 852 with them at first), and about 2,440 KiB in all.
 - **The step that adds an instruction is there once** in the part of a
   compiled program that reads `eval` code: 37 KB less of it, in the same
   time.

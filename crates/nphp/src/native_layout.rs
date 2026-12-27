@@ -461,6 +461,9 @@ pub const STRICT_PLACE_FLAG: u32 = 1 << 31;
 pub const INTERNAL_PLACE_FLAG: u32 = 1 << 30;
 pub const PLACE_LENGTH_MASK: u32 = INTERNAL_PLACE_FLAG - 1;
 
+/// Where a place's record has the address of its file's path.
+pub const PLACE_PATH_OFFSET: usize = 16;
+
 /// The use count of a string that is never freed: one written in the
 /// script, kept in the program's constant data.
 pub const STATIC_COUNT: u64 = u64::MAX;

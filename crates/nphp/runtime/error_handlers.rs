@@ -10,7 +10,7 @@
 use crate::value_types::CallRule;
 use crate::closure_blocks::ClosureView;
 use crate::native_layout::{
-    CALLED_CLOSURE_ADDRESS, CLOSURE_TAG,    CALL_RULE_ADDRESS, INTERNAL_PLACE_FLAG, PLACE_LENGTH_MASK, STRICT_PLACE_FLAG,
+    CALLED_CLOSURE_ADDRESS, CLOSURE_TAG,    CALL_RULE_ADDRESS, INTERNAL_PLACE_FLAG, PLACE_LENGTH_MASK, PLACE_PATH_OFFSET, STRICT_PLACE_FLAG,
     FALSE_TAG, HANDLER_CALL_ADDRESS, HANDLER_STATE_ADDRESS, INTEGER_TAG, PENDING_SIZE,
     RETURN_CELL_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
@@ -763,17 +763,18 @@ pub unsafe fn call_level_handler(
     }
     let taken_handler = handler_state.take_handler();
     // A place's record: the line (4 bytes), the length of the path below
-    // the root (4), 8 more bytes, then the path (`runtime/stop_reports.rs`).
+    // the root (4), 8 more bytes, then the path's address
+    // (`runtime/call_places.rs`).
     let (place_line, place_part) = if place_record.is_null() {
         (0, &b""[..])
     } else {
         // Safety: nphp wrote the record in the program's constant data:
-        // the line, the path's length, 8 more bytes, then the path.
+        // the line, the path's length, 8 more bytes, the path's address.
         unsafe {
             (
                 *(place_record as *const u32),
                 core::slice::from_raw_parts(
-                    place_record.add(16),
+                    *(place_record.add(PLACE_PATH_OFFSET) as *const u64) as *const u8,
                     (*(place_record.add(4) as *const u32) & PLACE_LENGTH_MASK) as usize,
                 ),
             )

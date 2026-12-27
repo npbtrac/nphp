@@ -7,7 +7,8 @@
 //! - a place: the line (4 bytes), the length of the file's path below
 //!   the site's root (4, with [`STRICT_PLACE_FLAG`] and
 //!   [`INTERNAL_PLACE_FLAG`] in its top bits), the address of the record of the call copied
-//!   there (8; 0 for none), then the path's bytes;
+//!   there (8; 0 for none), the address of the path's bytes (8), which the
+//!   places of a file share;
 //! - a call copied into its caller: the call's line (4), the length of
 //!   the function's name (4), how many parameters (4), the length of the
 //!   caller's file's path (4), one more than how many values
@@ -36,7 +37,7 @@
 use crate::array_blocks::ArrayView;
 use crate::named_calls::NamedState;
 use crate::native_layout::{
-    DATA_ADDRESS, INTERNAL_PLACE_FLAG, PLACE_LENGTH_MASK, STRICT_PLACE_FLAG, TRACE_TABLE_FIELD,
+    DATA_ADDRESS, INTERNAL_PLACE_FLAG, PLACE_LENGTH_MASK, PLACE_PATH_OFFSET, STRICT_PLACE_FLAG, TRACE_TABLE_FIELD,
 };
 use crate::value_cells::ValueCell;
 use crate::value_rules::{
@@ -235,14 +236,15 @@ pub unsafe fn read_place<'record>(place_record: *const u8) -> (u32, &'record [u8
         return (0, b"", core::ptr::null());
     }
     // Safety: a record nphp wrote has its line, its path's length, the
-    // address of a copied call, then that many bytes of path.
+    // address of a copied call, then that of so many bytes of path.
     unsafe {
         let place_line = *(place_record as *const u32);
         let part_length = (*(place_record.add(4) as *const u32) & PLACE_LENGTH_MASK) as usize;
         let inline_record = *(place_record.add(8) as *const u64) as *const u8;
+        let path_start = *(place_record.add(PLACE_PATH_OFFSET) as *const u64) as *const u8;
         (
             place_line,
-            core::slice::from_raw_parts(place_record.add(16), part_length),
+            core::slice::from_raw_parts(path_start, part_length),
             inline_record,
         )
     }
