@@ -24,6 +24,7 @@ use crate::item_crossing::{
 use crate::php_messages::NoticeList;
 use crate::script_bytecode::{CodeInstruction, NO_RESULT_SLOT, StoredOperand, ValueOperand};
 use crate::script_program::ScriptConstant;
+use crate::script_value::SplitValue;
 use crate::value_rules::{
     ArithmeticOperator, CastKind, NumberValue, OffsetReadKind, PointerUse, StepDirection,
     ValueView, cast_value, compute_plain_numbers, find_text_key,
@@ -109,13 +110,13 @@ fn add_plain_item(
 fn write_found_item(
     slot_cells: &mut [ScriptValue],
     target_slot: u32,
-    found_result: Result<i64, ScriptValue>,
+    found_result: Result<i64, SplitValue>,
 ) {
     let target_cell = &mut slot_cells[target_slot as usize];
     match (found_result, target_cell) {
         (Ok(found_number), ScriptValue::IntegerNumber(held_number)) => *held_number = found_number,
-        (Ok(found_number), target_cell) => *target_cell = ScriptValue::IntegerNumber(found_number),
-        (Err(found_value), target_cell) => *target_cell = found_value,
+        (Ok(found_number), target_cell) => target_cell.put_whole(found_number),
+        (Err(found_value), target_cell) => target_cell.write_split(found_value),
     }
 }
 
@@ -300,11 +301,10 @@ impl QuickKey {
             && (self.key_slot == NO_KEY_SLOT || self.key_slot != changed_slot)
     }
 
-    /// The slot that has the key, if it is in one: never a slot for a
-    /// string written in the script.
+    /// The slot that has the key; `None` for a key written in the script.
     #[inline(always)]
-    pub(super) fn find_key_slot(self) -> u16 {
-        self.key_slot
+    pub(super) fn find_key_slot(self) -> Option<u16> {
+        (self.key_slot != NO_KEY_SLOT).then_some(self.key_slot)
     }
 
     /// The key with its slot read; `None` for a slot that holds no whole
@@ -1887,12 +1887,12 @@ pub(super) fn use_slot_pointer(
 pub(super) fn read_pointed_value(
     array_view: ArrayView<'_>,
     pointer_use: PointerUse,
-) -> Option<Result<i64, ScriptValue>> {
+) -> Option<Result<i64, SplitValue>> {
     let Some(item_place) = array_view.find_pointed_place() else {
-        return Some(Err(match pointer_use {
+        return Some(Err(SplitValue::create_split(match pointer_use {
             PointerUse::ReadKey => ScriptValue::NullValue,
             _ => ScriptValue::BooleanValue(false),
-        }));
+        })));
     };
     if pointer_use == PointerUse::ReadKey {
         return read_place_key(array_view, item_place);
@@ -1905,14 +1905,11 @@ pub(super) fn read_pointed_value(
 
 /// The key at a place that has a value; `None` past a memory limit.
 #[inline(always)]
-fn read_place_key(
-    array_view: ArrayView<'_>,
-    item_place: usize,
-) -> Option<Result<i64, ScriptValue>> {
+fn read_place_key(array_view: ArrayView<'_>, item_place: usize) -> Option<Result<i64, SplitValue>> {
     match array_view.find_place_text(item_place) {
-        Some(key_text) => Some(Err(ScriptValue::TextString(read_key_text(
-            item_place, key_text,
-        )?))),
+        Some(key_text) => Some(Err(SplitValue::create_split(ScriptValue::TextString(
+            read_key_text(item_place, key_text)?,
+        )))),
         None => match array_view.find_place_key(item_place) {
             ArrayKey::WholeNumber(key_number) => Some(Ok(key_number)),
             ArrayKey::TextKey(_) => None,
@@ -1942,7 +1939,7 @@ pub(super) fn walk_to_next(
     };
     let found_value = match item_value.read_whole() {
         Some(found_number) => Ok(found_number),
-        None => Err(read_item(item_value)?),
+        None => Err(split_item(item_value)?),
     };
     // The value, then the key: with one variable for both, it is the key.
     if key_slot == NO_RESULT_SLOT {
@@ -1950,9 +1947,9 @@ pub(super) fn walk_to_next(
     } else {
         let found_key = match place_key {
             Ok(key_number) => Ok(key_number),
-            Err(key_text) => Err(ScriptValue::TextString(read_key_text(
-                item_place, key_text,
-            )?)),
+            Err(key_text) => Err(SplitValue::create_split(ScriptValue::TextString(
+                read_key_text(item_place, key_text)?,
+            ))),
         };
         write_found_item(slot_cells, value_slot, found_value);
         write_found_item(slot_cells, key_slot, found_key);
@@ -2044,10 +2041,10 @@ pub(super) fn walk_to_compared(
 /// The value of an element a `foreach` walked to, for its variable: a
 /// whole number, or (`Err`) any other value.
 #[inline(always)]
-fn read_walked_value(item_value: &ItemValue) -> Option<Result<i64, ScriptValue>> {
+fn read_walked_value(item_value: &ItemValue) -> Option<Result<i64, SplitValue>> {
     Some(match item_value.read_whole() {
         Some(found_number) => Ok(found_number),
-        None => Err(read_item(item_value)?),
+        None => Err(split_item(item_value)?),
     })
 }
 
@@ -2056,21 +2053,21 @@ fn read_walked_value(item_value: &ItemValue) -> Option<Result<i64, ScriptValue>>
 fn read_walked_key(
     item_place: usize,
     place_key: Result<i64, &KeyText>,
-) -> Option<Result<i64, ScriptValue>> {
+) -> Option<Result<i64, SplitValue>> {
     Some(match place_key {
         Ok(key_number) => Ok(key_number),
-        Err(key_text) => Err(ScriptValue::TextString(read_key_text(
-            item_place, key_text,
-        )?)),
+        Err(key_text) => Err(SplitValue::create_split(ScriptValue::TextString(
+            read_key_text(item_place, key_text)?,
+        ))),
     })
 }
 
 /// Writes what a `foreach` walked to in its variable.
 #[inline(always)]
-fn write_walked_value(slot_cell: &mut ScriptValue, walked_value: Result<i64, ScriptValue>) {
+fn write_walked_value(slot_cell: &mut ScriptValue, walked_value: Result<i64, SplitValue>) {
     match walked_value {
         Ok(whole_number) => write_walked_number(slot_cell, whole_number),
-        Err(other_value) => slot_cell.write_over(other_value),
+        Err(other_value) => slot_cell.write_split(other_value),
     }
 }
 
@@ -2206,7 +2203,7 @@ pub(super) fn walk_added_run(
 pub(super) fn walk_whole_run(
     slot_cells: &mut [ScriptValue],
     [source_slot, list_slot, value_slot, key_slot, total_slot]: [u16; 5],
-    compared_value: &ScriptValue,
+    compared_key: Result<i64, &TextValue>,
     is_break: bool,
 ) -> Option<ComparedWalk> {
     let (list_index, value_index, key_index, total_index) = (
@@ -2225,12 +2222,7 @@ pub(super) fn walk_whole_run(
     else {
         return None;
     };
-    if value_index.max(key_index).max(list_index + 1) >= slot_cells.len()
-        || !matches!(
-            compared_value,
-            ScriptValue::TextString(_) | ScriptValue::IntegerNumber(_)
-        )
-    {
+    if value_index.max(key_index).max(list_index + 1) >= slot_cells.len() {
         return None;
     }
     // Kept while the variables are written, one of which may hold it.
@@ -2248,7 +2240,12 @@ pub(super) fn walk_whole_run(
         };
         walk_place = item_place + 1;
         last_item = Some((item_value, place_key));
-        if is_compared_key(place_key, compared_value) {
+        let is_same = match (place_key, compared_key) {
+            (Ok(key_number), Ok(compared_number)) => key_number == compared_number,
+            (Err(key_text), Err(compared_text)) => is_same_key(key_text, compared_text),
+            _ => false,
+        };
+        if is_same {
             break ComparedWalk::SameKey;
         }
         total_number = total_number.checked_add(item_value.read_whole()?)?;
@@ -3055,12 +3052,22 @@ fn find_container<'value>(
     }
 }
 
+/// An array's value as the interpreter's own, in its halves; `None` past a
+/// memory limit.
+#[inline(always)]
+fn split_item(item_value: &ItemValue) -> Option<SplitValue> {
+    #[cfg(not(nphp_runtime))]
+    return Some(SplitValue::copy_value(item_value));
+    #[cfg(nphp_runtime)]
+    read_item(item_value).map(SplitValue::create_split)
+}
+
 /// What a read gives of the element it found, or of none.
 #[inline(always)]
 fn give_found_item(
     found_item: Option<&ItemValue>,
     read_kind: OffsetReadKind,
-) -> Option<Result<i64, ScriptValue>> {
+) -> Option<Result<i64, SplitValue>> {
     let found_value = match found_item {
         Some(item_value) if let Some(found_number) = item_value.read_whole() => {
             return Some(Ok(found_number));
@@ -3070,10 +3077,12 @@ fn give_found_item(
             if read_kind.is_test()
                 && let Some(array_view) = item_value.view_array() =>
         {
-            Some(ScriptValue::BooleanValue(array_view.count_elements() != 0))
+            Some(SplitValue::create_split(ScriptValue::BooleanValue(
+                array_view.count_elements() != 0,
+            )))
         }
-        Some(item_value) => read_item(item_value),
-        None if read_kind.is_quiet() => Some(ScriptValue::NullValue),
+        Some(item_value) => split_item(item_value),
+        None if read_kind.is_quiet() => Some(SplitValue::create_split(ScriptValue::NullValue)),
         None => None,
     };
     found_value.map(Err)
@@ -3290,7 +3299,7 @@ pub(super) fn change_path_at(
                 array_value.find_own_place(ArrayKey::WholeNumber(key_number))
             && let Some(shared_value) = array_value.share_place(place_index)
         {
-            slot_cells[result_slot as usize] = ScriptValue::SharedValue(shared_value);
+            slot_cells[result_slot as usize].write_over(ScriptValue::SharedValue(shared_value));
             return true;
         }
         return false;

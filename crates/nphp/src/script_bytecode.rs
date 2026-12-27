@@ -14377,7 +14377,23 @@ impl BlockCompiler {
     /// Has a waiting part give its warning now, when it is an array.
     fn settle_joined_part(&mut self, part_compiled: &mut CompiledValue, line_number: u32) {
         self.settle_late_reads(&[Some(*part_compiled)]);
-        let settled_slot = self.allocate_temporary();
+        // An element just read into a temporary value of its own is
+        // settled where it is.
+        let settled_slot = match (part_compiled.value_operand, self.instruction_items.last()) {
+            (
+                ValueOperand::SlotValue(read_slot),
+                Some(
+                    &CodeInstruction::ReadOffset { target_slot, .. }
+                    | &CodeInstruction::ReadPath { target_slot, .. },
+                ),
+            ) if read_slot == target_slot
+                && read_slot >= self.variable_count
+                && part_compiled.read_line == 0 =>
+            {
+                read_slot
+            }
+            _ => self.allocate_temporary(),
+        };
         self.emit_instruction(
             CodeInstruction::CastValue {
                 cast_kind: CastKind::JoinedPart,

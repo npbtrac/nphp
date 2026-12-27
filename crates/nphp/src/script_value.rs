@@ -67,6 +67,52 @@ impl Clone for ScriptValue {
 type ValueHalves = [MaybeUninit<u64>; 2];
 const _: () = assert!(size_of::<ScriptValue>() == 16 && align_of::<ScriptValue>() == 8);
 
+/// A value on its way from one place to another as its two halves, which
+/// stay in the processor's registers: a [`ScriptValue`] that is one of
+/// several kinds is put together on the stack. It must be written
+/// somewhere: its use of a block isn't given back by itself.
+#[must_use]
+pub struct SplitValue(ValueHalves);
+
+impl SplitValue {
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub fn create_split(script_value: ScriptValue) -> SplitValue {
+        SplitValue(match script_value {
+            ScriptValue::IntegerNumber(whole_number) => {
+                [MaybeUninit::new(3), MaybeUninit::new(whole_number as u64)]
+            }
+            ScriptValue::FloatNumber(float_value) => {
+                [MaybeUninit::new(4), MaybeUninit::new(float_value.to_bits())]
+            }
+            ScriptValue::BooleanValue(boolean_value) => [
+                MaybeUninit::new(2 | u64::from(boolean_value) << 8),
+                MaybeUninit::new(0),
+            ],
+            ScriptValue::NullValue => [MaybeUninit::new(1), MaybeUninit::new(0)],
+            _ => {
+                let value_halves = script_value.read_halves();
+                core::mem::forget(script_value);
+                value_halves
+            }
+        })
+    }
+
+    /// A copy of a value: one use more of its block.
+    #[cfg(not(nphp_runtime))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub fn copy_value(script_value: &ScriptValue) -> SplitValue {
+        script_value.count_use();
+        SplitValue(script_value.read_halves())
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub fn join_value(self) -> ScriptValue {
+        // Safety: the halves are a value's, whose use of its block goes
+        // with them.
+        unsafe { core::mem::transmute::<ValueHalves, ScriptValue>(self.0) }
+    }
+}
+
 /// A new value in the place of another. The usual way, `*slot = value`,
 /// may make the value on the stack, in parts, while the old one is let go
 /// of, and then read it whole, for which the processor waits: about as long
@@ -139,6 +185,26 @@ impl ScriptValue {
                 core::mem::forget(new_value);
                 self.put_halves(new_halves);
             }
+        }
+    }
+
+    /// [`ScriptValue::write_over`] of a value in its halves.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub fn write_split(&mut self, split_value: SplitValue) {
+        self.put_halves(split_value.0);
+    }
+
+    /// Any value, where the caller has let go of the old one or knows that
+    /// it needs none: nothing is asked of it.
+    #[cfg_attr(not(any(debug_assertions, nphp_runtime)), inline(always))]
+    #[cfg_attr(nphp_runtime, inline(never))]
+    pub fn write_unheld(&mut self, new_value: ScriptValue) {
+        let new_halves = SplitValue::create_split(new_value).0;
+        // Safety: the place is this value's, and the halves are a value's.
+        unsafe {
+            core::ptr::from_mut(self)
+                .cast::<ValueHalves>()
+                .write(new_halves);
         }
     }
 
@@ -973,6 +1039,166 @@ impl PackedText {
     }
 }
 
+/// A string whose block is the smallest there is, as the last 12 of the
+/// block's 16 bytes are: its form and its bytes, with 0 after the last.
+#[cfg(not(nphp_runtime))]
+#[derive(Clone, Copy)]
+pub struct TinyText {
+    form_word: u32,
+    next_word: u64,
+}
+
+#[cfg(not(nphp_runtime))]
+impl TinyText {
+    /// The text before a number, for [`TinyText::join_number`]: at most
+    /// seven bytes, the first the lowest, and their count the highest.
+    pub fn pack_text(text_bytes: &[u8]) -> Option<u64> {
+        let mut packed_bytes = [0; 8];
+        packed_bytes[..7]
+            .get_mut(..text_bytes.len())?
+            .copy_from_slice(text_bytes);
+        packed_bytes[7] = text_bytes.len() as u8;
+        Some(u64::from_le_bytes(packed_bytes))
+    }
+
+    /// A text as [`TinyText::pack_text`] gives it, then a whole number
+    /// below 10,000 in decimal: at most eleven bytes.
+    #[inline(always)]
+    pub fn join_number(packed_text: u64, short_number: u32) -> TinyText {
+        let (digit_bytes, digit_count) = pack_short_number(short_number);
+        let digit_bytes = u64::from(u32::from_le_bytes(digit_bytes));
+        let text_length = (packed_text >> 56) as usize;
+        let text_bytes = packed_text << 8 >> 8;
+        let text_bits = 8 * (text_length as u32 & 7);
+        // The first eight bytes, then those after them.
+        let low_bytes = text_bytes | digit_bytes << text_bits;
+        let high_bytes = (digit_bytes >> 1) >> (63 - text_bits);
+        TinyText {
+            form_word: (text_length + digit_count) as u32 | (low_bytes as u32) << 8,
+            next_word: low_bytes >> 24 | high_bytes << 40,
+        }
+    }
+
+    /// Whether another string is this one.
+    #[inline(always)]
+    pub fn is_text(self, other_text: &TextValue) -> bool {
+        // Safety: a live block has a head. The form of a string says its
+        // block's size, and one of the same form is as this one is.
+        let text_head = unsafe { other_text.0.as_ref() };
+        text_head.form_word == self.form_word && text_head.next_word == self.next_word
+    }
+}
+
+/// Another string compared with parts one after the other, none of which
+/// is written anywhere: `is_same` as far as they were added. Each part
+/// gives a new one of these, which stays in the processor's registers.
+#[cfg(not(nphp_runtime))]
+#[derive(Clone, Copy)]
+pub struct ComparedParts<'text> {
+    /// The string's bytes; of a short string all its block has for them,
+    /// 0 after the last, so that most parts are compared as one number.
+    block_bytes: &'text [u8],
+    text_length: usize,
+    added_length: usize,
+    is_same: bool,
+}
+
+#[cfg(not(nphp_runtime))]
+impl<'text> ComparedParts<'text> {
+    #[inline(always)]
+    pub fn create_parts(compared_text: &'text TextValue) -> ComparedParts<'text> {
+        let text_form = compared_text.read_form();
+        let text_length = usize::from(text_form);
+        let block_bytes = if text_form == LONG_FORM || text_length <= TINY_TEXT_SIZE {
+            compared_text.find_bytes()
+        } else {
+            // Safety: the block of a short string has that many, each
+            // written when it was made.
+            unsafe {
+                core::slice::from_raw_parts(
+                    compared_text.find_block_bytes(INLINE_OFFSET),
+                    SHORT_TEXT_SIZE,
+                )
+            }
+        };
+        ComparedParts {
+            block_bytes,
+            text_length: if text_form == LONG_FORM {
+                block_bytes.len()
+            } else {
+                text_length
+            },
+            added_length: 0,
+            is_same: true,
+        }
+    }
+
+    #[inline(always)]
+    pub fn add_text(self, part_text: &TextValue) -> ComparedParts<'text> {
+        let part_length = usize::from(part_text.read_form());
+        if part_length <= 8 {
+            // Safety: a live block has a head.
+            let text_head = unsafe { part_text.0.as_ref() };
+            return self.add_packed(
+                u64::from(text_head.form_word >> 8) | text_head.next_word << 24,
+                part_length,
+            );
+        }
+        self.add_bytes(part_text.find_bytes())
+    }
+
+    #[inline(always)]
+    pub fn add_number(self, whole_number: i64) -> ComparedParts<'text> {
+        if let Ok(short_number @ 0..=9999) = u32::try_from(whole_number) {
+            let (digit_bytes, digit_count) = pack_short_number(short_number);
+            return self.add_packed(u64::from(u32::from_le_bytes(digit_bytes)), digit_count);
+        }
+        let mut integer_buffer = [0; 20];
+        self.add_bytes(format_integer(whole_number, &mut integer_buffer))
+    }
+
+    /// Whether the parts added are the whole string.
+    #[inline(always)]
+    pub fn is_whole(self) -> bool {
+        self.is_same && self.added_length == self.text_length
+    }
+
+    /// At most eight bytes, the first the lowest and 0 past the last.
+    #[inline(always)]
+    fn add_packed(self, part_bytes: u64, part_length: usize) -> ComparedParts<'text> {
+        if let Some(own_bytes) = self
+            .block_bytes
+            .get(self.added_length..self.added_length + 8)
+            .and_then(|own_bytes| own_bytes.first_chunk::<8>())
+        {
+            // The bytes of the string that are past the part don't count.
+            let part_mask = u64::MAX.unbounded_shr(64 - 8 * part_length as u32);
+            return ComparedParts {
+                added_length: self.added_length + part_length,
+                is_same: self.is_same & (u64::from_le_bytes(*own_bytes) & part_mask == part_bytes),
+                ..self
+            };
+        }
+        self.add_bytes(&part_bytes.to_le_bytes()[..part_length.min(8)])
+    }
+
+    #[inline(always)]
+    fn add_bytes(self, part_bytes: &[u8]) -> ComparedParts<'text> {
+        ComparedParts {
+            added_length: self.added_length + part_bytes.len(),
+            is_same: self.is_same & has_bytes_at(self.block_bytes, self.added_length, part_bytes),
+            ..self
+        }
+    }
+}
+
+/// Whether these bytes are at a place of others.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn has_bytes_at(all_bytes: &[u8], byte_offset: usize, part_bytes: &[u8]) -> bool {
+    all_bytes.get(byte_offset..byte_offset + part_bytes.len()) == Some(part_bytes)
+}
+
 /// Counts a string whose length changes: `false`, with nothing done, past
 /// a limit.
 #[inline(always)]
@@ -1252,6 +1478,26 @@ impl TextValue {
         // Safety: nothing else uses the block, which is of the size for
         // the new length too.
         unsafe { self.write_packed(packed_text.packed_bytes, new_length) };
+        true
+    }
+
+    /// [`TextValue::replace_packed`] of a string of the smallest block.
+    #[cfg(not(nphp_runtime))]
+    #[inline(always)]
+    pub fn replace_tiny(&mut self, tiny_text: TinyText) -> bool {
+        let Some(old_length) = self.find_own_short() else {
+            return false;
+        };
+        let new_length = usize::from(tiny_text.form_word as u8);
+        if old_length > TINY_TEXT_SIZE || !change_short_bytes(old_length, new_length) {
+            return false;
+        }
+        // Safety: nothing else uses the block, which has a head.
+        unsafe {
+            let text_head = self.0.as_ptr();
+            (*text_head).form_word = tiny_text.form_word;
+            (*text_head).next_word = tiny_text.next_word;
+        }
         true
     }
 

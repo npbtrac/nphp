@@ -8,7 +8,7 @@
 use super::number_steps::replace_value;
 #[cfg(not(nphp_runtime))]
 use super::release_given_value;
-use super::{ScriptValue, ValueOperand, write_known_number};
+use super::{ScriptValue, ValueOperand, create_number_value, write_known_number};
 use crate::array_blocks::ArrayView;
 #[cfg(not(nphp_runtime))]
 use crate::array_items::call_with_spare;
@@ -424,11 +424,7 @@ fn test_key_directly<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
         && let Some(target_cell) = slot_cells.get_mut(usize::from(call_place.target_slot))
         && is_plain_value(target_cell)
     {
-        // Nothing to let go of, which the compiler doesn't see.
-        core::mem::forget(core::mem::replace(
-            target_cell,
-            ScriptValue::BooleanValue(has_key),
-        ));
+        target_cell.write_unheld(ScriptValue::BooleanValue(has_key));
         return true;
     }
     call_array_directly::<FUNCTION_NUMBER, ARGUMENT_COUNT>(slot_cells, constant_values, call_place)
@@ -459,15 +455,7 @@ fn look_directly<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
         && let Some(target_cell) = slot_cells.get_mut(usize::from(call_place.target_slot))
         && is_plain_value(target_cell)
     {
-        // Nothing to let go of, which the compiler doesn't see.
-        core::mem::forget(match given_number {
-            NumberValue::IntegerNumber(whole_number) => {
-                core::mem::replace(target_cell, ScriptValue::IntegerNumber(whole_number))
-            }
-            NumberValue::FloatNumber(float_number) => {
-                core::mem::replace(target_cell, ScriptValue::FloatNumber(float_number))
-            }
-        });
+        target_cell.write_unheld(create_number_value(given_number));
         return true;
     }
     call_array_directly::<FUNCTION_NUMBER, ARGUMENT_COUNT>(slot_cells, constant_values, call_place)
@@ -597,7 +585,7 @@ fn find_plain_cell(slot_cells: &mut [ScriptValue], slot_index: u16) -> Option<&m
 /// Writes a [`find_plain_cell`].
 #[inline(always)]
 fn write_plain_cell(plain_cell: &mut ScriptValue, new_value: ScriptValue) {
-    core::mem::forget(core::mem::replace(plain_cell, new_value));
+    plain_cell.write_unheld(new_value);
 }
 
 /// Whether a function is `min` or `max`.

@@ -11052,9 +11052,18 @@ impl NativeCompiler<'_> {
             assembler.place_label(general_label);
         }
         // A part of a join that is a whole number or a string: itself.
-        if let (CastKind::JoinedPart, ValueOperand::SlotValue(source_slot)) =
+        if cast_kind == CastKind::JoinedPart
+            && source_operand == ValueOperand::SlotValue(target_slot)
+        {
+            let tag_field = find_tag_field(self.slot_base, target_slot);
+            let assembler = &mut self.code_assembler;
+            assembler.emit_load_memory(RCX_REGISTER, tag_field);
+            assembler.emit_bytes(&[0x80, 0xF9, INTEGER_TAG]); // cmp cl, imm8
+            assembler.emit_jump_if(EQUAL_CONDITION, done_label);
+            assembler.emit_bytes(&[0x80, 0xF9, TEXT_TAG]); // cmp cl, imm8
+            assembler.emit_jump_if(EQUAL_CONDITION, done_label);
+        } else if let (CastKind::JoinedPart, ValueOperand::SlotValue(source_slot)) =
             (cast_kind, source_operand)
-            && source_slot != target_slot
         {
             self.emit_value_check(source_slot, block_index, read_line);
             let general_label = self.code_assembler.create_label();

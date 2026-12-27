@@ -87,7 +87,9 @@ use crate::script_reader::{
     is_php_bit_function, is_php_constant, is_php_function, is_php_lower_function,
     name_include_file, read_eval_code, read_file_bytes, read_included_code, resolve_include_path,
 };
-use crate::script_value::{GatheredText, PackedText, ScriptValue, TextValue};
+#[cfg(not(nphp_runtime))]
+use crate::script_value::ComparedParts;
+use crate::script_value::{GatheredText, PackedText, ScriptValue, SplitValue, TextValue};
 use crate::slot_paths::{
     SlotChange, SlotFailure, SlotSource, change_slot_path, describe_illegal_key,
     describe_missing_key, find_unset_slot, give_read_value, read_slot_path,
@@ -5095,7 +5097,7 @@ impl SmallStep {
         };
         match &mut slot_cells[target_slot as usize] {
             ScriptValue::IntegerNumber(target_number) => *target_number = new_number,
-            target_cell => *target_cell = ScriptValue::IntegerNumber(new_number),
+            target_cell => target_cell.put_whole(new_number),
         }
         true
     }
@@ -6888,7 +6890,7 @@ impl<'run> ScriptInterpreter<'run> {
                             let Some(default_value) = default_value else {
                                 return false;
                             };
-                            *parameter_cell = default_value;
+                            parameter_cell.write_over(default_value);
                         }
                         true
                     },
@@ -14754,7 +14756,7 @@ impl<'run> ScriptInterpreter<'run> {
             is_strict: call_bits & STRICT_CALL_BIT != 0,
         };
         #[cfg(not(nphp_runtime))]
-        if let Some(given_value) = call_quick_target(
+        if let Some(given_value) = &mut call_quick_target(
             array_call,
             (&mut self.slot_cells, target_slot),
             self.constant_values,
@@ -14762,7 +14764,8 @@ impl<'run> ScriptInterpreter<'run> {
             self.random_source,
         ) {
             release_call_operands(&mut self.slot_cells, argument_items, call_bits);
-            self.write_slot(target_slot, given_value);
+            // Taken in halves, as the call wrote it.
+            self.write_slot(target_slot, given_value.take_value());
             return Ok(());
         }
         for (argument_index, argument_operand) in argument_items.iter().enumerate() {
@@ -15538,7 +15541,7 @@ impl<'run> ScriptInterpreter<'run> {
             let pointed_value = read_pointed_value(own_array.find_view(), pointer_use)
                 .ok_or_else(create_text_failure)?;
             return Ok(
-                pointed_value.map_or_else(|script_value| script_value, ScriptValue::IntegerNumber)
+                pointed_value.map_or_else(SplitValue::join_value, ScriptValue::IntegerNumber)
             );
         }
         match function_number {
@@ -18638,7 +18641,7 @@ fn take_scope_values(
             None => eval_host.take_named_value(variable_name.as_bytes())?,
         };
         if let Some(given_value) = given_value {
-            slot_cells[slot_index] = given_value;
+            slot_cells[slot_index].write_over(given_value);
             given_slots.push(slot_index);
         }
     }
@@ -20035,8 +20038,44 @@ fn compare_joined_parts(
     let ScriptValue::TextString(compared_text) = slot_cells.get(usize::from(compared_slot))? else {
         return None;
     };
-    let packed_text = pack_known_parts(slot_cells, constant_values, part_items)?;
-    Some(packed_text.is_text(compared_text))
+    if let Some(packed_text) = pack_known_parts(slot_cells, constant_values, part_items) {
+        return Some(packed_text.is_text(compared_text));
+    }
+    #[cfg(not(nphp_runtime))]
+    return compare_many_parts(slot_cells, constant_values, part_items, compared_text);
+    #[cfg(nphp_runtime)]
+    None
+}
+
+/// Whether a string is these parts joined, however long: each part is
+/// compared where it is. `None` when one is neither a string nor a whole
+/// number.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn compare_many_parts(
+    slot_cells: &[ScriptValue],
+    constant_values: &[ScriptValue],
+    part_items: &[PartOperand],
+    compared_text: &TextValue,
+) -> Option<bool> {
+    let mut compared_parts = ComparedParts::create_parts(compared_text);
+    // To the last one: a part that has a message is not passed over.
+    for part_operand in part_items {
+        let part_value = match part_operand.find_slot() {
+            Some(slot_index) => slot_cells.get(slot_index as usize),
+            None => constant_values.get(part_operand.find_constant_index()),
+        };
+        match part_value? {
+            ScriptValue::TextString(part_text) => {
+                compared_parts = compared_parts.add_text(part_text);
+            }
+            &ScriptValue::IntegerNumber(whole_number) => {
+                compared_parts = compared_parts.add_number(whole_number);
+            }
+            _ => return None,
+        }
+    }
+    Some(compared_parts.is_whole())
 }
 
 /// [`join_known_parts`] for parts of any length and type. The string the

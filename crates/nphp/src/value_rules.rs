@@ -3040,11 +3040,19 @@ pub fn format_integer(integer_value: i64, integer_buffer: &mut IntegerBuffer) ->
 /// other.
 #[inline(always)]
 pub fn pack_short_number(short_number: u32) -> ([u8; 4], usize) {
-    let mut digit_bytes = [0; 4];
-    write_four_digits(short_number, &mut digit_bytes, 4);
-    let zero_count = find_group_start(short_number, 4);
-    let packed_digits = u32::from_le_bytes(digit_bytes) >> ((8 * zero_count as u32) & 31);
-    (packed_digits.to_le_bytes(), 4 - zero_count)
+    // Two digits in each half, then one in each byte, the first of them the
+    // lowest: as [`pack_long_number`], in half the bits.
+    let hundred_count = (short_number * 5243) >> 19;
+    let half_items = hundred_count | (short_number - 100 * hundred_count) << 16;
+    let ten_items = ((half_items * 103) >> 10) & 0x000F_000F;
+    let digit_items = ten_items | (half_items - 10 * ten_items) << 8;
+    // The zeros before the first digit; the last digit is always shown.
+    let zero_bits = (digit_items | 1 << 24).trailing_zeros() & 24;
+    let shown_digits = digit_items | 0x3030_3030;
+    (
+        (shown_digits >> zero_bits).to_le_bytes(),
+        4 - (zero_bits / 8) as usize,
+    )
 }
 
 /// A number below 100,000,000 in decimal as one number of 8 bytes, its
