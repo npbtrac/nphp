@@ -165,6 +165,14 @@ pub unsafe fn take_block(heap_state: &mut HeapState, needed_size: u64) -> *mut u
         return free_head as *mut u8;
     }
     let block_size = find_class_size(class_index);
+    if block_size > EXACT_CLASS_SIZE {
+        // On 32 bytes, as many as one step of a loop over an array's places
+        // reads or writes: one that is on two lines of the processor's
+        // memory takes twice as long. The sizes from here on are whole
+        // numbers of 32 bytes, so that nothing is lost between two of them.
+        // The end of a piece is on 32 bytes too.
+        heap_state.piece_next = heap_state.piece_next.next_multiple_of(32);
+    }
     // `piece_next` never passes `piece_end` (a block is at most a piece),
     // so this can't wrap.
     if heap_state.piece_end - heap_state.piece_next < block_size {

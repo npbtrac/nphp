@@ -5,7 +5,7 @@
 use core::arch::x86_64::*;
 use core::sync::atomic::{AtomicU16, AtomicU64};
 
-use crate::array_blocks::{ArrayKey, ArrayValue, ArrayView, LastMiss, hide_number};
+use crate::array_blocks::{ArrayKey, ArrayValue, ItemRun, ArrayView, LastMiss, hide_number};
 use crate::native_layout::{
     ARRAY_TAG, FALSE_TAG, FLOAT_TAG, HASH_SEED_ADDRESS, INTEGER_TAG, MAX_TEXT_TOTAL, STATIC_COUNT, NULL_TAG,
     KEPT_BLOCKS_ADDRESS, KEPT_KEYS_ADDRESS, KEPT_KEYS_SIZE, LAST_MISS_ADDRESS, LAST_MISS_SIZE, NUMBER_HINT_COUNT, NUMBER_HINTS_ADDRESS, RECENT_PLACE_COUNT,
@@ -50,6 +50,12 @@ static BYTE_TEXTS: [ByteText; 256] = {
     byte_texts
 };
 
+/// More than all of [`BYTE_TEXTS`] take, as a power of two. A string at an
+/// address less than this past the first one is one of them, or another
+/// of this piece's own data.
+const TEXTS_SPAN: i64 = 1 << 13;
+const _: () = assert!(size_of::<[ByteText; 256]>() as i64 <= TEXTS_SPAN);
+
 /// A value in an array: a cell, which holds its string or its array.
 #[repr(transparent)]
 pub struct ItemValue(ValueCell);
@@ -62,7 +68,12 @@ pub const MARK_OFFSET: usize = crate::native_layout::CELL_TAG_OFFSET as usize;
 #[allow(dead_code)]
 pub const INTEGER_MARK: u8 = INTEGER_TAG;
 #[allow(dead_code)]
+pub const FLOAT_MARK: u8 = FLOAT_TAG;
+#[allow(dead_code)]
 pub const FIRST_BLOCK_MARK: u8 = TEXT_TAG;
+/// What the byte is for an array that is no reference's.
+#[allow(dead_code)]
+pub const ARRAY_MARK: u8 = ARRAY_TAG;
 
 impl ItemValue {
     pub const NO_VALUE: ItemValue = ItemValue(ValueCell {
@@ -352,6 +363,50 @@ impl ItemValue {
         unsafe { ItemValue::read_block_word(self.0.cell_payload as *const TextBlock) }
     }
 
+    /// As interpreter mode's, whose strings have another form.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn read_settled_word(&self) -> Option<u64> {
+        self.read_letter_word()
+    }
+
+    /// [`Self::read_letter_word`] of four values; `None` when one has none.
+    ///
+    /// # Safety
+    /// The processor has AVX2.
+    #[allow(dead_code)]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub unsafe fn read_four_words(text_items: [&ItemValue; 4]) -> Option<__m256i> {
+        const _: () = assert!(
+            size_of::<TextBlock>() == 16 && core::mem::offset_of!(TextBlock, text_length) == 8
+        );
+        let mut length_starts = [core::ptr::null::<__m128i>(); 4];
+        for (length_start, text_item) in length_starts.iter_mut().zip(text_items) {
+            if read_tag(&text_item.0) != TEXT_TAG {
+                return None;
+            }
+            *length_start = (text_item.0.cell_payload + 8) as *const __m128i;
+        }
+        // Safety: live blocks, as their tags say. 8 bytes to read follow the
+        // header of each, also of an empty string (`text_heap::take_block`,
+        // `add_static_text`); its last 8 bytes start with the length.
+        unsafe {
+            let read_pair = |low_index: usize, high_index: usize| {
+                _mm256_inserti128_si256::<1>(
+                    _mm256_castsi128_si256(_mm_loadu_si128(length_starts[low_index])),
+                    _mm_loadu_si128(length_starts[high_index]),
+                )
+            };
+            let (even_texts, odd_texts) = (read_pair(0, 2), read_pair(1, 3));
+            let text_lengths = _mm256_and_si256(
+                _mm256_unpacklo_epi64(even_texts, odd_texts),
+                _mm256_set1_epi64x(i64::from(u32::MAX)),
+            );
+            join_four_words(text_lengths, _mm256_unpackhi_epi64(even_texts, odd_texts))
+        }
+    }
+
     /// [`Self::read_letter_word`] of a string's block.
     ///
     /// # Safety
@@ -388,15 +443,11 @@ impl ItemValue {
         place_items: &[ItemValue],
         item_words: &mut [core::mem::MaybeUninit<u64>],
     ) -> bool {
-        let mut read_count = 0;
         if place_items.len() >= 8 && has_fused_path() {
             // Safety: the processor has AVX2.
-            match unsafe { read_words_widely(place_items, item_words) } {
-                Some(wide_count) => read_count = wide_count,
-                None => return false,
-            }
+            return unsafe { read_words_widely(place_items, item_words) }.is_some();
         }
-        for (item_word, item_value) in item_words.iter_mut().zip(place_items).skip(read_count) {
+        for (item_word, item_value) in item_words.iter_mut().zip(place_items) {
             let Some(key_word) = item_value.read_letter_word() else {
                 return false;
             };
@@ -485,6 +536,31 @@ impl ItemValue {
             cell_payload: &raw const BYTE_TEXTS[usize::from(text_byte)] as u64,
             cell_tag: u64::from(TEXT_TAG),
         }))
+    }
+
+    /// The strings of `byte_count` bytes, each `byte_step` more than the
+    /// one before, one byte each: the program's own, which are never
+    /// counted ([`BYTE_TEXTS`]). `None` past a memory limit.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn create_character_list(
+        start_byte: u8,
+        byte_count: usize,
+        byte_step: i16,
+    ) -> Option<ArrayValue> {
+        let first_address = &raw const BYTE_TEXTS[usize::from(start_byte)] as i64;
+        let address_step = i64::from(byte_step) * size_of::<ByteText>() as i64;
+        // The address of a string for each: no byte is past the last one.
+        let text_run = ItemRun::create_texts(
+            (first_address, address_step),
+            (&raw const BYTE_TEXTS as i64, TEXTS_SPAN),
+        );
+        ArrayValue::create_run_list(byte_count, text_run, |text_address| {
+            ItemValue(ValueCell {
+                cell_payload: text_address as u64,
+                cell_tag: u64::from(TEXT_TAG),
+            })
+        })
     }
 
     /// `.=` on a string: `false` past a memory limit.
@@ -617,8 +693,8 @@ impl Drop for ItemValue {
 
 pub use crate::key_texts::KeyText;
 
-/// [`ItemValue::read_letter_words`], four at a time: how many are read, or
-/// `None` when one has no word.
+/// [`ItemValue::read_letter_words`], four at a time, the last four once more
+/// when fewer are left: `None` when one has no word.
 ///
 /// # Safety
 /// The processor has AVX2.
@@ -628,77 +704,50 @@ pub use crate::key_texts::KeyText;
 unsafe fn read_words_widely(
     place_items: &[ItemValue],
     item_words: &mut [core::mem::MaybeUninit<u64>],
-) -> Option<usize> {
-    const _: () = assert!(size_of::<TextBlock>() == 16);
-    let most_count = place_items.len().min(item_words.len());
-    // Safety: each step reads and writes places of the slices. A block is
-    // read when all four are known to be strings that aren't empty, which
-    // have 8 bytes after their header (`ItemValue::read_block_word`).
-    unsafe {
-        let set_numbers = |lane_number: i64| _mm256_set1_epi64x(lane_number);
-        let tag_bits = set_numbers(0xFF);
-        let text_tags = set_numbers(i64::from(TEXT_TAG));
-        let most_length = set_numbers(MOST_PACKED_KEY as i64 - 1);
-        let one_lanes = set_numbers(1);
-        let word_size = set_numbers(64);
-        let (byte_lanes, digit_lanes) = (set_numbers(0xFF), set_numbers(i64::from(b'9')));
-        let mut read_count = 0;
-        while read_count + 4 <= most_count {
-            let item_cells = place_items.as_ptr().add(read_count) as *const ValueCell;
-            let read_pair = |pair_index: usize| {
-                _mm256_loadu_si256(item_cells.add(2 * pair_index) as *const __m256i)
-            };
-            // The first, the third, the second and the fourth.
-            let item_tags = _mm256_unpackhi_epi64(read_pair(0), read_pair(1));
-            let other_tags = _mm256_and_si256(_mm256_xor_si256(item_tags, text_tags), tag_bits);
-            if _mm256_testz_si256(other_tags, other_tags) == 0 {
-                return None;
+) -> Option<()> {
+    let mut read_four =
+        |word_chunk: &mut [core::mem::MaybeUninit<u64>; 4], item_chunk: &[ItemValue; 4]| {
+            // Safety: the caller's promise; a chunk has room for four words.
+            unsafe {
+                let key_words = ItemValue::read_four_words(item_chunk.each_ref())?;
+                _mm256_storeu_si256(word_chunk.as_mut_ptr().cast(), key_words);
             }
-            let find_block =
-                |item_index: usize| (*item_cells.add(item_index)).cell_payload as *const TextBlock;
-            let text_blocks = [find_block(0), find_block(1), find_block(2), find_block(3)];
-            let read_length =
-                |block_index: usize| i64::from((*text_blocks[block_index]).text_length);
-            let text_lengths = _mm256_set_epi64x(
-                read_length(3),
-                read_length(2),
-                read_length(1),
-                read_length(0),
-            );
-            // As numbers without a sign: 0 is too long too.
-            let spare_lengths = _mm256_sub_epi64(text_lengths, one_lanes);
-            let long_lanes = _mm256_cmpgt_epi64(spare_lengths, most_length);
-            if _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_or_si256(long_lanes, spare_lengths)))
-                != 0
-            {
-                return None;
-            }
-            let read_word =
-                |block_index: usize| *(text_blocks[block_index].add(1) as *const i64);
-            let first_words =
-                _mm256_set_epi64x(read_word(3), read_word(2), read_word(1), read_word(0));
-            let digit_starts = _mm256_cmpgt_epi64(
-                _mm256_add_epi64(digit_lanes, one_lanes),
-                _mm256_and_si256(first_words, byte_lanes),
-            );
-            if _mm256_testz_si256(digit_starts, digit_starts) == 0 {
-                return None;
-            }
-            // As `read_block_word` does it.
-            let unused_bits = _mm256_sub_epi64(word_size, _mm256_slli_epi64::<3>(text_lengths));
-            let text_bits = _mm256_srlv_epi64(
-                _mm256_sllv_epi64(first_words, unused_bits),
-                _mm256_sub_epi64(unused_bits, set_numbers(8)),
-            );
-            let length_bits = _mm256_add_epi64(_mm256_add_epi64(text_lengths, text_lengths), one_lanes);
-            _mm256_storeu_si256(
-                item_words.as_mut_ptr().add(read_count) as *mut __m256i,
-                _mm256_or_si256(text_bits, length_bits),
-            );
-            read_count += 4;
-        }
-        Some(read_count)
+            Some(())
+        };
+    let item_words = item_words.get_mut(..place_items.len())?;
+    let word_chunks = item_words.as_chunks_mut::<4>().0;
+    for (word_chunk, item_chunk) in word_chunks.iter_mut().zip(place_items.as_chunks::<4>().0) {
+        read_four(word_chunk, item_chunk)?;
     }
+    read_four(item_words.last_chunk_mut()?, place_items.last_chunk()?)
+}
+
+/// The words of four strings ([`ItemValue::read_block_word`]) from their
+/// lengths and their first bytes; `None` when one has none.
+///
+/// # Safety
+/// The processor has AVX2.
+#[allow(dead_code)]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn join_four_words(text_lengths: __m256i, first_words: __m256i) -> Option<__m256i> {
+    let set_numbers = |lane_number: i64| _mm256_set1_epi64x(lane_number);
+    let long_lanes = _mm256_cmpgt_epi64(text_lengths, set_numbers(MOST_PACKED_KEY as i64));
+    let first_bytes = _mm256_and_si256(first_words, set_numbers(0xFF));
+    let digit_starts = _mm256_cmpgt_epi64(set_numbers(i64::from(b'9') + 1), first_bytes);
+    let empty_lanes = _mm256_cmpeq_epi64(text_lengths, _mm256_setzero_si256());
+    let other_lanes = _mm256_or_si256(_mm256_or_si256(long_lanes, digit_starts), empty_lanes);
+    if _mm256_testz_si256(other_lanes, other_lanes) == 0 {
+        return None;
+    }
+    // As `read_block_word` does it.
+    let unused_bits = _mm256_sub_epi64(set_numbers(64), _mm256_slli_epi64::<3>(text_lengths));
+    let text_bits = _mm256_srlv_epi64(
+        _mm256_sllv_epi64(first_words, unused_bits),
+        _mm256_sub_epi64(unused_bits, set_numbers(8)),
+    );
+    let length_bits = _mm256_add_epi64(_mm256_add_epi64(text_lengths, text_lengths), set_numbers(1));
+    Some(_mm256_or_si256(text_bits, length_bits))
 }
 
 /// How a string that is looked for starts: its first 8 bytes, those it has.

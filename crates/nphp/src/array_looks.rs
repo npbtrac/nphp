@@ -11,11 +11,11 @@
 //! Nothing a result was made from changes before the last look into it:
 //! the compiler checks that.
 
-use crate::array_blocks::{ArrayView, find_last_row, find_row_places};
+use crate::array_blocks::{ArrayView, RowKey, find_last_row, find_row_places, read_plain_key};
 use crate::array_items::{ItemValue, TextStart};
-use crate::item_scans::add_numbers;
+use crate::item_scans::{add_numbers, count_number};
 use crate::key_texts::{MOST_PACKED_KEY, join_key_word};
-use crate::quick_arrays::{create_quick_key, find_quick_match, read_plain_key};
+use crate::quick_arrays::{create_quick_key, find_quick_match};
 use crate::value_rules::*;
 
 /// The most elements of a range that is left out.
@@ -233,7 +233,7 @@ fn plan_counts(source_item: &ItemValue) -> Option<ItemValue> {
         }
         _ => place_items
             .iter()
-            .all(|place_item| place_item.read_letter_word().is_some()),
+            .all(|place_item| place_item.read_settled_word().is_some()),
     };
     is_plain.then(|| ItemValue::create_integer(place_items.len() as i64))
 }
@@ -251,7 +251,7 @@ fn read_count(array_view: ArrayView<'_>, key_item: &ItemValue) -> Option<ItemVal
         let wanted_word = key_item.read_letter_word()?;
         place_items
             .iter()
-            .filter(|place_item| place_item.read_letter_word() == Some(wanted_word))
+            .filter(|place_item| place_item.read_settled_word() == Some(wanted_word))
             .count()
     };
     (value_count != 0).then(|| ItemValue::create_integer(value_count as i64))
@@ -270,13 +270,17 @@ fn plan_matches(
         Some(ValueView::BooleanValue(is_exact)) => is_exact,
         Some(_) => return None,
     };
-    let mut match_count = 0;
-    let mut next_place = 0;
+    let (mut match_count, mut next_place) = match needle_item.view_integer() {
+        Some(needle_number) if !array_view.has_references() => {
+            count_number(array_view.read_place_items(), needle_number)
+        }
+        _ => (0, 0),
+    };
     while let Some(found_place) = find_quick_match(array_view, needle_item, is_exact, next_place) {
         match_count += 1;
         next_place = found_place + 1;
     }
-    Some(ItemValue::create_integer(match_count))
+    Some(ItemValue::create_integer(match_count as i64))
 }
 
 /// `array_column($array, $column_key)` of rows that all have the column at
@@ -288,7 +292,7 @@ fn plan_column(source_item: &ItemValue, column_item: &ItemValue) -> Option<ItemV
         return None;
     }
     let place_items = array_view.read_place_items();
-    let [column_place] = find_row_places(place_items, [read_plain_key(column_item)?])?;
+    let [column_place] = find_row_places(place_items, [RowKey::create_key(column_item)?])?;
     let place_bits = i64::from(i32::try_from(column_place).ok()?) << 32;
     Some(ItemValue::create_integer(
         place_bits | place_items.len() as i64,
@@ -315,14 +319,14 @@ fn plan_rows(
         return None;
     }
     let place_items = array_view.read_place_items();
-    let index_key = read_plain_key(index_item)?;
+    let index_key = RowKey::create_key(index_item)?;
     let (index_place, column_place) = match column_item.view_value() {
         ValueView::NullValue => {
             let [index_place] = find_row_places(place_items, [index_key])?;
             (index_place, WHOLE_ROW_PLACE)
         }
         _ => {
-            let row_keys = [index_key, read_plain_key(column_item)?];
+            let row_keys = [index_key, RowKey::create_key(column_item)?];
             let [index_place, column_place] = find_row_places(place_items, row_keys)?;
             (index_place, column_place)
         }

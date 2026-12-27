@@ -1,14 +1,15 @@
 //! What the arrays of interpreter mode hold (`array_blocks.rs`): its own
 //! values, in memory of nphp's allocator, counted as its strings are.
 
+use core::arch::x86_64::*;
 use std::alloc::{Layout, alloc, dealloc, realloc};
 use std::sync::atomic::{AtomicU16, AtomicU64};
 
 use crate::array_blocks::{
-    ARRAY_HEADER_SIZE, ArrayValue, ArrayView, HeldKey, LastMiss, TABLE_PLACE_SIZE,
+    ARRAY_HEADER_SIZE, ArrayValue, ArrayView, HeldKey, LastMiss, ListFiller, TABLE_PLACE_SIZE,
     fill_table_index, find_block_size,
 };
-use crate::key_texts::{KEPT_KEY_COUNT, KeptKey};
+use crate::key_texts::{KEPT_KEY_COUNT, KeptKey, MOST_PACKED_KEY};
 use crate::reference_blocks::ReferenceValue;
 use crate::script_value::{ScriptValue, TextValue, release_block_bytes, reserve_block_bytes};
 use crate::value_rules::{NumberValue, find_text_key};
@@ -169,7 +170,10 @@ pub fn find_recent_places() -> &'static [AtomicU64; RECENT_PLACE_COUNT] {
 /// and a whole number's 8 bytes come after it on their own alignment.
 pub const MARK_OFFSET: usize = 0;
 pub const INTEGER_MARK: u8 = 3;
+pub const FLOAT_MARK: u8 = 4;
 pub const FIRST_BLOCK_MARK: u8 = 5;
+/// What the byte is for an array that is no reference's.
+pub const ARRAY_MARK: u8 = 6;
 const _: () = {
     // Safety: a whole number's form is one byte, and its number written.
     let integer_parts = unsafe {
@@ -178,6 +182,20 @@ const _: () = {
         (*value_address, *(value_address.add(8) as *const i64))
     };
     assert!(integer_parts.0 == INTEGER_MARK && integer_parts.1 == 7);
+    // Safety: as above.
+    let float_parts = unsafe {
+        let float_value = core::mem::ManuallyDrop::new(ScriptValue::FloatNumber(7.5));
+        let value_address = &raw const float_value as *const u8;
+        (*value_address, *(value_address.add(8) as *const f64))
+    };
+    assert!(float_parts.0 == FLOAT_MARK && float_parts.1 == 7.5);
+    // Safety: as above; an address nobody reads from.
+    let array_mark = unsafe {
+        let array_value = core::mem::transmute::<usize, ArrayValue>(8);
+        let array_item = core::mem::ManuallyDrop::new(ScriptValue::ArrayItems(array_value));
+        *(&raw const array_item as *const u8)
+    };
+    assert!(array_mark == ARRAY_MARK);
     assert!(size_of::<Option<ScriptValue>>() == size_of::<ScriptValue>());
 };
 
@@ -340,6 +358,52 @@ impl ScriptValue {
         }
     }
 
+    /// [`Self::read_letter_word`] of one of many values, most of which
+    /// were not written just now ([`TextValue::pack_letter_word`]).
+    #[inline(always)]
+    pub fn read_settled_word(&self) -> Option<u64> {
+        match self {
+            ScriptValue::TextString(text_value) => text_value.pack_letter_word(),
+            _ => None,
+        }
+    }
+
+    /// [`Self::read_letter_word`] of four values; `None` when one has none.
+    ///
+    /// # Safety
+    /// The processor has AVX2.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub unsafe fn read_four_words(text_items: [&ScriptValue; 4]) -> Option<__m256i> {
+        let mut form_starts = [core::ptr::null::<i64>(); 4];
+        for (form_start, text_item) in form_starts.iter_mut().zip(text_items) {
+            let ScriptValue::TextString(text_value) = text_item else {
+                return None;
+            };
+            *form_start = text_value.find_form_start().cast();
+        }
+        // Safety: the blocks are live, and long enough
+        // ([`TextValue::find_form_start`]).
+        let form_words = unsafe {
+            let read_word = |text_index: usize| form_starts[text_index].read_unaligned();
+            _mm256_set_epi64x(read_word(3), read_word(2), read_word(1), read_word(0))
+        };
+        // As [`TextValue::pack_letter_word`] does it.
+        let set_numbers = |lane_number: i64| _mm256_set1_epi64x(lane_number);
+        let text_lengths = _mm256_and_si256(form_words, set_numbers(0xFF));
+        let first_bytes = _mm256_and_si256(form_words, set_numbers(0xFF00));
+        let long_lanes = _mm256_cmpgt_epi64(text_lengths, set_numbers(MOST_PACKED_KEY as i64));
+        let digit_starts = _mm256_cmpgt_epi64(set_numbers((i64::from(b'9') + 1) << 8), first_bytes);
+        let other_lanes = _mm256_or_si256(long_lanes, digit_starts);
+        if _mm256_testz_si256(other_lanes, other_lanes) == 0 {
+            return None;
+        }
+        Some(_mm256_add_epi64(
+            _mm256_add_epi64(form_words, text_lengths),
+            set_numbers(1),
+        ))
+    }
+
     /// [`Self::read_letter_word`] of each value; `false` when one has none.
     #[inline(always)]
     pub fn read_letter_words(
@@ -347,7 +411,7 @@ impl ScriptValue {
         item_words: &mut [core::mem::MaybeUninit<u64>],
     ) -> bool {
         for (item_word, item_value) in item_words.iter_mut().zip(place_items) {
-            let Some(key_word) = item_value.read_letter_word() else {
+            let Some(key_word) = item_value.read_settled_word() else {
                 return false;
             };
             item_word.write(key_word);
@@ -399,21 +463,48 @@ impl ScriptValue {
         TextValue::create_joined(&text_bytes[..text_length], b"").map(ScriptValue::TextString)
     }
 
+    /// The strings of `byte_count` bytes, each `byte_step` more than the
+    /// one before, one byte each. `None` past a memory limit.
+    pub fn create_character_list(
+        start_byte: u8,
+        byte_count: usize,
+        byte_step: i16,
+    ) -> Option<ArrayValue> {
+        let mut list_filler = ListFiller::create_filler(byte_count)?;
+        BYTE_TEXTS.with(|byte_texts| {
+            let mut item_byte = start_byte;
+            for _ in 0..byte_count {
+                let byte_text = ScriptValue::share_character(byte_texts, item_byte)?;
+                // Safety: as many as the list was made for.
+                unsafe { list_filler.add_item(byte_text) };
+                item_byte = item_byte.wrapping_add(byte_step as u8);
+            }
+            Some(list_filler.finish_list())
+        })
+    }
+
     /// A string of one byte: another use of the one kept for each byte
     /// ([`BYTE_TEXTS`]). `None` past a memory limit.
     #[inline(always)]
     pub fn create_character(text_byte: u8) -> Option<ScriptValue> {
-        BYTE_TEXTS.with(|byte_texts| {
-            let mut kept_address = byte_texts[usize::from(text_byte)].get();
-            if kept_address == 0 {
-                kept_address = ScriptValue::keep_character(text_byte)?;
-            }
-            // Safety: the address of a string that is never let go of.
-            let kept_text = core::mem::ManuallyDrop::new(unsafe {
-                core::mem::transmute::<u64, TextValue>(kept_address)
-            });
-            Some(ScriptValue::TextString(TextValue::clone(&kept_text)))
-        })
+        BYTE_TEXTS.with(|byte_texts| ScriptValue::share_character(byte_texts, text_byte))
+    }
+
+    /// [`Self::create_character`], of the strings kept.
+    #[inline(always)]
+    fn share_character(
+        byte_texts: &[core::cell::Cell<u64>; 256],
+        text_byte: u8,
+    ) -> Option<ScriptValue> {
+        let mut kept_address = byte_texts[usize::from(text_byte)].get();
+        if kept_address == 0 {
+            kept_address = ScriptValue::keep_character(text_byte)?;
+        }
+        // Safety: the address of a string that is never let go of.
+        let kept_text = core::mem::ManuallyDrop::new(unsafe {
+            core::mem::transmute::<u64, TextValue>(kept_address)
+        });
+        Some(ScriptValue::TextString(TextValue::clone(&kept_text)))
     }
 
     #[cold]

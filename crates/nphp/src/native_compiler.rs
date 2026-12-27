@@ -8210,6 +8210,7 @@ impl NativeCompiler<'_> {
             None
         } else {
             self.emit_key_test(bytecode_program, function_number, argument_items)
+                .or_else(|| self.emit_end_look(function_number, argument_items))
         };
         if let Some((general_label, _)) = key_way {
             self.code_assembler.begin_cold_code();

@@ -30,6 +30,8 @@ use super::{
 use super::{call_quick_target, compare_many_parts, find_array_number, release_call_operands};
 #[cfg(not(nphp_runtime))]
 use crate::array_functions::ArrayCall;
+#[cfg(not(nphp_runtime))]
+use crate::array_items::find_hash_seed;
 use crate::php_messages::NoticeList;
 use crate::random_source::measure_range;
 use crate::scope_names::ScopeNames;
@@ -292,6 +294,23 @@ enum NumberStep {
         is_moved: bool,
         place_index: u16,
         source_slot: u16,
+    },
+    /// `$kept = [<key> => <value>, …]`, a small table with keys that are
+    /// worked out: its steps from the first to the one that moves it, in
+    /// one ([`refill_slot_table`]). The [`NumberStep::AddPlace`]s that
+    /// follow are its `add_count` elements.
+    #[cfg(not(nphp_runtime))]
+    RefillTable {
+        kept_slot: u16,
+        add_count: u16,
+    },
+    /// An element of [`NumberStep::RefillTable`]; run alone, it is a
+    /// [`NumberStep::RunItem`].
+    #[cfg(not(nphp_runtime))]
+    AddPlace {
+        is_moved: bool,
+        key_operand: PackedOperand,
+        source_operand: PackedOperand,
     },
     /// [`RunInstruction::WalkNext`]: the next turn of a `foreach` over the
     /// array in `list_slot`, which has the place to look at next in the
@@ -1742,6 +1761,128 @@ fn holds_number(earlier_steps: &[RunInstruction], number_slot: u16) -> bool {
         .any(|target_slot| target_slot == number_slot)
 }
 
+/// The [`NumberStep::RefillTable`] of the steps from `first_index` that add
+/// the elements of an array with keys, in `made_slot`, up to the step that
+/// moves it to a variable. `None` for any other steps.
+#[cfg(not(nphp_runtime))]
+fn find_table_refill(
+    step_items: &[RunInstruction],
+    first_index: usize,
+    made_slot: u32,
+) -> Option<NumberStep> {
+    let mut move_index = first_index;
+    loop {
+        match *step_items.get(move_index)? {
+            RunInstruction::ItemStep(
+                add_step @ CodeInstruction::AddElement { target_slot, .. },
+            ) if target_slot == made_slot => {
+                pack_added_place(add_step)?;
+            }
+            RunInstruction::ItemStep(CodeInstruction::MoveValue {
+                target_slot,
+                source_slot,
+            }) if source_slot == made_slot && target_slot != made_slot => {
+                return Some(NumberStep::RefillTable {
+                    kept_slot: find_slots([target_slot])?[0],
+                    add_count: u16::try_from(move_index - first_index)
+                        .ok()
+                        .filter(|add_count| (1..=MOST_ADDED_PLACES).contains(add_count))?,
+                });
+            }
+            _ => return None,
+        }
+        move_index += 1;
+    }
+}
+
+/// The most elements of a [`NumberStep::RefillTable`]: those of the
+/// smallest table.
+#[cfg(not(nphp_runtime))]
+const MOST_ADDED_PLACES: u16 = 4;
+
+/// The [`NumberStep::AddPlace`] of a step that adds an element with a key.
+#[cfg(not(nphp_runtime))]
+fn pack_added_place(add_step: CodeInstruction) -> Option<NumberStep> {
+    let CodeInstruction::AddElement {
+        source_operand,
+        key_operand: Some(key_operand),
+        is_moved,
+        ..
+    } = add_step
+    else {
+        return None;
+    };
+    Some(NumberStep::AddPlace {
+        is_moved,
+        key_operand: PackedOperand::pack_operand(key_operand)?,
+        source_operand: PackedOperand::pack_operand(source_operand)?,
+    })
+}
+
+/// [`NumberStep::RefillTable`]: writes the elements of the `add_steps` over
+/// those of the small table `kept_slot` holds, when nothing else uses it,
+/// so that no array is made and none freed. `false`, with nothing done, for
+/// any other case.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn refill_slot_table(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    kept_slot: u16,
+    add_steps: &[NumberStep],
+) -> bool {
+    // Out of its slot while the others are read: one that is this very
+    // variable has no value then, and nothing is done.
+    let Some(kept_cell) = slot_cells.get_mut(usize::from(kept_slot)) else {
+        return false;
+    };
+    if !matches!(kept_cell, ScriptValue::ArrayItems(_)) {
+        return false;
+    }
+    let ScriptValue::ArrayItems(mut kept_array) = kept_cell.take_value() else {
+        unreachable!("an array, as above");
+    };
+    let hash_seed = find_hash_seed();
+    let mut has_moved = false;
+    let is_refilled = kept_array.refill_table(add_steps.len(), |element_index| {
+        let NumberStep::AddPlace {
+            is_moved,
+            key_operand,
+            source_operand,
+        } = add_steps[element_index]
+        else {
+            return None;
+        };
+        has_moved |= is_moved;
+        Some((
+            key_operand.find_table_key(slot_cells, constant_values, hash_seed)?,
+            source_operand.split_plain(slot_cells, constant_values)?,
+        ))
+    });
+    // The slot holds no value: nothing of it to let go of.
+    core::mem::forget(core::mem::replace(
+        &mut slot_cells[usize::from(kept_slot)],
+        ScriptValue::ArrayItems(kept_array),
+    ));
+    if is_refilled && has_moved {
+        for add_step in add_steps {
+            // A whole number stays, as where one element is added.
+            if let NumberStep::AddPlace {
+                is_moved: true,
+                source_operand,
+                ..
+            } = *add_step
+                && let Some(moved_slot) = source_operand.find_slot()
+                && let Some(moved_cell) = slot_cells.get_mut(usize::from(moved_slot))
+                && !matches!(moved_cell, ScriptValue::IntegerNumber(_))
+            {
+                moved_cell.put_unset();
+            }
+        }
+    }
+    is_refilled
+}
+
 /// The most places [`NumberStep::RefillArray`] has a bit for.
 const MOST_REFILLED_PLACES: u32 = 64;
 
@@ -2132,6 +2273,20 @@ fn find_number_step(
                     container_slot,
                     stored_operand,
                 });
+            }
+            #[cfg(not(nphp_runtime))]
+            if let Some(&RunInstruction::ItemStep(item_step)) = step_items.get(step_index) {
+                let table_step = match item_step {
+                    CodeInstruction::StartArray {
+                        target_slot,
+                        has_keys: true,
+                        ..
+                    } => find_table_refill(step_items, step_index + 1, target_slot),
+                    _ => pack_added_place(item_step),
+                };
+                if table_step.is_some() {
+                    return table_step;
+                }
             }
             if let Some(RunInstruction::ItemStep(CodeInstruction::SetPlace {
                 source_operand: ValueOperand::SlotValue(source_slot),
@@ -3573,6 +3728,8 @@ fn is_wide_step(number_step: &NumberStep) -> bool {
     | NumberStep::ChangeShared { .. }
     | NumberStep::ReadShared { .. }
     | NumberStep::WriteShared { .. }
+    | NumberStep::RefillTable { .. }
+    | NumberStep::AddPlace { .. }
     | NumberStep::ReadConstantByte { .. } = number_step
     {
         return true;
@@ -5954,6 +6111,8 @@ fn starts_with_numbers(
             NumberStep::AddChain { slot_count, .. } => step_index + slot_count as usize - 1,
             #[cfg(not(nphp_runtime))]
             NumberStep::ReadConstantByte { .. } => step_index + 1,
+            #[cfg(not(nphp_runtime))]
+            NumberStep::RefillTable { add_count, .. } => step_index + usize::from(add_count) + 2,
             NumberStep::RunItem
             | NumberStep::AppendSlot { .. }
             | NumberStep::ReadPathItem { .. }
@@ -9541,6 +9700,27 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 }
                 run_item!()
             }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::RefillTable {
+                kept_slot,
+                add_count,
+            } if IS_WIDE => {
+                let add_end = step_index + 1 + usize::from(add_count);
+                if let Some(add_steps) = number_steps.get(step_index + 1..add_end)
+                    && refill_slot_table(
+                        slot_cells,
+                        aside_source.constant_values,
+                        kept_slot,
+                        add_steps,
+                    )
+                {
+                    step_index = add_end + 1;
+                    go_on!();
+                }
+                run_item!()
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::AddPlace { .. } if IS_WIDE => run_item!(),
             NumberStep::RunItem | NumberStep::FillPlace { .. } if IS_WIDE => run_item!(),
             NumberStep::AppendSlot {
                 container_slot,

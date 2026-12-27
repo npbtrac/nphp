@@ -7,19 +7,17 @@
 //!
 //! [`call_array_function`]: crate::array_functions::call_array_function
 
-use core::mem::MaybeUninit;
-
 use crate::array_blocks::{
-    ArrayKey, ArrayValue, ArrayView, ListFiller, MOST_COUNTED_ITEMS, RowKey, TableFiller,
-    ValueCounter, is_text_hash,
+    ArrayKey, ArrayValue, ArrayView, ItemRun, LikeRows, ListFiller, MOST_COUNTED_ITEMS, RowKey,
+    TableFiller, ValueCounter, is_text_hash,
 };
 use crate::array_functions::{
-    create_byte_range, create_float_range, find_next_match, has_list_keys, pick_places,
+    fill_byte_range, fill_float_range, find_next_match, has_list_keys, pick_places,
 };
 use crate::array_items::{ItemValue, TextStart};
 use crate::array_looks::call_array_look;
-use crate::item_scans::{add_numbers, find_number_stop};
-use crate::key_texts::{find_kept_key, is_packed_word, share_kept_key};
+use crate::item_scans::{add_numbers, find_number_stop, has_text_blocks};
+use crate::key_texts::{find_kept_key, is_packed_word, read_kept_address, share_kept_key};
 use crate::value_rules::*;
 
 /// A call of the function `function_number`, which its caller knows when it
@@ -124,16 +122,6 @@ pub fn call_quick_array<'value>(
 fn read_boolean(item_value: &ItemValue) -> Option<bool> {
     match item_value.view_value() {
         ValueView::BooleanValue(boolean_value) => Some(boolean_value),
-        _ => None,
-    }
-}
-
-/// A key that is a whole number or a string.
-#[inline(always)]
-pub fn read_plain_key(item_value: &ItemValue) -> Option<ArrayKey<'_>> {
-    match item_value.view_value() {
-        ValueView::IntegerNumber(key_number) => Some(ArrayKey::WholeNumber(key_number)),
-        ValueView::TextBytes(key_bytes) => Some(find_text_key(key_bytes)),
         _ => None,
     }
 }
@@ -248,10 +236,27 @@ fn list_quick_keys(array_view: ArrayView<'_>) -> Option<ItemValue> {
         return None;
     }
     if array_view.is_list() {
-        return ArrayValue::create_number_list(0, element_count, 1).map(ItemValue::create_array);
+        return ArrayValue::create_run_list(
+            element_count,
+            ItemRun::create_numbers(0, 1),
+            ItemValue::create_integer,
+        )
+        .map(ItemValue::create_array);
     }
     let (key_words, key_hashes) = array_view.read_key_rows()?;
-    let mut list_filler = ListFiller::create_filler(element_count)?;
+    // The call's target often has a list of the same strings, which then
+    // stays: no use of them is given up and taken again.
+    let mut spare_item = ItemValue::take_spare_item();
+    if array_view.lacks_number_keys()
+        && let Some(spare_item) = spare_item.as_deref_mut()
+        && let Some(same_list) = ArrayValue::renew_list(spare_item, element_count, |place_items| {
+            let text_addresses = (1..).zip(key_words).map(read_kept_address);
+            has_text_blocks(place_items, text_addresses)
+        })
+    {
+        return Some(ItemValue::create_array(same_list));
+    }
+    let mut list_filler = ListFiller::create_over(spare_item, element_count)?;
     for (place_index, (&key_word, &key_hash)) in key_words.iter().zip(key_hashes).enumerate() {
         // As both modes count places: from 1. What is kept is known by the
         // word, as only that of a packed string is.
@@ -330,20 +335,28 @@ fn count_quick_values(array_view: ArrayView<'_>) -> Option<ItemValue> {
 #[inline(always)]
 fn count_quick_words<const IS_TEXT: bool>(place_items: &[ItemValue]) -> Option<ArrayValue> {
     let mut value_counter = ValueCounter::create_counter();
-    let mut counts_table: Option<TableFiller> = None;
-    // How many of the values are the same nobody knows yet, but for a list
-    // that is counted at once.
-    let has_more = place_items.len() > MOST_COUNTED_ITEMS;
-    if has_more {
-        // A value past the first may leave them to the ordinary way: the
-        // value the call's target has stays until then.
-        ItemValue::take_spare_item();
+    if place_items.len() <= MOST_COUNTED_ITEMS
+        && let Some(key_count) = value_counter.count_items::<IS_TEXT>(place_items)
+    {
+        return value_counter.create_table::<IS_TEXT>(key_count);
     }
+    count_many_words::<IS_TEXT>(&mut value_counter, place_items)
+}
+
+/// [`count_quick_words`] of more values than are counted at once, or of
+/// some that differ and share a position of the counter.
+#[cold]
+#[inline(never)]
+fn count_many_words<const IS_TEXT: bool>(
+    value_counter: &mut ValueCounter,
+    place_items: &[ItemValue],
+) -> Option<ArrayValue> {
+    let mut counts_table: Option<TableFiller> = None;
+    // A value past the first may leave them to the ordinary way: the value
+    // the call's target has stays until then.
+    ItemValue::take_spare_item();
     for counted_items in place_items.chunks(MOST_COUNTED_ITEMS) {
         match value_counter.count_items::<IS_TEXT>(counted_items) {
-            Some(key_count) if !has_more => {
-                counts_table = Some(value_counter.create_table::<IS_TEXT>(key_count)?);
-            }
             Some(key_count) => {
                 for key_index in 0..key_count {
                     // Safety: below what it gave.
@@ -442,120 +455,25 @@ fn collect_quick_column(array_view: ArrayView<'_>, column_item: &ItemValue) -> O
     if array_view.has_references() {
         return None;
     }
-    let mut row_key = RowKey::create_key(read_plain_key(column_item)?);
+    let column_key = RowKey::create_key(column_item)?;
     let mut list_filler = ListFiller::create_filler(array_view.count_elements())?;
-    let mut row_items = array_view.read_place_items().iter();
-    loop {
-        // The rows like the last one, then one that isn't.
-        let row_place = row_key.read_place();
-        let other_item = loop {
-            let row_item = row_items.next();
-            let Some(column_value) = row_item.and_then(|row_item| row_place.find_same(row_item))
-            else {
-                break row_item;
-            };
-            // Safety: at most one for each element.
-            unsafe { list_filler.add_item(column_value.clone()) };
-        };
-        let Some(other_item) = other_item else {
-            break;
-        };
-        if let Some(row_view) = other_item.view_array()
-            && let Some(column_value) = row_key.find_value(row_view)
+    let mut row_items = array_view.read_place_items();
+    while let Some((first_item, later_items)) = row_items.split_first() {
+        if let Some(like_rows) = LikeRows::find_like(first_item, [column_key]) {
+            // Safety: at most one for each element. The first is taken.
+            let taken_count = unsafe { list_filler.add_column(row_items, &like_rows) };
+            row_items = &row_items[taken_count..];
+            continue;
+        }
+        if let Some(row_view) = first_item.view_array()
+            && let Some(column_value) = column_key.find_value(row_view)
         {
             // Safety: as above.
-            unsafe { list_filler.add_item(column_value.clone()) };
+            unsafe { list_filler.add_copy(column_value) };
         }
+        row_items = later_items;
     }
     Some(ItemValue::create_array(list_filler.finish_list()))
-}
-
-/// How many rows are read before their values are put in the table.
-const GATHERED_ROWS: usize = 64;
-
-/// The keys and the values of some rows, all whole numbers or all packed
-/// strings: they are read in one loop and written in another, each with
-/// few enough numbers for the processor's registers. 1 KiB on the stack
-/// while a function runs, of which only the rows there are is written.
-struct GatheredRows {
-    keyed_items: [MaybeUninit<(u64, *const ItemValue)>; GATHERED_ROWS],
-    row_count: usize,
-    has_texts: bool,
-    /// How many rows there are in all.
-    most_count: usize,
-}
-
-impl GatheredRows {
-    /// Takes the value of a row whose key is `key_item`; `None` past a
-    /// memory limit, and for a key that is neither a whole number but 0,
-    /// which a list may start with, nor a string
-    /// [`ItemValue::read_letter_word`] takes.
-    ///
-    /// # Safety
-    /// The values stay where they are until the last are written. At most
-    /// [`GATHERED_ROWS`] are taken before [`Self::write_rows`].
-    #[inline(always)]
-    unsafe fn take_row(
-        &mut self,
-        table_filler: &mut Option<TableFiller>,
-        (column_value, key_item): (&ItemValue, &ItemValue),
-    ) -> Option<()> {
-        let (key_word, is_text) = match key_item.read_letter_word() {
-            Some(key_word) => (key_word, true),
-            None => match key_item.view_integer()? {
-                0 => return None,
-                key_number => (key_number as u64, false),
-            },
-        };
-        // Safety: the caller's promise.
-        unsafe {
-            if self.has_texts != is_text {
-                self.write_rows(table_filler, false)?;
-                self.has_texts = is_text;
-            }
-            self.keyed_items
-                .get_unchecked_mut(self.row_count)
-                .write((key_word, column_value));
-        }
-        self.row_count += 1;
-        Some(())
-    }
-
-    /// Puts the values of the rows in the table, which is made with the
-    /// first of them. `is_last` says that these are all the rows: nothing
-    /// is then left that could leave the array to the ordinary way.
-    ///
-    /// # Safety
-    /// As [`Self::take_row`].
-    #[inline(always)]
-    unsafe fn write_rows(
-        &mut self,
-        table_filler: &mut Option<TableFiller>,
-        is_last: bool,
-    ) -> Option<()> {
-        if self.row_count == 0 {
-            return Some(());
-        }
-        if table_filler.is_none() {
-            if !is_last {
-                // The value the call's target has stays until then.
-                ItemValue::take_spare_item();
-            }
-            *table_filler = Some(TableFiller::create_filler(self.most_count)?);
-        }
-        let table_filler = table_filler.as_mut()?;
-        // Safety: that many were written, and the caller's promise.
-        unsafe {
-            let keyed_items =
-                core::slice::from_raw_parts(self.keyed_items.as_ptr().cast(), self.row_count);
-            self.row_count = 0;
-            if self.has_texts {
-                table_filler.set_items::<true>(keyed_items)
-            } else {
-                table_filler.set_items::<false>(keyed_items)
-            }
-        }
-    }
 }
 
 /// `array_column($array, $column_key, $index_key)` of rows that are arrays
@@ -570,53 +488,51 @@ fn index_quick_column(
     if array_view.has_references() {
         return None;
     }
-    let mut row_column = RowKey::create_key(read_plain_key(column_item)?);
-    let mut index_column = RowKey::create_key(read_plain_key(index_item)?);
-    let mut table_filler = None;
-    let mut gathered_rows = GatheredRows {
-        keyed_items: [const { MaybeUninit::uninit() }; GATHERED_ROWS],
-        row_count: 0,
-        has_texts: true,
-        most_count: array_view.count_elements(),
-    };
-    let place_items = array_view.read_place_items();
-    let is_last = place_items.len() <= GATHERED_ROWS;
-    for some_items in place_items.chunks(GATHERED_ROWS) {
-        let mut row_items = some_items.iter();
-        loop {
-            // The rows like the last one, then one that isn't.
-            let (column_place, index_place) = (row_column.read_place(), index_column.read_place());
-            let other_item = loop {
-                let row_item = row_items.next();
-                let Some((column_value, key_item)) = row_item
-                    .and_then(|row_item| column_place.find_same_pair(index_place, row_item))
-                else {
-                    break row_item;
-                };
-                // Safety: the values are the array's, which stays; one for
-                // each of the chunk's.
-                unsafe { gathered_rows.take_row(&mut table_filler, (column_value, key_item))? };
+    let row_keys = [
+        RowKey::create_key(column_item)?,
+        RowKey::create_key(index_item)?,
+    ];
+    // The value the call's target has stays until all rows are read: one
+    // with another key leaves the array to the ordinary way.
+    let spare_item = ItemValue::take_spare_item();
+    let mut table_filler = TableFiller::create_filler(array_view.count_elements())?;
+    let mut row_items = array_view.read_place_items();
+    while let Some((first_item, later_items)) = row_items.split_first() {
+        if let Some(like_rows) = LikeRows::find_like(first_item, row_keys) {
+            let [_, first_key] = like_rows.read_row(first_item)?;
+            // Safety: there is room for all the rows.
+            let taken_count = unsafe {
+                if first_key.view_integer().is_none() {
+                    table_filler.add_rows::<true>(row_items, &like_rows)
+                } else {
+                    table_filler.add_rows::<false>(row_items, &like_rows)
+                }
             };
-            let Some(other_item) = other_item else {
-                break;
-            };
-            let Some(row_view) = other_item.view_array() else {
-                continue;
-            };
-            let Some(column_value) = row_column.find_value(row_view) else {
-                continue;
-            };
-            let key_item = index_column.find_value(row_view)?;
-            // Safety: as above.
-            unsafe { gathered_rows.take_row(&mut table_filler, (column_value, key_item))? };
+            row_items = &row_items[taken_count..];
+            if taken_count == 0 {
+                while let Some((row_item, later_items)) = row_items.split_first()
+                    && let Some(row_values) = like_rows.read_row(row_item)
+                {
+                    table_filler.add_row(row_values)?;
+                    row_items = later_items;
+                }
+            }
+            continue;
         }
-        // Safety: as above.
-        unsafe { gathered_rows.write_rows(&mut table_filler, is_last)? };
+        row_items = later_items;
+        let Some(row_view) = first_item.view_array() else {
+            continue;
+        };
+        let Some(column_value) = row_keys[0].find_value(row_view) else {
+            continue;
+        };
+        let key_item = row_keys[1].find_value(row_view)?;
+        table_filler.add_row([column_value, key_item])?;
     }
-    let given_array = match table_filler {
-        Some(table_filler) => table_filler.finish_table()?,
-        None => ArrayValue::create_empty(),
-    };
+    let given_array = table_filler.finish_table()?;
+    if let Some(spare_item) = spare_item {
+        ArrayValue::release_spare(spare_item);
+    }
     Some(ItemValue::create_array(given_array))
 }
 
@@ -648,55 +564,84 @@ fn create_quick_range(
     end_item: &ItemValue,
     step_item: Option<&ItemValue>,
 ) -> Option<ItemValue> {
-    let step_view = match step_item {
-        Some(step_item) => step_item.view_value(),
-        None => ValueView::IntegerNumber(1),
-    };
-    let (start_view, end_view) = (start_item.view_value(), end_item.view_value());
-    match (start_view, end_view, step_view) {
-        (
-            ValueView::IntegerNumber(start_number),
-            ValueView::IntegerNumber(last_number),
-            ValueView::IntegerNumber(number_step @ 1..),
-        ) => {
-            let number_distance = start_number.abs_diff(last_number);
-            // A division of 32 bits takes half the time.
-            let step_count = if (number_distance | number_step as u64) >> 32 == 0 {
-                u64::from(number_distance as u32 / number_step as u32)
-            } else {
-                number_distance / number_step as u64
-            };
-            if step_count >= MOST_RANGE_COUNT - 1 || (step_count == 0 && number_distance != 0) {
-                return None;
-            }
-            let signed_step = if start_number <= last_number {
-                number_step
-            } else {
-                -number_step
-            };
-            ArrayValue::create_number_list(start_number, step_count as usize + 1, signed_step)
-                .map(ItemValue::create_array)
+    // Whole numbers first, as nearly every call has: with no more looked at
+    // than their types.
+    if let Some(start_number) = start_item.view_integer()
+        && let Some(last_number) = end_item.view_integer()
+        && let Some(number_step) = step_item.map_or(Some(1), ItemValue::view_integer)
+    {
+        if number_step <= 0 {
+            return None;
         }
-        (
-            ValueView::IntegerNumber(start_number),
-            ValueView::IntegerNumber(last_number),
-            ValueView::FloatNumber(float_step),
-        ) => {
-            let (start_float, last_float) = (start_number as f64, last_number as f64);
-            let float_distance = (start_float - last_float).abs();
-            // A step with nothing after its point gives whole numbers.
-            if !(float_step > 0.0 && float_step <= float_distance)
-                || float_step == float_step as i64 as f64
-            {
-                return None;
-            }
-            create_float_range(start_float, last_float, float_step).ok()
+        return create_whole_run(start_number, last_number, number_step);
+    }
+    create_other_range(start_item, end_item, step_item).map(ItemValue::create_array)
+}
+
+/// [`create_quick_range`] of the rest: apart from it, so that whole numbers
+/// need less kept over the call that makes their list.
+#[inline(never)]
+fn create_other_range(
+    start_item: &ItemValue,
+    end_item: &ItemValue,
+    step_item: Option<&ItemValue>,
+) -> Option<ArrayValue> {
+    if let Some(start_number) = start_item.view_integer() {
+        return create_float_run(start_number, end_item.view_integer()?, step_item?);
+    }
+    if step_item.is_some_and(|step_item| step_item.view_integer() != Some(1)) {
+        return None;
+    }
+    match (start_item.view_text()?, end_item.view_text()?) {
+        (&[start_byte @ b'A'..=b'z'], &[last_byte @ b'A'..=b'z']) => {
+            fill_byte_range(start_byte, last_byte, 1)
         }
-        (
-            ValueView::TextBytes(&[start_byte @ b'A'..=b'z']),
-            ValueView::TextBytes(&[last_byte @ b'A'..=b'z']),
-            ValueView::IntegerNumber(1),
-        ) => create_byte_range(start_byte, last_byte, 1).ok(),
         _ => None,
     }
+}
+
+/// `range` of whole numbers with a step above 0.
+#[inline(always)]
+fn create_whole_run(start_number: i64, last_number: i64, number_step: i64) -> Option<ItemValue> {
+    let number_distance = start_number.abs_diff(last_number);
+    // A division of 32 bits takes half the time.
+    let step_count = if (number_distance | number_step as u64) >> 32 == 0 {
+        u64::from(number_distance as u32 / number_step as u32)
+    } else {
+        number_distance / number_step as u64
+    };
+    if step_count >= MOST_RANGE_COUNT - 1 || (step_count == 0 && number_distance != 0) {
+        return None;
+    }
+    let signed_step = if start_number <= last_number {
+        number_step
+    } else {
+        -number_step
+    };
+    ArrayValue::create_run_list(
+        step_count as usize + 1,
+        ItemRun::create_numbers(start_number, signed_step),
+        ItemValue::create_integer,
+    )
+    .map(ItemValue::create_array)
+}
+
+/// `range` of whole numbers with a step that is a float.
+#[inline(always)]
+fn create_float_run(
+    start_number: i64,
+    last_number: i64,
+    step_item: &ItemValue,
+) -> Option<ArrayValue> {
+    let ValueView::FloatNumber(float_step) = step_item.view_value() else {
+        return None;
+    };
+    let (start_float, last_float) = (start_number as f64, last_number as f64);
+    let float_distance = (start_float - last_float).abs();
+    // A step with nothing after its point gives whole numbers.
+    if !(float_step > 0.0 && float_step <= float_distance) || float_step == float_step as i64 as f64
+    {
+        return None;
+    }
+    fill_float_range(start_float, last_float, float_step)
 }

@@ -11,6 +11,8 @@ use super::release_given_value;
 use super::{ScriptValue, ValueOperand, create_number_value, write_known_number};
 use crate::array_blocks::ArrayView;
 #[cfg(not(nphp_runtime))]
+use crate::array_blocks::TableKey;
+#[cfg(not(nphp_runtime))]
 use crate::array_items::call_with_spare;
 #[cfg(not(nphp_runtime))]
 use crate::array_looks::{has_joined_key, is_number_look, look_at_numbers};
@@ -20,6 +22,8 @@ use crate::number_functions::{
 #[cfg(not(nphp_runtime))]
 use crate::quick_arrays::call_quick_array;
 use crate::random_source::RandomSource;
+#[cfg(not(nphp_runtime))]
+use crate::script_value::SplitValue;
 use crate::value_rules::float_power::{choose_bits, convert_whole};
 use crate::value_rules::*;
 
@@ -136,6 +140,41 @@ impl PackedOperand {
             slot_cells.get(usize::from(self.0 & !MOVED_MARK))
         };
         found_value.unwrap_or(&ScriptValue::NoValue)
+    }
+
+    /// The key of a small table it is, when it is one that needs no more
+    /// than its own bytes ([`TableKey::create_key`]).
+    #[cfg(not(nphp_runtime))]
+    #[inline(always)]
+    pub(super) fn find_table_key(
+        self,
+        slot_cells: &[ScriptValue],
+        constant_values: &[ScriptValue],
+        hash_seed: (u64, u64),
+    ) -> Option<TableKey> {
+        if self.0 & NUMBER_MARK != 0 {
+            return Some(TableKey::hash_number(hash_seed, self.read_number()));
+        }
+        TableKey::create_key(hash_seed, self.find_value(slot_cells, constant_values))
+    }
+
+    /// A copy of a value that has no block; `None` for one that has, and
+    /// for no value.
+    #[cfg(not(nphp_runtime))]
+    #[inline(always)]
+    pub(super) fn split_plain(
+        self,
+        slot_cells: &[ScriptValue],
+        constant_values: &[ScriptValue],
+    ) -> Option<SplitValue> {
+        if self.0 & NUMBER_MARK != 0 {
+            return Some(SplitValue::create_split(ScriptValue::IntegerNumber(
+                self.read_number(),
+            )));
+        }
+        let script_value = self.find_value(slot_cells, constant_values);
+        (!script_value.is_block() && !script_value.is_unset())
+            .then(|| SplitValue::copy_value(script_value))
     }
 
     /// The array it is, when it is one.

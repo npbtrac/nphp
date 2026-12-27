@@ -8,12 +8,16 @@
 //! names its parameters; [`call_array_function`] does the call, with PHP's
 //! conversions, warnings and errors.
 
+#[allow(unused_imports)]
+use crate::array_blocks::RUN_STEP;
 use crate::array_blocks::{ArrayKey, ArrayValue, ArrayView, ListFiller};
 use crate::array_items::{ItemValue, create_text_key};
 use crate::own_arguments::{ArgumentReader, OwnFunction};
 use crate::php_messages::{ArrayNotice, NoticeList, ValueNotice};
 use crate::random_source::RandomSource;
 use crate::seeded_source::{is_seeded, pick_within, use_seeded};
+#[allow(unused_imports)]
+use crate::value_rules::float_power::has_fused_path;
 use crate::value_rules::*;
 
 /// How many bits [`pick_places`] keeps with no memory asked for: the
@@ -723,6 +727,9 @@ fn collect_column<'value, ReadArgument: Fn(u32) -> ValueView<'value>>(
         .ok_or_else(fail_memory);
     };
     let mut column_table = ArrayValue::create_empty();
+    // A value that can't be a key stops nothing: PHP gives the warnings of
+    // the rows after it too, before the error.
+    let mut first_failure = None;
     for row_value in row_items.iter().filter(|row_value| !row_value.is_unset()) {
         let Some(column_value) = find_value(row_value) else {
             continue;
@@ -740,14 +747,19 @@ fn collect_column<'value, ReadArgument: Fn(u32) -> ValueView<'value>>(
             }
             continue;
         };
-        let array_key = find_array_key(key_item.view_value(), KeyUse::PlainKey, reader.notice_list)
-            .map_err(FunctionFailure::OperationFailed)?;
+        let found_key = find_array_key(key_item.view_value(), KeyUse::PlainKey, reader.notice_list);
         if reader.notice_list.has_notices() {
             give_notices(reader.notice_list);
         }
-        set_element(&mut column_table, array_key, column_value.clone())?;
+        match found_key {
+            Ok(array_key) => set_element(&mut column_table, array_key, column_value.clone())?,
+            Err(key_failure) => {
+                first_failure =
+                    first_failure.or(Some(FunctionFailure::OperationFailed(key_failure)));
+            }
+        }
     }
-    Ok(ItemValue::create_array(column_table))
+    first_failure.map_or_else(|| Ok(ItemValue::create_array(column_table)), Err)
 }
 
 /// A number from 0 to `last_number`, as PHP picks one for its own
@@ -1067,7 +1079,9 @@ fn create_range<'value, ReadArgument: Fn(u32) -> ValueView<'value>>(
                 return refuse_step();
             }
             let byte_step = whole_step.min(u64::from(u8::MAX)) as u8;
-            return create_byte_range(start_byte, last_byte, byte_step);
+            return fill_byte_range(start_byte, last_byte, byte_step)
+                .map(ItemValue::create_array)
+                .ok_or_else(fail_memory);
         }
         (true, true) => {
             if start_kind == EndKind::TextByte || last_kind == EndKind::TextByte {
@@ -1163,61 +1177,97 @@ fn create_whole_range(start_number: i64, last_number: i64, number_step: u64) -> 
 }
 
 pub fn create_float_range(start_float: f64, last_float: f64, float_step: f64) -> GivenItem {
-    if start_float == last_float {
-        return create_list(1, |_| {
-            ItemValue::create_number(NumberValue::FloatNumber(start_float))
-        })
-        .map(ItemValue::create_array)
-        .ok_or_else(fail_memory);
-    }
-    let (high_float, low_float) = (start_float.max(last_float), start_float.min(last_float));
-    let wanted_count = (high_float - low_float) / float_step + 1.0;
-    if wanted_count >= MOST_RANGE_COUNT as f64 {
+    if start_float != last_float
+        && count_range_floats(start_float, last_float, float_step) >= MOST_RANGE_COUNT as f64
+    {
         return Err(FunctionFailure::ArrayCall(
-            ArrayCallFailure::LongFloatRange(high_float, low_float, float_step),
+            ArrayCallFailure::LongFloatRange(
+                start_float.max(last_float),
+                start_float.min(last_float),
+                float_step,
+            ),
         ));
+    }
+    fill_float_range(start_float, last_float, float_step)
+        .map(ItemValue::create_array)
+        .ok_or_else(fail_memory)
+}
+
+/// How many numbers a range has, before it is rounded.
+#[inline(always)]
+fn count_range_floats(start_float: f64, last_float: f64, float_step: f64) -> f64 {
+    (start_float - last_float).abs() / float_step + 1.0
+}
+
+/// [`create_float_range`] with no message: `None` past a memory limit, and
+/// for one that is too long.
+#[inline(never)]
+pub fn fill_float_range(start_float: f64, last_float: f64, float_step: f64) -> Option<ArrayValue> {
+    // Of two that are the same the step may be anything.
+    let wanted_count = if start_float == last_float {
+        1.0
+    } else {
+        count_range_floats(start_float, last_float, float_step)
+    };
+    if wanted_count >= MOST_RANGE_COUNT as f64 {
+        return None;
     }
     // Halves up, as PHP rounds it.
     let whole_count = wanted_count as u32;
     let number_count =
         whole_count as usize + usize::from(wanted_count - f64::from(whole_count) >= 0.5);
-    let mut number_index = 0;
-    fill_list(number_count, || {
-        let step_distance = f64::from(number_index) * float_step;
+    let signed_step = if start_float > last_float {
+        -float_step
+    } else {
+        float_step
+    };
+    let find_float = |number_index: usize| start_float + number_index as f64 * signed_step;
+    let (high_float, low_float) = (start_float.max(last_float), start_float.min(last_float));
+    // Each is as far as the one before or farther, so only the last ones
+    // can be past the end.
+    let mut given_count = number_count;
+    while given_count > 1 && !(low_float..=high_float).contains(&find_float(given_count - 1)) {
+        given_count -= 1;
+    }
+    #[cfg(any(not(nphp_runtime), nphp_takes_spares))]
+    if given_count >= RUN_STEP && given_count == number_count && has_fused_path() {
+        // Safety: the processor has AVX2.
+        return unsafe { ArrayValue::create_float_list(given_count, start_float, signed_step) };
+    }
+    let mut list_filler = ListFiller::create_filler(number_count)?;
+    // Safety: as many as the list was made for, or fewer.
+    unsafe {
         // The first is the start as it is, `-0.0` too.
-        let range_float = if number_index == 0 {
-            start_float
-        } else if start_float > last_float {
-            start_float - step_distance
-        } else {
-            start_float + step_distance
-        };
-        number_index += 1;
-        (low_float..=high_float)
-            .contains(&range_float)
-            .then(|| ItemValue::create_number(NumberValue::FloatNumber(range_float)))
-    })
-    .map(ItemValue::create_array)
-    .ok_or_else(fail_memory)
+        list_filler.add_item(ItemValue::create_number(NumberValue::FloatNumber(
+            start_float,
+        )));
+        for number_index in 1..given_count {
+            list_filler.add_item(ItemValue::create_number(NumberValue::FloatNumber(
+                find_float(number_index),
+            )));
+        }
+    }
+    Some(list_filler.finish_list())
 }
 
 /// The strings of one byte from one to the other, up or down.
-pub fn create_byte_range(start_byte: u8, last_byte: u8, byte_step: u8) -> GivenItem {
-    let byte_count = usize::from(start_byte.abs_diff(last_byte) / byte_step) + 1;
-    let signed_step = if start_byte > last_byte {
-        byte_step.wrapping_neg()
+/// `None` past a memory limit.
+#[inline(never)]
+pub fn fill_byte_range(start_byte: u8, last_byte: u8, byte_step: u8) -> Option<ArrayValue> {
+    let byte_distance = start_byte.abs_diff(last_byte);
+    // Nearly always 1, and a division takes longer than a value.
+    let step_count = if byte_step == 1 {
+        byte_distance
     } else {
-        byte_step
+        byte_distance / byte_step
     };
-    let mut list_filler = ListFiller::create_filler(byte_count).ok_or_else(fail_memory)?;
-    let mut range_byte = start_byte;
-    for _ in 0..byte_count {
-        let byte_text = ItemValue::create_character(range_byte).ok_or_else(fail_memory)?;
-        // Safety: as many as the list was made for.
-        unsafe { list_filler.add_item(byte_text) };
-        range_byte = range_byte.wrapping_add(signed_step);
-    }
-    Ok(ItemValue::create_array(list_filler.finish_list()))
+    let byte_count = usize::from(step_count) + 1;
+    let signed_step = if start_byte > last_byte {
+        -i16::from(byte_step)
+    } else {
+        i16::from(byte_step)
+    };
+    ItemValue::create_character_list(start_byte, byte_count, signed_step)
 }
 
 /// A value of a call that failed, as a stack trace shows it: `range`

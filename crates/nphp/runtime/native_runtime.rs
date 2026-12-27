@@ -708,7 +708,11 @@ unsafe fn write_character(target_cell: *mut ValueCell, text_byte: u8) -> u64 {
         if value_cells::read_tag(target_cell) == TEXT_TAG {
             let text_block = (*target_cell).cell_payload as *mut text_heap::TextBlock;
             if (*text_block).reference_count == 1 && (*text_block).text_length == 1 {
-                *text_heap::find_text_bytes(text_block) = text_byte;
+                // All eight bytes a block has at least, as they are read
+                // next (`value_cells::is_same_view`).
+                text_heap::find_text_bytes(text_block)
+                    .cast::<u64>()
+                    .write_unaligned(u64::from(text_byte));
                 return 0;
             }
         }
@@ -1695,26 +1699,35 @@ pub unsafe extern "C" fn nphp_add_element(
     key_cell: *const ValueCell,
     source_cell: *const ValueCell,
 ) -> u64 {
-    // Safety: the caller's promise; a cell is an item's.
+    // Safety: the caller's promise; a cell is an item's. The array has the
+    // value's bytes, and that is one use more of its block, when it has
+    // one; the other way counts its own when nothing was done here.
     unsafe {
-        let Some(array_value) = (*(target_cell as *mut ItemValue)).find_array_mut() else {
-            return 0;
-        };
         let source_item = source_cell as *const ItemValue;
-        let item_value = if (*source_item).is_block() {
-            ItemValue::copy_from(source_cell)
-        } else {
-            // A value with no block of its own is its bytes.
-            source_item.read()
-        };
-        if key_cell.is_null() {
-            return add_any_element(array_value, key_cell, item_value);
+        if !key_cell.is_null()
+            && let Some(array_value) = (*(target_cell as *mut ItemValue)).find_array_mut()
+        {
+            let key_item = &*(key_cell as *const ItemValue);
+            match array_value.add_plain_key(key_item, source_item.read()) {
+                Ok(()) if (*source_item).is_block() => return count_added_block(source_cell),
+                Ok(()) => return 0,
+                Err(item_value) => core::mem::forget(item_value),
+            }
         }
-        match array_value.add_plain_key(&*(key_cell as *const ItemValue), item_value) {
-            Ok(()) => 0,
-            Err(item_value) => add_any_element(array_value, key_cell, item_value),
-        }
+        add_any_element(target_cell, key_cell, source_cell)
     }
+}
+
+/// Counts the use of a value's block that a copy of its bytes is. 0, which
+/// [`nphp_add_element`] gives.
+///
+/// # Safety
+/// The cell has a value.
+#[inline(never)]
+unsafe extern "C" fn count_added_block(source_cell: *const ValueCell) -> u64 {
+    // Safety: the caller's promise; the array has the copy already.
+    core::mem::forget(unsafe { ItemValue::copy_from(source_cell) });
+    0
 }
 
 /// [`nphp_add_element`] of any key and value.
@@ -1722,13 +1735,17 @@ pub unsafe extern "C" fn nphp_add_element(
 /// # Safety
 /// As [`nphp_add_element`]'s.
 #[inline(never)]
-unsafe fn add_any_element(
-    array_value: &mut ArrayValue,
+unsafe extern "C" fn add_any_element(
+    target_cell: *mut ValueCell,
     key_cell: *const ValueCell,
-    item_value: ItemValue,
+    source_cell: *const ValueCell,
 ) -> u64 {
     // Safety: the caller's promise; a cell is an item's.
     unsafe {
+        let Some(array_value) = (*(target_cell as *mut ItemValue)).find_array_mut() else {
+            return 0;
+        };
+        let item_value = ItemValue::copy_from(source_cell);
         let add_result = if key_cell.is_null() {
             array_value.append_item(item_value).map_err(OperationFailure::from)
         } else {
@@ -2298,6 +2315,33 @@ pub unsafe extern "C" fn nphp_find_joined_item(
     if array_view.has_number_keys() {
         return 0;
     }
+    // A key the table has in its own 8 bytes, of a number of four digits at
+    // most: with nothing for the processor to guess about how many.
+    // Safety: the caller's promise; bytes of 0 follow the string's.
+    let (left_length, left_word) =
+        unsafe { (*left_record as usize, *left_record.add(1)) };
+    if left_length < key_texts::MOST_PACKED_KEY
+        && let Some((number_size, sign_count)) = split_short_number(right_number)
+    {
+        let (digit_bytes, digit_count) = value_rules::pack_short_number(number_size);
+        let digit_start = left_length + sign_count;
+        let text_length = digit_start + digit_count;
+        if text_length <= key_texts::MOST_PACKED_KEY {
+            let sign_word = (sign_count as u64 * u64::from(b'-')) << (8 * left_length);
+            let digit_word = u64::from(u32::from_le_bytes(digit_bytes)) << (8 * digit_start);
+            let text_word = left_word | sign_word | digit_word;
+            let key_word = key_texts::join_key_word(text_word, text_length);
+            return array_view
+                .find_word_quickly(key_word)
+                .map_or(0, |item_value| item_value.find_cell() as u64);
+        }
+    }
+    find_long_joined(array_view, left_record, right_number)
+}
+
+/// [`nphp_find_joined_item`] of a longer key.
+#[inline(never)]
+fn find_long_joined(array_view: ArrayView<'_>, left_record: *const u64, right_number: i64) -> u64 {
     let mut key_bytes = [0u8; MOST_JOINED_KEY + 20];
     // Safety: the caller's promise; the room is longer than the record's
     // bytes.

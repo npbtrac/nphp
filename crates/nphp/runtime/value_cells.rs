@@ -143,8 +143,9 @@ pub unsafe fn view_text_pair<'cell>(
 }
 
 /// Whether two strings' blocks hold the same bytes. Up to eight bytes
-/// are compared in one read that ends where the string ends: what it
-/// reads before the string is its block's own header, shifted away.
+/// are compared in one read of the first eight, which every string's block
+/// has: those after the string are shifted away. A read of bytes before
+/// the string would wait where its length was just written.
 ///
 /// # Safety
 /// Both strings are views of [`view_text_pair`].
@@ -160,12 +161,10 @@ pub unsafe fn is_same_view(left_bytes: &[u8], right_bytes: &[u8]) -> bool {
     if text_length > 8 {
         return is_same_bytes(left_bytes, right_bytes);
     }
-    // Safety: a block's header, more than eight bytes, is just before its
-    // bytes, so the eight bytes that end with the string are the block's.
-    let read_end = |text_bytes: &[u8]| unsafe {
-        text_bytes.as_ptr().add(text_length).sub(8).cast::<u64>().read_unaligned()
-    };
-    (read_end(left_bytes) ^ read_end(right_bytes)) >> (64 - 8 * text_length) == 0
+    // Safety: a block is a whole number of times eight bytes, and one
+    // written in the script has eight after its header at least.
+    let read_start = |text_bytes: &[u8]| unsafe { text_bytes.as_ptr().cast::<u64>().read_unaligned() };
+    (read_start(left_bytes) ^ read_start(right_bytes)) << (64 - 8 * text_length) == 0
 }
 
 /// Lets go of a cell's value: a string or an array may be freed.

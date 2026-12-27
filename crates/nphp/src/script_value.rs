@@ -105,6 +105,18 @@ impl SplitValue {
         SplitValue(script_value.read_halves())
     }
 
+    /// Writes a value that has no block, in a place that holds nothing.
+    ///
+    /// # Safety
+    /// The value has no block, so that the copy is no use of it, and the
+    /// place may be written.
+    #[cfg(not(nphp_runtime))]
+    #[inline(always)]
+    pub unsafe fn copy_plain(&self, item_address: *mut ScriptValue) {
+        // Safety: the caller's promise.
+        unsafe { item_address.cast::<ValueHalves>().write(self.0) };
+    }
+
     #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn join_value(self) -> ScriptValue {
         // Safety: the halves are a value's, whose use of its block goes
@@ -1681,6 +1693,36 @@ impl TextValue {
         // Those past its last one are 0, as in every short string.
         debug_assert!(first_bytes >> (8 * text_length) == 0);
         join_key_word(first_bytes, text_length)
+    }
+
+    /// The form and 7 bytes of a short string: the block's from the fifth
+    /// on, of its first 16, which are written in every form.
+    #[inline(always)]
+    pub fn find_form_start(&self) -> *const u64 {
+        // Safety: inside the block.
+        unsafe {
+            (self.0.as_ptr() as *const u8)
+                .add(core::mem::offset_of!(TextHead, form_word))
+                .cast()
+        }
+    }
+
+    /// [`Self::pack_word`] of a string that starts with a letter or any
+    /// other byte past the digits; `None` for another one. For many
+    /// strings one after the other: the form and the bytes are one read of
+    /// memory, for which the processor waits when they were just written.
+    #[inline(always)]
+    pub fn pack_letter_word(&self) -> Option<u64> {
+        // Safety: the block is live while this uses it.
+        let form_bytes = unsafe { self.find_form_start().read_unaligned() };
+        let text_length = form_bytes & 0xFF;
+        if text_length > MOST_PACKED_KEY as u64 || (form_bytes >> 8) as u8 <= b'9' {
+            return None;
+        }
+        // The length twice, and one more, in the place of the length.
+        let key_word = form_bytes + text_length + 1;
+        debug_assert_eq!(key_word, self.pack_word());
+        Some(key_word)
     }
 
     /// The string of an array's key of at most 7 bytes, 0 past the last;

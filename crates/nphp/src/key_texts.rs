@@ -70,10 +70,21 @@ pub const fn pack_key_bytes(key_bytes: &[u8]) -> u64 {
 /// Whether all these words of string keys are the keys themselves.
 #[inline(always)]
 pub fn are_packed_words(key_words: &[u64]) -> bool {
-    key_words
-        .iter()
-        .fold(1, |joined_bits, key_word| joined_bits & key_word)
-        != 0
+    let join_words = |joined_bits: u64, key_words: &[u64]| {
+        key_words
+            .iter()
+            .fold(joined_bits, |joined_bits, key_word| joined_bits & key_word)
+    };
+    // The last four once more when fewer are left: nothing goes round for
+    // those, whose number no processor can guess.
+    match key_words.last_chunk::<4>() {
+        Some(last_words) => {
+            let key_fours = key_words.as_chunks::<4>().0;
+            let joined_bits = join_words(1, last_words);
+            join_words(joined_bits, key_fours.as_flattened()) != 0
+        }
+        None => join_words(1, key_words) != 0,
+    }
 }
 
 /// Whether a word a table keeps for a string key is the key itself.
@@ -269,6 +280,14 @@ pub fn find_kept_key(key_place: usize, key_word: u64) -> Option<KeyBlock> {
     // Safety: the address is that of a block, all a string of the mode is,
     // which has a use while it is kept.
     Some(unsafe { (*(&raw const kept_key[1] as *const KeyBlock)).clone() })
+}
+
+/// The address of the string kept for the key at a place, which no other
+/// string has while it is kept; 0 when there is none.
+#[inline(always)]
+pub fn read_kept_address((key_place, &key_word): (usize, &u64)) -> u64 {
+    let [kept_word, block_word] = read_kept_key(key_place);
+    core::hint::select_unpredictable(kept_word == key_word, block_word, 0)
 }
 
 /// The rest of [`share_kept_key`]: the string made for a key read a second
