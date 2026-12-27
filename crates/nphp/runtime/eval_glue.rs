@@ -120,11 +120,11 @@ pub struct EvalSite {
 /// the program's heap (its address at [`EVAL_STATE_ADDRESS`]).
 struct EvalState {
     shared_world: Rc<RefCell<SharedWorld>>,
-    /// The names of the functions code from `eval` declared that the
-    /// compiled code found, by the number it got for them.
-    found_name_items: RefCell<Vec<Box<[u8]>>>,
-    /// [`EvalState::find_sharing_address`] of each of them asked about.
+    /// [`EvalState::find_sharing_address`] of each function code from
+    /// `eval` declared that the compiled code asked about, by its number.
     sharing_addresses: RefCell<Vec<Option<usize>>>,
+    /// The variables of a scope that has none, for calls.
+    empty_slots: Rc<[u32]>,
     /// The error handlers taken away while they run, the latest last.
     taken_handler_items: RefCell<Vec<HandlerEntry>>,
     /// How many interpreters this piece started, for their seeds.
@@ -169,7 +169,7 @@ impl CompiledHost {
     fn create_bare() -> CompiledHost {
         CompiledHost {
             frame_base: core::ptr::null_mut(),
-            slot_items: Rc::from([]),
+            slot_items: Rc::clone(&find_eval_state().empty_slots),
             name_table: core::ptr::null(),
             store_cell: core::ptr::null_mut(),
         }
@@ -1074,17 +1074,13 @@ pub unsafe extern "C" fn nphp_find_eval_place(
 }
 
 /// The number the compiled code calls a function code from `eval`
-/// declared by (its name in lower case), from 0.
+/// declared by (its name in lower case): its place among them.
 fn find_eval_index(lower_name: Vec<u8>) -> i64 {
-    let mut found_name_items = find_eval_state().found_name_items.borrow_mut();
-    let found_index = found_name_items
-        .iter()
-        .position(|found_name| **found_name == *lower_name)
-        .unwrap_or_else(|| {
-            found_name_items.push(lower_name.into_boxed_slice());
-            found_name_items.len() - 1
-        });
-    found_index as i64
+    find_eval_state()
+        .shared_world
+        .borrow()
+        .find_eval_number(&lower_name)
+        .map_or(-1, i64::from)
 }
 
 /// For a closure with a program's mark (`is_naming` 0): the number of its
@@ -1099,8 +1095,9 @@ pub extern "C" fn nphp_settle_eval_closure(given_number: u64, is_naming: u64) ->
         return eval_state.find_sharing_address(given_number as usize) as i64;
     }
     if is_naming != 0 {
-        let function_name = eval_state.found_name_items.borrow()[given_number as usize].clone();
-        return i64::from(eval_state.shared_world.borrow_mut().mark_closure_name(&function_name));
+        let mut shared_world = eval_state.shared_world.borrow_mut();
+        let function_name = shared_world.find_eval_name(given_number as usize);
+        return i64::from(shared_world.mark_closure_name(&function_name));
     }
     let (closure_name, is_eval_function) = {
         let shared_world = eval_state.shared_world.borrow();
@@ -1129,9 +1126,6 @@ pub unsafe extern "C" fn nphp_call_eval_function(
     given_cell: *mut ValueCell,
 ) -> u64 {
     let eval_state = find_eval_state();
-    // The compiled code has only numbers [`find_eval_index`] gave, and
-    // the list only grows.
-    let lower_name = eval_state.found_name_items.borrow()[eval_number as usize].clone();
     // The compiled code kept it just before its call.
     // Safety: the field is in the program's memory.
     let call_rule = CallRule::find_rule(unsafe { *(CALL_RULE_ADDRESS as *const u64) });
@@ -1159,7 +1153,9 @@ pub unsafe extern "C" fn nphp_call_eval_function(
         &mut CompiledHost::create_bare(),
         &eval_state.shared_world,
         eval_state.pick_seed(),
-        (&lower_name, argument_values),
+        // The compiled code has only numbers [`find_eval_index`] gave, and
+        // the list only grows.
+        (eval_number as u32, argument_values),
         call_rule,
     );
     // Safety: `given_cell` is the caller's unset cell.
@@ -1184,10 +1180,10 @@ pub unsafe extern "C" fn nphp_find_eval_parameter(
     let eval_state = find_eval_state();
     // Safety: as this function's contract.
     let parameter_name = unsafe { core::slice::from_raw_parts(name_bytes, name_length as usize) };
-    let found_name_items = eval_state.found_name_items.borrow();
+    let function_name = eval_state.shared_world.borrow().find_eval_name(eval_number as usize);
     find_eval_parameter(
         &eval_state.shared_world,
-        &found_name_items[eval_number as usize],
+        &function_name,
         parameter_name,
     )
     .map_or(-1, |parameter_index| parameter_index as i64)
@@ -1201,10 +1197,8 @@ impl EvalState {
             sharing_addresses.resize(eval_number + 1, None);
         }
         *sharing_addresses[eval_number].get_or_insert_with(|| {
-            let sharing_bytes = self
-                .shared_world
-                .borrow()
-                .describe_eval_function(&self.found_name_items.borrow()[eval_number]);
+            let shared_world = self.shared_world.borrow();
+            let sharing_bytes = shared_world.describe_eval_function(&shared_world.find_eval_name(eval_number));
             match sharing_bytes {
                 Some(sharing_bytes) => {
                     let sharing_bytes = Box::leak(sharing_bytes);
@@ -1442,7 +1436,7 @@ fn find_eval_state() -> &'static EvalState {
                     [REACHES_GLOBALS_USE, LINKS_GLOBALS_USE, MAKES_REFERENCES_USE]
                         .map(|use_bit| *(GLOBAL_USE_ADDRESS as *const u64) & use_bit != 0),
                 ))),
-                found_name_items: RefCell::new(Vec::new()),
+                empty_slots: Rc::from([]),
                 sharing_addresses: RefCell::new(Vec::new()),
                 taken_handler_items: RefCell::new(Vec::new()),
                 seed_count: Cell::new(0),

@@ -330,7 +330,8 @@ impl ScriptInterpreter<'_> {
 
     fn find_numbered_sharing(&self, function_number: i64) -> Option<Rc<[u8]>> {
         let outside_index = usize::try_from(function_number.checked_sub(OUTSIDE_FUNCTION_BASE)?);
-        self.outside_sharing_items.get(outside_index.ok()?)?.clone()
+        let outside_function = self.outside_function_items.get(outside_index.ok()?)?;
+        outside_function.sharing_bytes.clone()
     }
 
     /// [`CodeInstruction::AskParameter`]: whether it is a reference.
@@ -683,8 +684,8 @@ impl SharedWorld {
     /// What a function code from `eval` declared takes and gives by
     /// reference.
     pub(crate) fn describe_eval_function(&self, lower_name: &[u8]) -> Option<Box<[u8]>> {
-        let eval_function = self.eval_function_map.get(lower_name)?;
-        let arrived_program = &eval_function.prepared_program.script_program;
+        let eval_function = self.eval_functions.find_function(lower_name)?;
+        let arrived_program = &eval_function.find_program().script_program;
         describe_sharing(&arrived_program.function_items[eval_function.function_index as usize])
     }
 }
