@@ -41,7 +41,7 @@ use crate::native_layout::{
 };
 use crate::number_cells::{NumberPair, call_number};
 use crate::number_functions::NumberCall;
-use crate::php_messages::{ReportHead, ThrownClass, write_fatal_report, write_lossy_path};
+use crate::php_messages::{ReportHead, ThrownClass, shorten_first_frame, write_fatal_report, write_lossy_path};
 use crate::random_source::{measure_range, pick_seeded};
 use crate::scope_names::{ScopeNames, sort_by_order};
 use crate::script_error::ScriptError;
@@ -1629,7 +1629,7 @@ fn write_begun_report(fatal_report: Box<FatalReport>) -> u64 {
     } else {
         usize::MAX
     };
-    for trace_frame in fatal_report.frame_items.iter().take(frame_limit) {
+    for (frame_index, trace_frame) in fatal_report.frame_items.iter().take(frame_limit).enumerate() {
         report_bytes.push(0);
         match &trace_frame.call_place {
             Some((call_file, _)) if call_file.is_empty() => {
@@ -1643,7 +1643,7 @@ fn write_begun_report(fatal_report: Box<FatalReport>) -> u64 {
             }
             None => report_bytes.push(3),
         }
-        report_bytes.extend_from_slice(trace_frame.call_text.as_bytes());
+        report_bytes.extend_from_slice(shorten_first_frame(frame_index, trace_frame.call_text.as_bytes()));
     }
     let report_bytes = report_bytes.leak();
     find_eval_state().begun_report.replace(Some(fatal_report));
