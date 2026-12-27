@@ -3438,6 +3438,29 @@ before and this one, for the scripts and parts of epics 12 to 20
 `reference-loops.php` (3.0% more) and `eval-code.php` (1.3% more). Compiled,
 eleven parts with references, arrays and closures run the same number.
 
+#### Epic 19, story 3: lists read and changed through `&` in turns
+
+`$list[$j + 1] = $list[$j]` of a `&` parameter, or of any variable used with
+`&`, copied the whole list each time: the read kept the array in a temporary
+value, so the next change found it shared. The time grew with the square of
+the list's length. Small functions copied into their caller were not
+affected, nor were lists only added to, which is why no part showed it. The
+read lets go of the array now. Milliseconds of processor time, best of
+5 runs, Dec 27, 2026, Xeon at 2.10 GHz, `php -n`:
+
+| | PHP | Interpreter mode before | now | Compiler mode before | now |
+|---|---|---|---|---|---|
+| 20,000 elements moved by one, twice | 10.9 | 635.1 | 4.0 (37%) | 645.2 | 1.7 (16%) |
+| Insertion sort of 1,000 numbers | 17.4 | 191.4 | 22.9 (132%) | 195.8 | 7.6 (44%) |
+| Insertion sort of 2,000 numbers | 32.9 | 1,552.4 | 85.9 (261%) | 1,372.1 | 29.6 (90%) |
+
+So such a loop grows as PHP's does, but these sorts are still far from the
+limits (50% and 25%): each read of an element counts the array up and down in
+the general code for values. A shorter way for it is still to be built. In the
+nine parts of epic 19 with references and in `eval-code.php`, the interpreter
+runs exactly the same number of instructions as before, and so do the compiled
+programs, but for the two with `eval` (0.5 and 0.6% more).
+
 ### Epic 20, story 6: functions on numbers (`comparison/parts-epic-20/`)
 
 Measured on Dec 25, 2026 on the Xeon, PHP 8.5.13 as `php -n`, 10 rounds,

@@ -592,3 +592,25 @@ fn refuse_plain_values() {
         );
     }
 }
+
+/// A list read and changed through `&` in turns is not copied by each
+/// change: a read kept it, and moving 20,000 values took 320 ms, where PHP
+/// takes less than one; 200,000 would take over 30 s.
+#[test]
+fn change_read_lists_quickly() {
+    let started_at = std::time::Instant::now();
+    let run_answer = run_both_modes(
+        "read-lists",
+        &[(
+            "main.php",
+            "<?php\nfunction move_items(&$some_list, $n) {\n    while ($n > 0 && $some_list[$n - 1] >= 0) { $some_list[$n] = $some_list[$n - 1]; $n--; }\n}\n$item_list = [];\nfor ($i = 0; $i < 200000; $i++) { $item_list[] = $i; }\nmove_items($item_list, 199999);\n$linked_list = &$item_list;\nfor ($i = 0; $i < 199999; $i++) { $linked_list[$i] = $linked_list[$i + 1]; }\necho $item_list[0], ' ', $item_list[199998], ' ', $item_list[199999], \"\\n\";\n",
+        )],
+    );
+    assert_eq!(run_answer.exit_code, Some(0), "{run_answer:?}");
+    assert_eq!(run_answer.output_text, "0 199998 199998\n");
+    let spent_time = started_at.elapsed();
+    assert!(
+        spent_time < std::time::Duration::from_secs(20),
+        "took {spent_time:?}"
+    );
+}

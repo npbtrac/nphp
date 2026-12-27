@@ -11667,7 +11667,7 @@ impl BlockCompiler {
         self.release_temporary(result_slot);
     }
 
-    /// Lets go of a reference in a temporary value.
+    /// Lets go of the reference or the array in a temporary value.
     fn release_reference(&mut self, reference_slot: u32) {
         self.emit_instruction(
             CodeInstruction::UnsetSlot {
@@ -15644,6 +15644,20 @@ impl BlockCompiler {
             (read_kind, read_line),
             target_slot,
         );
+        // The array is the variable's alone again, or the next write to it
+        // would copy all of it.
+        if let ValueOperand::SlotValue(container_slot) = container_compiled.value_operand
+            && container_slot >= self.variable_count
+            && container_slot != target_slot
+            && matches!(
+                container_value,
+                ScriptExpression::VariableByName { .. }
+                    | ScriptExpression::CallFunction { .. }
+                    | ScriptExpression::CallByName { .. }
+            )
+        {
+            self.release_reference(container_slot);
+        }
     }
 
     /// [`Self::compile_offset_read`], once the keys are worked out.
@@ -19304,8 +19318,9 @@ foreach ([1, 2] as $any) { echo $any(1); }
     #[test]
     fn inlines_small_calls() {
         // Without code from eval and files found while it runs: those could
-        // have a function that `$label_function($loop_value)` gives a
-        // reference.
+        // have a function that links one of the script's variables, so that
+        // each loop would be there twice, or that `$label_function(...)`
+        // gives a reference.
         let script_text = include_str!("../../../comparison/same_output/every_feature.php")
             .replace("eval(", "defined(")
             .replace("include ", "")
