@@ -138,7 +138,7 @@ impl SharedNames {
                         self.note_target(&assign_shared.assign_target, known_names);
                     }
                     ScriptExpression::ShareFound(found_argument)
-                        if !found_argument.is_user_call() =>
+                        if !found_argument.is_user_call =>
                     {
                         let shared_target = crate::script_bytecode::find_changed_target(
                             &found_argument.argument_value,

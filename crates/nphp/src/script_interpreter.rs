@@ -57,7 +57,7 @@ use crate::php_settings::{
     restore_setting, write_failed_limit, write_limit_warning,
 };
 use crate::random_source::{RandomSource, measure_range};
-use crate::reference_blocks::{ReferenceValue, SpreadSharing};
+use crate::reference_blocks::{ReferenceValue, SpreadSharing, find_unbuilt_text};
 use crate::scope_names::{ScopeNames, find_name_key, sort_by_order};
 use crate::scope_rules::{
     CompactNotice, FUNCTION_FLAG_MESSAGE, ScopeFailure, ScopeVariables, VariableState,
@@ -73,14 +73,15 @@ use crate::script_bytecode::{
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{
-    FunctionBody, IncludeKind, NameMap, ScriptConstant, ScriptProgram, describe_shared_argument,
-    find_unbuilt_text,
+    FunctionBody, IncludeKind, NameMap, PlainFinder, ScriptConstant, ScriptProgram,
+    describe_shared_argument,
 };
 use crate::script_reader::{
     is_php_bit_function, is_php_constant, is_php_function, is_php_lower_function,
     name_include_file, read_eval_code, read_file_bytes, read_included_code, resolve_include_path,
 };
 use crate::script_value::{GatheredText, PackedText, ScriptValue, TextValue};
+use crate::shared_arguments::describe_sharing;
 use crate::slot_paths::{
     SlotChange, SlotFailure, SlotSource, change_slot_path, describe_illegal_key,
     describe_missing_key, find_unset_slot, give_read_value, read_slot_path,
@@ -1273,6 +1274,7 @@ fn create_interpreter<'run>(
         shared_world,
         outside_function_map: NameMap::default(),
         outside_name_items: Vec::new(),
+        outside_sharing_items: Vec::new(),
         kept_callee: None,
         is_script_scope,
         given_slot_items: Vec::new(),
@@ -2284,6 +2286,9 @@ pub(crate) trait EvalHost {
     /// Where a function of the script is declared: a real path and a
     /// line; `None` for one of PHP's own.
     fn find_host_place(&mut self, lower_name: &[u8]) -> Option<(String, u32)>;
+    /// What a function of the script takes and gives by reference
+    /// ([`describe_sharing`]).
+    fn describe_host_function(&mut self, lower_name: &[u8]) -> Option<Box<[u8]>>;
     /// Calls the function of this name (in lower case). A parameter left
     /// out before one given by name has [`ScriptValue::NoValue`].
     fn call_host_function(
@@ -2747,7 +2752,7 @@ fn fail_function_call(
 /// The values of an array, in order.
 fn list_values(array_view: crate::array_blocks::ArrayView<'_>) -> Vec<ScriptValue> {
     (0..array_view.count_places())
-        .filter_map(|place_index| array_view.find_place_value(place_index))
+        .filter_map(|place_index| array_view.find_call_value(place_index))
         .filter_map(read_item)
         .collect()
 }
@@ -6063,6 +6068,9 @@ struct ScriptInterpreter<'run> {
     outside_function_map: NameMap<Box<[u8]>, i64>,
     /// Their names, by number.
     outside_name_items: Vec<Box<[u8]>>,
+    /// What each of them takes and gives by reference
+    /// ([`describe_sharing`]), which stays as it is.
+    outside_sharing_items: Vec<Option<Rc<[u8]>>>,
     /// The value `call_user_func` was given last to find its function by:
     /// a closure stays until its function has its values.
     kept_callee: Option<ScriptValue>,
@@ -11898,6 +11906,7 @@ impl<'run> ScriptInterpreter<'run> {
             | CodeInstruction::ShareGlobal { .. }
             | CodeInstruction::LinkByName { .. }
             | CodeInstruction::ShareSpread { .. }
+            | CodeInstruction::AskParameter { .. }
             | CodeInstruction::BindResult { .. }
             | CodeInstruction::StartSharedWalk { .. }
             | CodeInstruction::WalkShared { .. }
@@ -14400,7 +14409,9 @@ impl<'run> ScriptInterpreter<'run> {
     /// A number for a function the program doesn't have.
     fn add_outside_function(&mut self, lower_name: &[u8]) -> i64 {
         let function_number = OUTSIDE_FUNCTION_BASE + self.outside_name_items.len() as i64;
+        let sharing_bytes = self.describe_outside_function(lower_name);
         self.outside_name_items.push(lower_name.into());
+        self.outside_sharing_items.push(sharing_bytes.map(Rc::from));
         self.outside_function_map
             .insert(lower_name.into(), function_number);
         function_number
@@ -14415,6 +14426,10 @@ impl<'run> ScriptInterpreter<'run> {
         argument_values: Vec<ScriptValue>,
         call_rule: CallRule,
     ) -> Result<ScriptValue, InstructionFailure> {
+        // Such a call gives values, and no step asked for them.
+        if call_rule == CallRule::InternalCall {
+            self.refuse_shared_callee(lower_name)?;
+        }
         let eval_function = self
             .shared_world
             .borrow()
@@ -16353,6 +16368,7 @@ impl<'run> ScriptInterpreter<'run> {
                             add_call_frame(instruction_failure, own_name, argument_values)
                         })?,
                 };
+                self.refuse_shared_number(function_number)?;
                 // A function of the script, by a plain name: found at once
                 // the next time ([`Self::run_handler_call`]).
                 if let (Some(found_number), ScriptValue::TextString(handler_name)) =
@@ -16423,10 +16439,12 @@ impl<'run> ScriptInterpreter<'run> {
             )),
             REGISTER_SHUTDOWN_FUNCTION => {
                 let function_value = &argument_values[0];
-                self.find_any_function(view_argument(function_value), FindKind::ShutdownCheck)
+                let function_number = self
+                    .find_any_function(view_argument(function_value), FindKind::ShutdownCheck)
                     .map_err(|instruction_failure| {
                         add_call_frame(instruction_failure, own_name, argument_values)
                     })?;
+                self.refuse_shared_number(function_number)?;
                 let is_added = self
                     .shared_world
                     .borrow_mut()
@@ -18926,6 +18944,7 @@ pub(crate) fn run_eval_in(
                     code_name,
                     (code_path, code_path),
                     (scope_names, is_linked),
+                    &mut |function_name| is_plain_function(shared_world, eval_host, function_name),
                 )?;
                 if !shared_world
                     .borrow_mut()
@@ -18947,6 +18966,7 @@ pub(crate) fn run_eval_in(
                     (path_value, include_kind),
                     eval_place,
                     (scope_names, is_linked),
+                    &mut |function_name| is_plain_function(shared_world, eval_host, function_name),
                 )?;
                 match included_code {
                     IncludedAnswer::FoundCode(included_program, real_path) => {
@@ -19092,6 +19112,24 @@ fn create_plain_outcome(eval_value: ScriptValue) -> EvalOutcome {
     }
 }
 
+/// A [`PlainFinder`]'s answer.
+fn is_plain_function(
+    shared_world: &Rc<RefCell<SharedWorld>>,
+    eval_host: &mut dyn EvalHost,
+    function_name: &str,
+) -> bool {
+    let lower_name = function_name.to_ascii_lowercase();
+    let lower_name = lower_name.as_bytes();
+    {
+        let shared_world = shared_world.borrow();
+        if shared_world.has_eval_function(lower_name) {
+            return shared_world.describe_eval_function(lower_name).is_none();
+        }
+    }
+    eval_host.find_host_function(lower_name)
+        && eval_host.describe_host_function(lower_name).is_none()
+}
+
 /// Reads and compiles code from `eval` (`is_eval_code`), or of an included
 /// file, that wasn't read before. Its scope has the variables of
 /// `scope_names`; `is_linked`: any of them may be a reference.
@@ -19102,6 +19140,7 @@ fn read_new_code(
     code_name: &str,
     (code_path, real_path): (&str, &str),
     (scope_names, is_linked): (&Rc<ScopeNames>, bool),
+    plain_finder: PlainFinder<'_>,
 ) -> Result<PreparedProgram, InstructionFailure> {
     let code_places = (code_path, real_path);
     if !is_linked
@@ -19111,17 +19150,25 @@ fn read_new_code(
             code_name,
             code_places,
             scope_names,
+            plain_finder,
         )
     {
         return Ok(prepare_bytecode(direct_program, bytecode_program));
     }
     let read_result = match is_eval_code {
-        true => read_eval_code(source_bytes, code_name, code_path, (scope_names, is_linked)),
+        true => read_eval_code(
+            source_bytes,
+            code_name,
+            code_path,
+            (scope_names, is_linked),
+            plain_finder,
+        ),
         false => read_included_code(
             source_bytes,
             code_name,
             code_places,
             (scope_names, is_linked),
+            plain_finder,
         ),
     };
     let script_program = read_result
@@ -19136,6 +19183,7 @@ fn find_included_code(
     (path_value, include_kind): (&ScriptValue, IncludeKind),
     eval_place: &EvalPlace<'_>,
     (scope_names, is_linked): (&Rc<ScopeNames>, bool),
+    plain_finder: PlainFinder<'_>,
 ) -> Result<IncludedAnswer, InstructionFailure> {
     let mut value_buffer = ValueBuffer::default();
     let notice_list = NoticeList::default();
@@ -19257,6 +19305,7 @@ fn find_included_code(
         &file_name,
         (&include_path, &real_path),
         (scope_names, is_linked),
+        plain_finder,
     )?;
     if file_check.is_some() {
         included_program.free_spare_room();
@@ -20008,6 +20057,15 @@ impl EvalHost for ScriptInterpreter<'_> {
                 find_declared_place(self.script_program, function_number as usize)
             }
             _ => self.eval_host.as_mut()?.find_host_place(lower_name),
+        }
+    }
+
+    fn describe_host_function(&mut self, lower_name: &[u8]) -> Option<Box<[u8]>> {
+        match self.find_own_number(lower_name) {
+            Some(function_number) if function_number >= 0 => {
+                describe_sharing(&self.script_program.function_items[function_number as usize])
+            }
+            _ => self.describe_outside_function(lower_name),
         }
     }
 

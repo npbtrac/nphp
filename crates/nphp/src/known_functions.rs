@@ -116,18 +116,26 @@ pub struct KnownFunctions {
     /// The names of the variables of each scope.
     scope_names: BTreeMap<Option<usize>, Rc<ScopeNames>>,
     has_changed: bool,
+    /// Whether code that isn't here may run beside the program's: it may
+    /// call any function with any value, change any variable of a scope it
+    /// runs in and the script's own, and have functions of its own.
+    has_other_code: bool,
     /// Whether nothing is known.
     is_unknown: bool,
 }
 
 impl KnownFunctions {
-    /// Reads the program, whose code is all there is: none arrives while it
-    /// runs.
+    /// Reads the program.
     pub fn read_program(script_program: &mut ScriptProgram) -> KnownFunctions {
+        let has_other_code = script_program.finds_outside_functions();
         let mut known_functions = KnownFunctions {
-            follows_parameters: script_program.shares_names,
+            follows_parameters: script_program.shares_names && !has_other_code,
+            has_other_code,
             ..KnownFunctions::default()
         };
+        if has_other_code {
+            known_functions.open_scope(None);
+        }
         known_functions
             .scope_names
             .insert(None, Rc::clone(&script_program.variable_names));
@@ -238,6 +246,27 @@ impl KnownFunctions {
         }
         let called_functions = self.find_functions(scope_function, name_value, MAX_VALUE_DEPTH);
         called_functions.is_any || called_functions.function_items.contains(&function_index)
+    }
+
+    /// Whether a call of this value in this scope can run a function the
+    /// program doesn't have: one of code that arrives while it runs.
+    /// `is_outside_name`: whether such code may declare one of the name.
+    pub fn may_call_outside(
+        &self,
+        scope_function: Option<usize>,
+        name_value: &ScriptExpression,
+        is_outside_name: &dyn Fn(&[u8]) -> bool,
+    ) -> bool {
+        if self.is_unknown {
+            return true;
+        }
+        let called_functions = self.find_functions(scope_function, name_value, MAX_VALUE_DEPTH);
+        called_functions.is_any
+            || called_functions.has_other_text
+            || called_functions
+                .text_items
+                .iter()
+                .any(|name_bytes| is_outside_name(name_bytes))
     }
 
     /// The script's own variables, or those of the scope
@@ -375,7 +404,9 @@ impl KnownFunctions {
                     ScriptExpression::UseScope {
                         scope_use: ScopeUse::ExtractArray,
                         ..
-                    } => self.open_scope(scope_function),
+                    }
+                    | ScriptExpression::EvalCode { .. }
+                    | ScriptExpression::IncludePath { .. } => self.open_scope(scope_function),
                     // Its call was read before (`shared_arguments.rs`).
                     ScriptExpression::ShareFound(found_argument) => {
                         self.open_shared(scope_function, &found_argument.argument_value);
@@ -435,6 +466,7 @@ impl KnownFunctions {
         let called_functions = match call_expression {
             ScriptExpression::CallFunction { function_index, .. } => {
                 let Some(Some(body_name)) = self.body_names.get(*function_index) else {
+                    self.open_given(scope_function, argument_items);
                     return;
                 };
                 let called_functions = self.find_named(body_name);
@@ -449,6 +481,9 @@ impl KnownFunctions {
                 let called_functions =
                     self.find_functions(scope_function, name_value, MAX_VALUE_DEPTH);
                 self.open_parameters(&called_functions);
+                if self.may_call_outside(scope_function, name_value, &|_| true) {
+                    self.open_given(scope_function, argument_items);
+                }
                 // A function of PHP's that calls the one it gets.
                 if called_functions.text_items.iter().any(|name_bytes| {
                     CALLING_NAMES.iter().any(|calling_name| {
@@ -483,6 +518,21 @@ impl KnownFunctions {
             if is_shared {
                 self.open_shared(scope_function, argument_value);
             }
+        }
+    }
+
+    /// The variables a function of other code gets, which may take any by
+    /// reference.
+    fn open_given(&mut self, scope_function: Option<usize>, argument_items: &[ScriptExpression]) {
+        if !self.has_other_code {
+            return;
+        }
+        for argument_value in argument_items {
+            let given_value = match argument_value {
+                ScriptExpression::SpreadValue { spread_value, .. } => spread_value,
+                _ => argument_value,
+            };
+            self.open_shared(scope_function, given_value);
         }
     }
 
@@ -690,11 +740,18 @@ impl KnownFunctions {
                 function_items: BTreeSet::from([closure_creation.function_index]),
                 ..CalledFunctions::default()
             },
-            ScriptExpression::FunctionValue { name_value, .. } => CalledFunctions {
-                text_items: BTreeSet::new(),
-                has_other_text: false,
-                ..self.find_functions(scope_function, name_value, depth_left)
-            },
+            ScriptExpression::FunctionValue { name_value, .. } => {
+                let named_functions = self.find_functions(scope_function, name_value, depth_left);
+                // Other code may have the function.
+                if self.has_other_code && named_functions.function_items.is_empty() {
+                    return CalledFunctions::ANY_FUNCTION;
+                }
+                CalledFunctions {
+                    text_items: BTreeSet::new(),
+                    has_other_text: false,
+                    ..named_functions
+                }
+            }
             ScriptExpression::ConstantValue(script_constant) => match script_constant {
                 ScriptConstant::TextBytes(name_bytes) => self.find_text(name_bytes),
                 ScriptConstant::ArrayItems(_) => CalledFunctions::ANY_FUNCTION,

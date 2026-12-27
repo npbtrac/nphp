@@ -27,10 +27,12 @@ use core::cell::{Cell, RefCell};
 use core::fmt::Write;
 
 use crate::closure_blocks::ClosureView;
+use crate::closure_calls::{FoundSharing, SHARING_QUESTION};
+use crate::shared_arguments::write_sharing_bytes;
 use crate::value_rules::{find_closure_address, number_closure};
 use crate::array_blocks::{ArrayFailure, ArrayValue};
 use crate::array_items::ItemValue;
-use crate::reference_blocks::ReferenceValue;
+use crate::reference_blocks::{ReferenceValue, SpreadSharing};
 use crate::error_handlers::{HandlerEntry, create_handler_state, find_handler_state};
 use crate::function_names::{
     find_function_record, find_table_function, find_table_place, visit_table_functions,
@@ -121,6 +123,8 @@ struct EvalState {
     /// The names of the functions code from `eval` declared that the
     /// compiled code found, by the number it got for them.
     found_name_items: RefCell<Vec<Box<[u8]>>>,
+    /// [`EvalState::find_sharing_address`] of each of them asked about.
+    sharing_addresses: RefCell<Vec<Option<usize>>>,
     /// The error handlers taken away while they run, the latest last.
     taken_handler_items: RefCell<Vec<HandlerEntry>>,
     /// How many interpreters this piece started, for their seeds.
@@ -690,6 +694,32 @@ impl EvalHost for CompiledHost {
         Some((create_site_path(part_bytes), declared_line))
     }
 
+    fn describe_host_function(&mut self, lower_name: &[u8]) -> Option<Box<[u8]>> {
+        let function_number = find_script_function(lower_name)?;
+        // Safety: the table is the program's, and the number was found in
+        // it.
+        let function_record =
+            unsafe { find_function_record(find_links().function_table, function_number)? };
+        let gives_reference = function_record.gives_reference;
+        if function_record.is_extension()
+            || !(gives_reference
+                || function_record.shares_rest
+                || function_record.list_shared_parameters().any(|(_, _, is_shared)| is_shared))
+        {
+            return None;
+        }
+        let mut parameter_items = function_record
+            .list_shared_parameters()
+            .map(|(_, parameter_name, is_shared)| (parameter_name, is_shared));
+        let mut sharing_bytes = write_sharing_bytes(
+            function_record.function_name,
+            &mut parameter_items,
+            (function_record.shares_rest, SpreadSharing::ELEMENT_WAY),
+        )?;
+        SpreadSharing::mark_result(&mut sharing_bytes, gives_reference);
+        Some(sharing_bytes.into())
+    }
+
     fn call_host_function(
         &mut self,
         lower_name: &[u8],
@@ -709,7 +739,7 @@ impl EvalHost for CompiledHost {
             }
             // Safety: a local cell with no value.
             if let Err(instruction_failure) =
-                unsafe { write_cell_value(&raw mut argument_cell, argument_value) }
+                unsafe { write_left_value(&raw mut argument_cell, argument_value) }
             {
                 release_cells(&mut argument_cells);
                 return Err(instruction_failure);
@@ -776,7 +806,7 @@ impl EvalHost for CompiledHost {
         let return_cell = RETURN_CELL_ADDRESS as *mut ValueCell;
         // Safety: the return cell is the program's; an unset one reads as
         // null.
-        let given_value = unsafe { read_cell_value(return_cell) };
+        let given_value = unsafe { read_variable_value(return_cell) };
         // Safety: as above; its value is let go of once, then it is unset.
         unsafe {
             release_value(return_cell);
@@ -1055,10 +1085,14 @@ fn find_eval_index(lower_name: Vec<u8>) -> i64 {
 /// For a closure with a program's mark (`is_naming` 0): the number of its
 /// function, as a call by name finds it. For the function code from
 /// `eval` declared that has a number (`is_naming` 1): the mark closures
-/// of it have.
+/// of it have; or ([`SHARING_QUESTION`]) the address of where the bytes are
+/// that say what it takes and gives by reference, 0 when it does neither.
 #[unsafe(no_mangle)]
 pub extern "C" fn nphp_settle_eval_closure(given_number: u64, is_naming: u64) -> i64 {
     let eval_state = find_eval_state();
+    if is_naming == SHARING_QUESTION {
+        return eval_state.find_sharing_address(given_number as usize) as i64;
+    }
     if is_naming != 0 {
         let function_name = eval_state.found_name_items.borrow()[given_number as usize].clone();
         return i64::from(eval_state.shared_world.borrow_mut().mark_closure_name(&function_name));
@@ -1093,6 +1127,9 @@ pub unsafe extern "C" fn nphp_call_eval_function(
     // The compiled code has only numbers [`find_eval_index`] gave, and
     // the list only grows.
     let lower_name = eval_state.found_name_items.borrow()[eval_number as usize].clone();
+    // The compiled code kept it just before its call.
+    // Safety: the field is in the program's memory.
+    let call_rule = CallRule::find_rule(unsafe { *(CALL_RULE_ADDRESS as *const u64) });
     let mut argument_values = Vec::with_capacity(argument_count as usize);
     for argument_index in 0..argument_count as usize {
         // Safety: the caller passes `argument_count` cells.
@@ -1103,22 +1140,25 @@ pub unsafe extern "C" fn nphp_call_eval_function(
             continue;
         }
         // Safety: as above.
-        match unsafe { read_cell_value(argument_cell) } {
+        match unsafe { read_variable_value(argument_cell.cast_mut()) } {
             Ok(argument_value) => argument_values.push(argument_value),
             Err(instruction_failure) => return handle_failure(instruction_failure),
         }
+    }
+    // Such a call gives values, and no step asked for them.
+    if call_rule == CallRule::InternalCall && eval_state.find_sharing_address(eval_number as usize) != 0 {
+        let refusal_text = String::from(crate::reference_blocks::find_unbuilt_text(true));
+        return handle_failure(InstructionFailure::DescribedFailure(refusal_text));
     }
     let call_result = call_eval_function(
         &mut CompiledHost::create_bare(),
         &eval_state.shared_world,
         eval_state.pick_seed(),
         (&lower_name, argument_values),
-        // The compiled code kept it just before its call.
-        // Safety: the field is in the program's memory.
-        CallRule::find_rule(unsafe { *(CALL_RULE_ADDRESS as *const u64) }),
+        call_rule,
     );
     // Safety: `given_cell` is the caller's unset cell.
-    match call_result.and_then(|given_value| unsafe { write_cell_value(given_cell, &given_value) }) {
+    match call_result.and_then(|given_value| unsafe { write_left_value(given_cell, &given_value) }) {
         Ok(()) => 0,
         Err(instruction_failure) => handle_failure(instruction_failure),
     }
@@ -1149,6 +1189,31 @@ pub unsafe extern "C" fn nphp_find_eval_parameter(
 }
 
 impl EvalState {
+    /// For [`nphp_settle_eval_closure`]: worked out once for each function.
+    fn find_sharing_address(&self, eval_number: usize) -> usize {
+        let mut sharing_addresses = self.sharing_addresses.borrow_mut();
+        if sharing_addresses.len() <= eval_number {
+            sharing_addresses.resize(eval_number + 1, None);
+        }
+        *sharing_addresses[eval_number].get_or_insert_with(|| {
+            let sharing_bytes = self
+                .shared_world
+                .borrow()
+                .describe_eval_function(&self.found_name_items.borrow()[eval_number]);
+            match sharing_bytes {
+                Some(sharing_bytes) => {
+                    let sharing_bytes = Box::leak(sharing_bytes);
+                    let found_sharing = Box::new(FoundSharing {
+                        sharing_length: sharing_bytes.len() as u64,
+                        sharing_bytes: sharing_bytes.as_mut_ptr(),
+                    });
+                    Box::into_raw(found_sharing).addr()
+                }
+                None => 0,
+            }
+        })
+    }
+
     /// A seed for a new interpreter's `rand()`: the program's state for
     /// it, mixed with how many came before.
     fn pick_seed(&self) -> u64 {
@@ -1373,6 +1438,7 @@ fn find_eval_state() -> &'static EvalState {
                         .map(|use_bit| *(GLOBAL_USE_ADDRESS as *const u64) & use_bit != 0),
                 ))),
                 found_name_items: RefCell::new(Vec::new()),
+                sharing_addresses: RefCell::new(Vec::new()),
                 taken_handler_items: RefCell::new(Vec::new()),
                 seed_count: Cell::new(0),
                 static_count: Cell::new(0),

@@ -406,11 +406,6 @@ fn refuse_what_is_not_on_the_list() {
             "<?php function f() { return [1]; } [&$a, $b] = f();",
             "a reference (\"&\") to an element of what a call gives",
         ),
-        (
-            "eval-reference",
-            "<?php function f(&$a) {} eval('$b = 1;');",
-            "a function with \"&\" beside eval, or a file whose name is worked out",
-        ),
         ("new", "<?php $a = new Foo();", "the keyword \"new\""),
         ("class", "<?php class A {}", "the keyword \"class\""),
         ("arrow", "<?php $a = 1; echo $a->b;", "the operator \"->\""),

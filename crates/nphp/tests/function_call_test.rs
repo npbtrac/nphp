@@ -440,15 +440,6 @@ fn refuse_before_running() {
             ),
         ),
         (
-            "reference-parameter",
-            "<?php function add_two(&$a) {}\neval('$a = 1;');",
-            (
-                FAILURE_EXIT_CODE,
-                "",
-                "nphp: not supported: a function with \"&\" beside eval, or a file whose name is worked out in main.php on line 1\n",
-            ),
-        ),
-        (
             "keyword-name",
             "<?php function echo() {}",
             (

@@ -577,7 +577,19 @@ pub struct ScriptProgram {
     pub is_arriving_code: bool,
 }
 
+/// Says of a function code that arrives calls, by its name, whether other
+/// code declared it already, with no parameter `&$name` and no reference
+/// as its result. That stays so, as no function is declared twice.
+pub type PlainFinder<'finder> = &'finder mut dyn FnMut(&str) -> bool;
+
 impl ScriptProgram {
+    /// Whether its calls may find functions of other code: code from
+    /// `eval` or an include with a worked-out path runs beside it, or it is
+    /// such code.
+    pub fn finds_outside_functions(&self) -> bool {
+        self.uses_eval || self.is_arriving_code
+    }
+
     /// Whether code that arrives while the script runs is the same as
     /// `other_program`. Never for one that declares a function: a second
     /// declaration of it stops the script, so no two texts share it.
@@ -851,18 +863,6 @@ pub struct FunctionParameter {
     /// Its line in the declaration (its type's, when it has one), where PHP
     /// names what goes wrong with it.
     pub line_number: u32,
-}
-
-/// What nphp says of a [`FoundArgument::is_unbuilt`], or (`is_call`) of a
-/// function of PHP's that calls another, itself found by a name.
-pub const fn find_unbuilt_text(is_call: bool) -> &'static str {
-    if is_call {
-        "nphp can't call a function that calls another by a name worked out while the script runs, \
-         in a script with a parameter by reference (\"&\"), yet"
-    } else {
-        "nphp can't give a variable by its name, or an element of what a call gives, to a \
-         parameter by reference (\"&\") yet"
-    }
 }
 
 /// PHP's error for a value that is no variable given to a parameter
@@ -1988,6 +1988,10 @@ pub struct SpreadCall {
     pub sharing_items: Vec<(usize, Vec<u8>)>,
     /// Whether the call may be one of another function.
     pub is_found: bool,
+    /// How the values are given to a function of other code than this
+    /// program's, which says itself what it takes by reference; `None` when
+    /// the call can't be one of such a function.
+    pub asked_way: Option<u8>,
 }
 
 /// A value for a function a call finds while the script runs.
@@ -1996,6 +2000,12 @@ pub struct FoundArgument {
     pub argument_value: ScriptExpression,
     /// The functions that take it by reference.
     pub sharing_items: Vec<SharingFunction>,
+    /// The parameter it is for in a function of other code than this
+    /// program's, which is asked when the call finds it; `None` when it
+    /// can't find such a one.
+    pub asked_parameter: Option<AskedParameter>,
+    /// Whether `call_user_func` gives it.
+    pub is_user_call: bool,
     /// Whether it is a variable nphp can't give by reference yet: one
     /// found by its name, or an element of what a call gives. The script
     /// stops when the call finds one of those functions.
@@ -2012,19 +2022,20 @@ impl Clone for FoundArgument {
         FoundArgument {
             argument_value: self.argument_value.clone(),
             sharing_items: self.sharing_items.clone(),
+            asked_parameter: self.asked_parameter.clone(),
+            is_user_call: self.is_user_call,
             is_unbuilt: self.is_unbuilt,
             line_number: self.line_number,
         }
     }
 }
 
-impl FoundArgument {
-    /// Whether `call_user_func` gives it.
-    pub fn is_user_call(&self) -> bool {
-        self.sharing_items
-            .iter()
-            .any(|sharing_function| sharing_function.user_warning.is_some())
-    }
+/// A parameter of a function that isn't known when the code is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskedParameter {
+    /// The one at this place, from 0.
+    PlaceNumber(u32),
+    ParameterName(String),
 }
 
 /// A function with a parameter `&$name` a call may find.

@@ -276,6 +276,7 @@ mod php_name_catalogue_tests {
                 "nphp check",
                 "nphp check",
                 (&Rc::new(ScopeNames::default()), false),
+                &mut |_| false,
             )
             .is_ok();
             assert_eq!(

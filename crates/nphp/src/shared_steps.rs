@@ -5,7 +5,9 @@
 #[cfg(not(nphp_runtime))]
 use super::quick_shared::turn_plain_walk;
 use super::{ScriptInterpreter, *};
-use crate::script_bytecode::find_added_slot;
+use crate::reference_blocks::AskedUse;
+use crate::script_bytecode::{AskedPlace, SharingSource, find_added_slot};
+use crate::shared_arguments::describe_sharing;
 
 impl ScriptInterpreter<'_> {
     /// One of these steps, as [`Self::run_general_step`] runs the others.
@@ -59,8 +61,38 @@ impl ScriptInterpreter<'_> {
             CodeInstruction::ShareSpread {
                 array_slot,
                 source_slot,
-                text_index,
-            } => self.share_spread(array_slot, source_slot, text_index),
+                sharing_source: SharingSource::WrittenText(text_index),
+            } => {
+                let text_items = &self.bytecode_program.text_items;
+                let spread_sharing = SpreadSharing::read_bytes(&text_items[text_index as usize]);
+                self.share_spread(array_slot, source_slot, spread_sharing)
+            }
+            CodeInstruction::ShareSpread {
+                array_slot,
+                source_slot,
+                sharing_source:
+                    SharingSource::FoundCallee {
+                        callee_slot,
+                        sharing_way,
+                    },
+            } => match self.find_outside_sharing(callee_slot) {
+                Some(sharing_bytes) => self.share_spread(
+                    array_slot,
+                    source_slot,
+                    SpreadSharing::read_bytes(&sharing_bytes).use_way(sharing_way),
+                ),
+                None => Ok(()),
+            },
+            CodeInstruction::AskParameter {
+                target_slot,
+                callee_slot,
+                asked_place,
+                asked_use,
+            } => {
+                let is_shared = self.ask_parameter(callee_slot, asked_place, asked_use)?;
+                self.write_integer(target_slot, i64::from(is_shared));
+                self.check_messages()
+            }
             CodeInstruction::BindResult {
                 target_slot,
                 source_slot,
@@ -272,6 +304,111 @@ impl ScriptInterpreter<'_> {
         self.check_messages()
     }
 
+    /// What a function takes and gives by reference that the program
+    /// doesn't have, by its name in lower case.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn describe_outside_function(&mut self, lower_name: &[u8]) -> Option<Box<[u8]>> {
+        let shared_world = self.shared_world.borrow();
+        if shared_world.has_eval_function(lower_name) {
+            return shared_world.describe_eval_function(lower_name);
+        }
+        drop(shared_world);
+        self.eval_host.as_mut()?.describe_host_function(lower_name)
+    }
+
+    /// The same of the function a call found, whose number is in the slot;
+    /// `None` too for one of the program's own.
+    fn find_outside_sharing(&mut self, callee_slot: u32) -> Option<Rc<[u8]>> {
+        let ScriptValue::IntegerNumber(callee_number) = self.slot_cells[callee_slot as usize]
+        else {
+            return None;
+        };
+        let function_number = self.resolve_closure(callee_number);
+        self.find_numbered_sharing(function_number)
+    }
+
+    fn find_numbered_sharing(&self, function_number: i64) -> Option<Rc<[u8]>> {
+        let outside_index = usize::try_from(function_number.checked_sub(OUTSIDE_FUNCTION_BASE)?);
+        self.outside_sharing_items.get(outside_index.ok()?)?.clone()
+    }
+
+    /// [`CodeInstruction::AskParameter`]: whether it is a reference.
+    #[inline(never)]
+    fn ask_parameter(
+        &mut self,
+        callee_slot: u32,
+        asked_place: AskedPlace,
+        asked_use: AskedUse,
+    ) -> Result<bool, InstructionFailure> {
+        let Some(sharing_bytes) = self.find_outside_sharing(callee_slot) else {
+            return Ok(false);
+        };
+        let spread_sharing = SpreadSharing::read_bytes(&sharing_bytes);
+        let argument_position = match asked_place {
+            AskedPlace::PlaceNumber(place_number) => Some(place_number as usize),
+            AskedPlace::NamedText(text_index) => {
+                spread_sharing.find_position(&self.bytecode_program.text_items[text_index as usize])
+            }
+            AskedPlace::AnyPlace => None,
+        };
+        let Some(argument_position) = argument_position else {
+            return match asked_place {
+                AskedPlace::AnyPlace => Err(refuse_unbuilt(false)),
+                _ => Ok(false),
+            };
+        };
+        if !spread_sharing.is_shared(argument_position) {
+            return Ok(false);
+        }
+        let mut message_text = String::new();
+        match asked_use {
+            AskedUse::GiveAnswer => {}
+            AskedUse::RefuseValue => {
+                let _ = spread_sharing.write_refusal(argument_position, &mut message_text);
+                return Err(InstructionFailure::ThrownError(Box::new(ThrownError {
+                    thrown_class: Some(ThrownClass::Error),
+                    error_message: message_text,
+                    call_frame: None,
+                    error_place: None,
+                })));
+            }
+            AskedUse::WarnValue => {
+                let _ = spread_sharing.write_warning(argument_position, &mut message_text);
+                self.add_message(E_WARNING, message_text);
+            }
+            AskedUse::RefuseUnbuilt => return Err(refuse_unbuilt(false)),
+        }
+        Ok(true)
+    }
+
+    /// [`Self::refuse_shared_callee`] of a function a call found.
+    pub(super) fn refuse_shared_number(
+        &mut self,
+        function_number: Option<i64>,
+    ) -> Result<(), InstructionFailure> {
+        let Some(function_number) = function_number else {
+            return Ok(());
+        };
+        let function_number = self.resolve_closure(function_number);
+        match self.find_numbered_sharing(function_number) {
+            Some(_) => Err(refuse_unbuilt(true)),
+            None => Ok(()),
+        }
+    }
+
+    /// Refuses a function that takes or gives anything by reference, by its
+    /// name in lower case, where PHP itself calls it.
+    pub(super) fn refuse_shared_callee(
+        &mut self,
+        lower_name: &[u8],
+    ) -> Result<(), InstructionFailure> {
+        match self.describe_outside_function(lower_name) {
+            Some(_) => Err(refuse_unbuilt(true)),
+            None => Ok(()),
+        }
+    }
+
     /// [`CodeInstruction::ShareSpread`].
     #[cold]
     #[inline(never)]
@@ -279,10 +416,8 @@ impl ScriptInterpreter<'_> {
         &mut self,
         array_slot: u32,
         source_slot: u32,
-        text_index: u32,
+        spread_sharing: SpreadSharing<'_>,
     ) -> Result<(), InstructionFailure> {
-        let spread_sharing =
-            SpreadSharing::read_bytes(&self.bytecode_program.text_items[text_index as usize]);
         if source_slot == NO_RESULT_SLOT {
             let value_array = match self.take_slot(array_slot) {
                 ScriptValue::ArrayItems(value_array) => value_array,
@@ -542,4 +677,18 @@ pub(super) fn write_shared_number(
         }
         _ => false,
     }
+}
+
+impl SharedWorld {
+    /// What a function code from `eval` declared takes and gives by
+    /// reference.
+    pub(crate) fn describe_eval_function(&self, lower_name: &[u8]) -> Option<Box<[u8]>> {
+        let eval_function = self.eval_function_map.get(lower_name)?;
+        let arrived_program = &eval_function.prepared_program.script_program;
+        describe_sharing(&arrived_program.function_items[eval_function.function_index as usize])
+    }
+}
+
+pub(super) fn refuse_unbuilt(is_call: bool) -> InstructionFailure {
+    InstructionFailure::DescribedFailure(String::from(find_unbuilt_text(is_call)))
 }

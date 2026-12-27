@@ -16,34 +16,22 @@ use crate::script_error::{ErrorKind, ScriptError};
 #[cfg(not(nphp_runtime))]
 use crate::script_program::FunctionBody;
 use crate::script_program::{
-    AssignTarget, FunctionParameter, ScriptExpression, ScriptProgram, ScriptStatement,
+    AssignTarget, FunctionParameter, PlainFinder, ScriptExpression, ScriptProgram, ScriptStatement,
 };
 use crate::value_rules::FindKind;
 
-/// Gives the parameters `&$name` the variables of their calls. The code of
-/// `eval` can't have one yet, nor can a script beside it, so the program's
-/// runtime has only the refusal.
-pub fn share_arguments(script_program: &mut ScriptProgram) -> Result<(), ScriptError> {
-    let sharing_function = script_program
+/// Gives the parameters `&$name` the variables of their calls.
+pub fn share_arguments(
+    script_program: &mut ScriptProgram,
+    plain_finder: PlainFinder<'_>,
+) -> Result<(), ScriptError> {
+    let has_sharing = script_program
         .function_items
         .iter()
         .filter_map(|script_function| script_function.function_body.as_ref())
-        .find(|function_body| function_body.has_references() || function_body.gives_reference);
-    let Some(sharing_function) = sharing_function else {
-        return refuse_new_elements(script_program);
-    };
-    if script_program.uses_eval || script_program.is_arriving_code {
-        return Err(ScriptError::create_error(
-            ErrorKind::NotSupported,
-            "a function with \"&\" beside eval, or a file whose name is worked out",
-            &script_program.file_items[sharing_function.file_index].file_name,
-            sharing_function.declared_line,
-        ));
-    }
-    #[cfg(not(nphp_runtime))]
-    {
-        crate::shared_arguments::share_call_arguments(script_program)?;
-        crate::shared_arguments::settle_call_results(script_program);
+        .any(|function_body| function_body.has_references() || function_body.gives_reference);
+    if has_sharing || script_program.finds_outside_functions() {
+        crate::shared_arguments::share_call_arguments(script_program, plain_finder)?;
     }
     refuse_new_elements(script_program)
 }
@@ -285,6 +273,9 @@ pub struct SharedScope {
     call_items: Vec<SharingCall>,
     /// Those a `foreach` by reference goes over.
     walked_slots: VariableSet,
+    /// Whether it gives a variable to a function that is only known when
+    /// the call runs: the variable needs a reference of its own.
+    gives_found: bool,
     /// Where any of the scope's variables may become a reference by its
     /// name, those that others make one; `None` where that is all of them.
     #[cfg(not(nphp_runtime))]
@@ -350,7 +341,8 @@ impl SharedScope {
         parameter_items: &[FunctionParameter],
         copies_calls: bool,
     ) -> bool {
-        (copies_calls || self.call_items.is_empty())
+        !self.gives_found
+            && (copies_calls || self.call_items.is_empty())
             && self.shared_slots.list_slots().all(|shared_slot| {
                 parameter_items
                     .get(shared_slot)
@@ -539,6 +531,7 @@ fn merge_shared_scope(
         shared_slots,
         call_items,
         walked_slots,
+        gives_found,
         ..
     } = shared_scope;
     if shared_slots.is_empty() && call_items.is_empty() && walked_slots.is_empty() {
@@ -551,6 +544,7 @@ fn merge_shared_scope(
                 .shared_slots
                 .insert_items(shared_slots.list_slots());
             kept_scope.call_items.extend(call_items);
+            kept_scope.gives_found |= gives_found;
             kept_scope
                 .walked_slots
                 .insert_items(walked_slots.list_slots());
@@ -563,6 +557,7 @@ fn merge_shared_scope(
                     shared_slots,
                     call_items,
                     walked_slots,
+                    gives_found,
                     #[cfg(not(nphp_runtime))]
                     sure_slots: None,
                 },
@@ -711,11 +706,12 @@ fn collect_shared_slots(
                 shared_scope.walked_slots.insert(*variable_slot);
             }
             if let ScriptExpression::ShareFound(found_argument) = script_expression
-                && !found_argument.is_user_call()
+                && !found_argument.is_user_call
                 && let ScriptExpression::VariableRead { variable_slot, .. } =
                     found_argument.argument_value
             {
                 shared_scope.shared_slots.insert(variable_slot);
+                shared_scope.gives_found = true;
             }
             // `name(...$list)` makes its elements references.
             if let ScriptExpression::SpreadCall(spread_call) = script_expression
