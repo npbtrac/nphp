@@ -12,7 +12,8 @@ use super::*;
 use crate::array_blocks::{
     ARRAY_HEADER_SIZE, ARRAY_ITEM_SIZE, ArrayValue, BLOCK_FORM_OFFSET, ELEMENT_COUNT_OFFSET,
     KEY_MARKS_OFFSET, MOST_HINTED_PLACES, MOST_KEPT_ROOM, NEXT_KEY_BITS, NEXT_KEY_OFFSET,
-    NO_NEXT_KEY, POINTER_PLACE_OFFSET, ROOM_COUNT_OFFSET, SHARED_FORM, USED_COUNT_OFFSET,
+    NO_NEXT_KEY, POINTER_PLACE_OFFSET, ROOM_COUNT_OFFSET, SHARED_FORM, TABLE_FORM, TEXT_KEYS_MARK,
+    USED_COUNT_OFFSET,
 };
 use crate::array_paths::PathAction;
 use crate::key_texts::{KEPT_KEY_COUNT, KeptKey};
@@ -510,12 +511,209 @@ pub(super) fn count_place_hints(bytecode_program: &BytecodeProgram) -> u32 {
             CodeInstruction::ReadOffset { key_operand, .. }
             | CodeInstruction::WriteOffset { key_operand, .. } => is_text_key(key_operand),
             CodeInstruction::PathKey { key_operand } => key_operand.is_some_and(is_text_key),
+            CodeInstruction::CallArray {
+                function_place,
+                argument_items,
+                ..
+            } => {
+                is_key_test(FIRST_ARRAY_FUNCTION - i64::from(function_place))
+                    && argument_items[0].find_operand().is_some_and(is_text_key)
+            }
             _ => false,
         })
         .count() as u32
 }
 
+/// Whether the function only says whether an array has a key.
+fn is_key_test(function_number: i64) -> bool {
+    matches!(function_number, NAMED_KEY_FUNCTION | KEY_EXISTS_FUNCTION)
+}
+
 impl NativeCompiler<'_> {
+    /// `array_key_exists($key, $array)` of an array and a whole number or a
+    /// string: looked for as an element that is read, with no call of the
+    /// function. Gives the label of the general way, where nothing was
+    /// done yet, and the one where rax and rdx have the value and its
+    /// type, which is placed after it.
+    pub(super) fn emit_key_test(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        function_number: i64,
+        argument_items: &[PartOperand],
+    ) -> Option<(CodeLabel, CodeLabel)> {
+        let [key_operand, array_operand] = argument_items else {
+            return None;
+        };
+        let Some(ValueOperand::SlotValue(array_slot)) = array_operand.find_operand() else {
+            return None;
+        };
+        if !is_key_test(function_number) {
+            return None;
+        }
+        let item_keys = self.find_item_keys(bytecode_program, &[key_operand.find_operand()])?;
+        let general_label = self.code_assembler.create_label();
+        let given_label = self.code_assembler.create_label();
+        let missing_label = self.code_assembler.create_label();
+        self.emit_array_load(array_slot, general_label);
+        match item_keys[0] {
+            ItemKey::SlotValue(key_slot) => {
+                self.emit_slot_test(key_slot, (given_label, missing_label), general_label)
+            }
+            item_key => self.emit_item_search(
+                item_key,
+                SearchEnd::PlainSearch(missing_label),
+                general_label,
+            ),
+        }
+        let assembler = &mut self.code_assembler;
+        assembler.emit_load_constant(RAX_REGISTER, 0);
+        assembler.emit_load_constant(RDX_REGISTER, i64::from(TRUE_TAG));
+        assembler.begin_cold_code();
+        assembler.place_label(missing_label);
+        assembler.emit_load_constant(RAX_REGISTER, 0);
+        assembler.emit_load_constant(RDX_REGISTER, i64::from(FALSE_TAG));
+        assembler.emit_jump(given_label);
+        assembler.end_cold_code();
+        Some((general_label, given_label))
+    }
+
+    /// `array_key_first`, `array_key_last`, `array_first`, `array_last` and
+    /// `array_is_list` of an array in a variable, read from its block with
+    /// no call. The general way has the rest: an array with no element or
+    /// with places that have none, a string or an array as what is given,
+    /// and references. The labels are [`Self::emit_key_test`]'s.
+    pub(super) fn emit_end_look(
+        &mut self,
+        function_number: i64,
+        argument_items: &[PartOperand],
+    ) -> Option<(CodeLabel, CodeLabel)> {
+        let [array_operand] = argument_items else {
+            return None;
+        };
+        let Some(ValueOperand::SlotValue(array_slot)) = array_operand.find_operand() else {
+            return None;
+        };
+        if !matches!(
+            function_number,
+            FIRST_KEY_FUNCTION
+                | LAST_KEY_FUNCTION
+                | FIRST_VALUE_FUNCTION
+                | LAST_VALUE_FUNCTION
+                | IS_LIST_FUNCTION
+        ) {
+            return None;
+        }
+        let general_label = self.code_assembler.create_label();
+        let given_label = self.code_assembler.create_label();
+        self.emit_array_load(array_slot, general_label);
+        let assembler = &mut self.code_assembler;
+        if matches!(function_number, FIRST_VALUE_FUNCTION | LAST_VALUE_FUNCTION) {
+            emit_end_value(assembler, function_number, general_label);
+            return Some((general_label, given_label));
+        }
+        emit_form_compare(assembler);
+        if function_number == LAST_KEY_FUNCTION {
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+        } else {
+            let table_label = assembler.create_label();
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, table_label);
+            assembler.begin_cold_code();
+            assembler.place_label(table_label);
+            emit_first_key(assembler, function_number, (general_label, given_label));
+            assembler.end_cold_code();
+        }
+        let load_count = |assembler: &mut CodeAssembler, count_offset: usize| {
+            assembler.emit_base_operation(
+                LOAD_HALF,
+                RCX_REGISTER,
+                RAX_REGISTER,
+                count_offset as u8,
+            );
+        };
+        // A list whose places all have an element has the keys from 0 on.
+        load_count(assembler, USED_COUNT_OFFSET);
+        assembler.emit_base_operation(
+            COMPARE_HALF,
+            RCX_REGISTER,
+            RAX_REGISTER,
+            ELEMENT_COUNT_OFFSET as u8,
+        );
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+        if function_number != IS_LIST_FUNCTION {
+            assembler.emit_bytes(&[0x85, 0xC9]); // test ecx, ecx
+            assembler.emit_jump_if(EQUAL_CONDITION, general_label);
+        }
+        let value_tag = if function_number == IS_LIST_FUNCTION {
+            TRUE_TAG
+        } else {
+            INTEGER_TAG
+        };
+        if function_number == LAST_KEY_FUNCTION {
+            assembler.emit_bytes(&[0x8D, 0x41, 0xFF]); // lea eax, [rcx-1]
+        } else {
+            assembler.emit_load_constant(RAX_REGISTER, 0);
+        }
+        assembler.emit_load_constant(RDX_REGISTER, i64::from(value_tag));
+        Some((general_label, given_label))
+    }
+
+    /// Whether the array rax points at has the key of a slot: on to
+    /// `given_label` with the answer in rax and rdx, to `missing_label` with
+    /// none, or past it when a list has it. In a table, whose keys are as
+    /// often not there as they are, nothing is looked at where the last
+    /// key was found.
+    fn emit_slot_test(
+        &mut self,
+        key_slot: u32,
+        (given_label, missing_label): (CodeLabel, CodeLabel),
+        general_label: CodeLabel,
+    ) {
+        const _: () = assert!(TRUE_TAG == FALSE_TAG + 1);
+        let emit_table_test = |assembler: &mut CodeAssembler, routine_address: u64| {
+            assembler.emit_register_operation(MOV_OPCODE, RDI_REGISTER, RAX_REGISTER);
+            assembler.emit_call_address(routine_address);
+            assembler.emit_bytes(&[0x8D, 0x50, FALSE_TAG]); // lea edx, [rax+imm8]
+            assembler.emit_load_constant(RAX_REGISTER, 0);
+            assembler.emit_jump(given_label);
+        };
+        let key_field = find_cell_field(self.slot_base, key_slot);
+        let tag_field = find_tag_field(self.slot_base, key_slot);
+        let is_whole = self.is_surely_whole(key_slot);
+        let text_label = self.code_assembler.create_label();
+        let table_label = self.code_assembler.create_label();
+        self.emit_integer_check(ValueOperand::SlotValue(key_slot), text_label);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_load_memory(RSI_REGISTER, key_field);
+        emit_form_compare(assembler);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, table_label);
+        assembler.emit_base_operation(
+            LOAD_HALF,
+            RCX_REGISTER,
+            RAX_REGISTER,
+            USED_COUNT_OFFSET as u8,
+        );
+        assembler.emit_register_operation(CMP_OPCODE, RSI_REGISTER, RCX_REGISTER);
+        assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, missing_label);
+        assembler.emit_bytes(&[0x48, 0xC1, 0xE6, 0x04]); // shl rsi, 4
+        assembler.emit_bytes(&[0x48, 0x8D, 0x54, 0x30, ARRAY_HEADER_SIZE as u8]); // lea rdx, [rax+rsi+32]
+        emit_tag_compare(assembler, RDX_REGISTER, UNSET_TAG);
+        assembler.emit_jump_if(EQUAL_CONDITION, missing_label);
+        assembler.begin_cold_code();
+        assembler.place_label(table_label);
+        // Only strings are its keys: no call to find that out.
+        assembler.emit_bytes(&[0xF6, 0x40, KEY_MARKS_OFFSET as u8, TEXT_KEYS_MARK]); // test byte [rax+6], imm8
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, missing_label);
+        emit_table_test(assembler, NPHP_HAS_NUMBER_KEY_ADDRESS);
+        assembler.place_label(text_label);
+        if !is_whole {
+            assembler.emit_compare_byte(tag_field, TEXT_TAG);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+            assembler.emit_load_memory(RSI_REGISTER, key_field);
+            emit_table_test(assembler, NPHP_HAS_TEXT_KEY_ADDRESS);
+        }
+        assembler.end_cold_code();
+    }
+
     /// `target = container[key]...`, when every key is there. Gives the
     /// label of the general way, where nothing was done yet; `None` when
     /// there is no other.
@@ -1956,7 +2154,13 @@ impl NativeCompiler<'_> {
         let room_offset = ROOM_COUNT_OFFSET as u8;
         assembler.emit_base_operation(LOAD_HALF, RCX_REGISTER, RAX_REGISTER, room_offset);
         assembler.emit_bytes(&[0x83, 0xE9, written_count as u8]); // sub ecx, imm8
-        assembler.emit_bytes(&[0x83, 0xF9, (MOST_KEPT_ROOM - written_count) as u8]); // cmp ecx, imm8
+        let most_left = MOST_KEPT_ROOM - written_count;
+        if most_left <= i8::MAX as u32 {
+            assembler.emit_bytes(&[0x83, 0xF9, most_left as u8]); // cmp ecx, imm8
+        } else {
+            assembler.emit_bytes(&[0x81, 0xF9]); // cmp ecx, imm32
+            assembler.emit_bytes(&most_left.to_le_bytes());
+        }
         assembler.emit_jump_if(ABOVE_CONDITION, call_label);
         if written_count == 0 {
             // The values it has are let go of: plain ones need nothing.
@@ -2262,6 +2466,86 @@ fn emit_word_store(assembler: &mut CodeAssembler, block_offset: u8, word_value: 
         assembler.emit_load_constant(RCX_REGISTER, word_value);
         assembler.emit_base_operation(STORE_WORD, RCX_REGISTER, RAX_REGISTER, block_offset);
     }
+}
+
+/// The first or the last value of the array rax points at, in rax with its
+/// type in rdx, when it is one that nothing counts the uses of.
+fn emit_end_value(assembler: &mut CodeAssembler, function_number: i64, general_label: CodeLabel) {
+    const _: () = assert!(ARRAY_HEADER_SIZE == 32 && ARRAY_ITEM_SIZE == 16);
+    const _: () = assert!(UNSET_TAG == 0 && NULL_TAG == 1 && TEXT_TAG == FLOAT_TAG + 1);
+    // One with references is a number below 0.
+    const _: () = assert!(LIST_FORM == 0 && SHARED_FORM == 0x80);
+    emit_form_compare(assembler);
+    assembler.emit_jump_if(LESS_CONDITION, general_label);
+    assembler.emit_base_operation(
+        LOAD_HALF,
+        RCX_REGISTER,
+        RAX_REGISTER,
+        USED_COUNT_OFFSET as u8,
+    );
+    assembler.emit_bytes(&[0x85, 0xC9]); // test ecx, ecx
+    assembler.emit_jump_if(EQUAL_CONDITION, general_label);
+    if function_number == LAST_VALUE_FUNCTION {
+        assembler.emit_bytes(&[0x48, 0xC1, 0xE1, 0x04]); // shl rcx, 4
+        assembler.emit_bytes(&[0x48, 0x8B, 0x54, 0x08, 0x18]); // mov rdx, [rax+rcx+24]
+        assembler.emit_bytes(&[0x48, 0x8B, 0x44, 0x08, 0x10]); // mov rax, [rax+rcx+16]
+    } else {
+        assembler.emit_bytes(&[0x48, 0x8B, 0x50, 0x28]); // mov rdx, [rax+40]
+        assembler.emit_bytes(&[0x48, 0x8B, 0x40, 0x20]); // mov rax, [rax+32]
+    }
+    assembler.emit_bytes(&[0x8D, 0x4A, 0xFF]); // lea ecx, [rdx-1]
+    assembler.emit_bytes(&[0x80, 0xF9, TEXT_TAG - 1]); // cmp cl, imm8
+    assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, general_label);
+}
+
+/// `array_key_first` or `array_is_list` of the array rax points at, which
+/// has not the form of a plain list, by the key of a table's first place:
+/// on to `given_label` with the answer in rax and rdx, or to
+/// `general_label`.
+fn emit_first_key(
+    assembler: &mut CodeAssembler,
+    function_number: i64,
+    (general_label, given_label): (CodeLabel, CodeLabel),
+) {
+    const _: () = assert!(ARRAY_HEADER_SIZE == 32 && ARRAY_ITEM_SIZE == 16);
+    assembler.emit_bytes(&[0xF6, 0x40, BLOCK_FORM_OFFSET as u8, TABLE_FORM]); // test byte [rax+5], imm8
+    assembler.emit_jump_if(EQUAL_CONDITION, general_label);
+    assembler.emit_base_operation(
+        CONSTANT_HALF,
+        COMPARE_NUMBER,
+        RAX_REGISTER,
+        USED_COUNT_OFFSET as u8,
+    );
+    assembler.emit_bytes(&[0]);
+    assembler.emit_jump_if(EQUAL_CONDITION, general_label);
+    assembler.emit_bytes(&[0x80, 0x78, 0x28, UNSET_TAG]); // cmp byte [rax+40], imm8
+    assembler.emit_jump_if(EQUAL_CONDITION, general_label);
+    assembler.emit_base_operation(
+        LOAD_HALF,
+        RCX_REGISTER,
+        RAX_REGISTER,
+        ROOM_COUNT_OFFSET as u8,
+    );
+    // The keys come after the room for the values, 8 bytes each, and their
+    // hashes after those: one below 0 is a string's.
+    assembler.emit_bytes(&[0x48, 0x8D, 0x14, 0x49]); // lea rdx, [rcx+rcx*2]
+    assembler.emit_bytes(&[0x83, 0x7C, 0xD0, 0x20, 0]); // cmp dword [rax+rdx*8+32], 0
+    if function_number == IS_LIST_FUNCTION {
+        let other_label = assembler.create_label();
+        assembler.emit_jump_if(LESS_CONDITION, other_label);
+        assembler.emit_bytes(&[0x48, 0xC1, 0xE1, 0x04]); // shl rcx, 4
+        assembler.emit_bytes(&[0x48, 0x83, 0x7C, 0x08, 0x20, 0]); // cmp qword [rax+rcx+32], 0
+        assembler.emit_jump_if(EQUAL_CONDITION, general_label);
+        assembler.place_label(other_label);
+        assembler.emit_load_constant(RAX_REGISTER, 0);
+        assembler.emit_load_constant(RDX_REGISTER, i64::from(FALSE_TAG));
+    } else {
+        assembler.emit_jump_if(LESS_CONDITION, general_label);
+        assembler.emit_bytes(&[0x48, 0xC1, 0xE1, 0x04]); // shl rcx, 4
+        assembler.emit_bytes(&[0x48, 0x8B, 0x44, 0x08, 0x20]); // mov rax, [rax+rcx+32]
+        assembler.emit_load_constant(RDX_REGISTER, i64::from(INTEGER_TAG));
+    }
+    assembler.emit_jump(given_label);
 }
 
 /// Compares the array's form with that of a list.

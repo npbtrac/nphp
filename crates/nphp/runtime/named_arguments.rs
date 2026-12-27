@@ -176,7 +176,7 @@ fn write_name_failure(function_failure: FunctionFailure<'_>) -> u64 {
 
 /// Adds to the message of a failure of `call_user_func` its frame.
 fn append_user_frame(left_values: &LeftValues, message_length: u64) -> u64 {
-    append_frame_text(message_length, |frame_writer| left_values.write_user_frame(frame_writer))
+    append_frame_text(message_length, &mut |frame_writer| left_values.write_user_frame(frame_writer))
 }
 
 /// Puts the values of a call whose last ones have names in the order of
@@ -408,7 +408,7 @@ unsafe fn fill_own_defaults(
             Ok(_) => (0, NULL_TAG),
             Err(function_failure) => {
                 let message_length = write_name_failure(function_failure);
-                return append_frame_text(message_length, |frame_writer| {
+                return append_frame_text(message_length, &mut |frame_writer| {
                     write_call_frame(own_name.as_bytes(), list_views(), frame_writer)
                 });
             }
@@ -491,7 +491,7 @@ unsafe fn refuse_extra_names(
         })
     };
     let message_length = write_name_failure(rest_failure);
-    append_frame_text(message_length, |frame_writer| {
+    append_frame_text(message_length, &mut |frame_writer| {
         write_named_frame(
             function_name.as_bytes(),
             // Safety: the call has a cell with a value for each name.

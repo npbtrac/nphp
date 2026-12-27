@@ -829,11 +829,14 @@ pub fn create_text_item(text_bytes: &[u8]) -> Option<ItemValue> {
 pub fn list_functions(
     add_own_names: impl FnOnce(&mut ArrayValue) -> Result<(), ArrayFailure>,
 ) -> Result<ArrayValue, ArrayFailure> {
-    let internal_names = include_str!("php_function_names.txt");
-    let mut internal_list = ArrayValue::create_with_room(false, internal_names.lines().count())
+    // Each line is a name, the last one too. As bytes: the lines of a `str`
+    // are found by code that knows every character.
+    let internal_names = include_bytes!("php_function_names.txt");
+    let name_items = || internal_names.split_inclusive(|&name_byte| name_byte == b'\n');
+    let mut internal_list = ArrayValue::create_with_room(false, name_items().count())
         .ok_or(ArrayFailure::MemoryShortage)?;
-    for function_name in internal_names.lines() {
-        add_listed_text(&mut internal_list, function_name.as_bytes())?;
+    for name_line in name_items() {
+        add_listed_text(&mut internal_list, name_line.trim_ascii_end())?;
     }
     let mut own_list = ArrayValue::create_empty();
     add_own_names(&mut own_list)?;

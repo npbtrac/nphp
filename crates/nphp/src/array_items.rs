@@ -1,17 +1,18 @@
 //! What the arrays of interpreter mode hold (`array_blocks.rs`): its own
 //! values, in memory of nphp's allocator, counted as its strings are.
 
+use core::arch::x86_64::*;
 use std::alloc::{Layout, alloc, dealloc, realloc};
 use std::sync::atomic::{AtomicU16, AtomicU64};
 
 use crate::array_blocks::{
-    ARRAY_HEADER_SIZE, ArrayValue, ArrayView, LastMiss, TABLE_PLACE_SIZE, fill_table_index,
-    find_block_size,
+    ARRAY_HEADER_SIZE, ArrayValue, ArrayView, HeldKey, LastMiss, ListFiller, TABLE_PLACE_SIZE,
+    fill_table_index, find_block_size,
 };
-use crate::key_texts::{KEPT_KEY_COUNT, KeptKey};
+use crate::key_texts::{KEPT_KEY_COUNT, KeptKey, MOST_PACKED_KEY};
 use crate::reference_blocks::ReferenceValue;
 use crate::script_value::{ScriptValue, TextValue, release_block_bytes, reserve_block_bytes};
-use crate::value_rules::NumberValue;
+use crate::value_rules::{NumberValue, find_text_key};
 use crate::walk_records::WalkRecord;
 
 pub type ItemValue = ScriptValue;
@@ -38,16 +39,60 @@ thread_local! {
     /// (`script_allocator.rs`).
     static KEPT_FIRST_BLOCKS: [core::cell::Cell<*mut u8>; KEPT_BLOCK_COUNT] =
         const { [const { core::cell::Cell::new(core::ptr::null_mut()) }; KEPT_BLOCK_COUNT] };
+    /// The strings of one byte `range` gave, by their byte, as their
+    /// blocks' addresses: 0 for one not made yet.
+    static BYTE_TEXTS: [core::cell::Cell<u64>; 256] =
+        const { [const { core::cell::Cell::new(0) }; 256] };
     /// The loops by reference that run (`walk_records.rs`): the last one
     /// started.
     static WALK_RECORD: core::cell::Cell<*mut WalkRecord> =
         const { core::cell::Cell::new(core::ptr::null_mut()) };
     /// The last key a large table was found not to have.
     static LAST_MISS: [core::cell::Cell<u64>; 4] = const { [const { core::cell::Cell::new(0) }; 4] };
+    /// The value the array being made takes the place of, for one call
+    /// ([`call_with_spare`]): null for none.
+    static SPARE_ITEM: core::cell::Cell<*mut ScriptValue> =
+        const { core::cell::Cell::new(core::ptr::null_mut()) };
     /// The strings of the short keys read last, as their blocks' addresses
     /// (`key_texts.rs`): lost with their thread as the blocks above are.
     static KEPT_KEYS: [core::cell::Cell<KeptKey>; KEPT_KEY_COUNT] =
         const { [const { core::cell::Cell::new([0; 2]) }; KEPT_KEY_COUNT] };
+}
+
+/// What a function that makes a new array gives, whose value takes the
+/// place of the target's and which doesn't read that one: the array may
+/// take the block of the one there. The target is empty after a call that
+/// gave a value, and as it was after one that gave none.
+#[inline(always)]
+pub fn call_with_spare(
+    slot_cells: &mut [ScriptValue],
+    target_index: usize,
+    give_value: impl FnOnce(&[ScriptValue]) -> Option<ScriptValue>,
+) -> Option<ScriptValue> {
+    if !matches!(
+        slot_cells.get(target_index),
+        Some(ScriptValue::ArrayItems(_))
+    ) {
+        return give_value(slot_cells);
+    }
+    let mut spare_item = core::mem::replace(&mut slot_cells[target_index], ScriptValue::NoValue);
+    let given_value = lend_spare(&mut spare_item, || give_value(slot_cells));
+    if given_value.is_none() {
+        slot_cells[target_index] = spare_item;
+    }
+    given_value
+}
+
+/// Makes a value that may take the block of the one it takes the place of.
+#[inline(always)]
+pub fn lend_spare(
+    spare_item: &mut ScriptValue,
+    give_value: impl FnOnce() -> Option<ScriptValue>,
+) -> Option<ScriptValue> {
+    SPARE_ITEM.set(spare_item);
+    let given_value = give_value();
+    SPARE_ITEM.set(core::ptr::null_mut());
+    given_value
 }
 
 /// The last loop by reference started of those that run; null for none.
@@ -129,6 +174,41 @@ pub fn find_recent_places() -> &'static [AtomicU64; RECENT_PLACE_COUNT] {
     &RECENT_KEY_PLACES
 }
 
+/// Where in a value the byte is that says which one it is, and what it is
+/// for a whole number and for the first of those with a block of their own
+/// (`item_scans.rs`): a `repr(u8)` enum starts with the number of its form,
+/// and a whole number's 8 bytes come after it on their own alignment.
+pub const MARK_OFFSET: usize = 0;
+pub const INTEGER_MARK: u8 = 3;
+pub const FLOAT_MARK: u8 = 4;
+pub const FIRST_BLOCK_MARK: u8 = 5;
+/// What the byte is for an array that is no reference's.
+pub const ARRAY_MARK: u8 = 6;
+const _: () = {
+    // Safety: a whole number's form is one byte, and its number written.
+    let integer_parts = unsafe {
+        let integer_value = core::mem::ManuallyDrop::new(ScriptValue::IntegerNumber(7));
+        let value_address = &raw const integer_value as *const u8;
+        (*value_address, *(value_address.add(8) as *const i64))
+    };
+    assert!(integer_parts.0 == INTEGER_MARK && integer_parts.1 == 7);
+    // Safety: as above.
+    let float_parts = unsafe {
+        let float_value = core::mem::ManuallyDrop::new(ScriptValue::FloatNumber(7.5));
+        let value_address = &raw const float_value as *const u8;
+        (*value_address, *(value_address.add(8) as *const f64))
+    };
+    assert!(float_parts.0 == FLOAT_MARK && float_parts.1 == 7.5);
+    // Safety: as above; an address nobody reads from.
+    let array_mark = unsafe {
+        let array_value = core::mem::transmute::<usize, ArrayValue>(8);
+        let array_item = core::mem::ManuallyDrop::new(ScriptValue::ArrayItems(array_value));
+        *(&raw const array_item as *const u8)
+    };
+    assert!(array_mark == ARRAY_MARK);
+    assert!(size_of::<Option<ScriptValue>>() == size_of::<ScriptValue>());
+};
+
 impl ScriptValue {
     pub const NO_VALUE: ScriptValue = ScriptValue::NoValue;
     pub const NULL_VALUE: ScriptValue = ScriptValue::NullValue;
@@ -142,6 +222,13 @@ impl ScriptValue {
     #[inline(always)]
     pub fn is_missing(&self) -> bool {
         matches!(self, ScriptValue::NoValue | ScriptValue::NullValue)
+    }
+
+    /// Lets go of a string that more places use: `false`, with nothing
+    /// done, for any other value. What is in memory is then no use of it.
+    #[inline(always)]
+    pub fn release_shared_text(&mut self) -> bool {
+        matches!(self, ScriptValue::TextString(text_value) if text_value.release_shared())
     }
 
     /// Whether it is a string, an array or a reference: what is counted.
@@ -209,6 +296,18 @@ impl ScriptValue {
         }
     }
 
+    /// [`Self::view_array`] of an array that is no reference's.
+    #[inline(always)]
+    pub fn view_own_array(&self) -> Option<ArrayView<'_>> {
+        self.view_array()
+    }
+
+    /// What tells its type from another one.
+    #[inline(always)]
+    pub fn read_type(&self) -> impl PartialEq + Copy + use<> {
+        core::mem::discriminant(self)
+    }
+
     /// The array it is; the value itself when it is none.
     #[inline(always)]
     pub fn take_array(self) -> Result<ArrayValue, ScriptValue> {
@@ -223,11 +322,140 @@ impl ScriptValue {
     }
 
     #[inline(always)]
+    pub fn create_integer(whole_number: i64) -> ScriptValue {
+        ScriptValue::IntegerNumber(whole_number)
+    }
+
+    /// Whether an array has this value as a key: `None` for one that is
+    /// neither a whole number nor a string.
+    #[inline(always)]
+    pub fn is_key_of(&self, array_view: ArrayView<'_>) -> Option<bool> {
+        let found_item = match self {
+            ScriptValue::IntegerNumber(key_number) => {
+                return Some(array_view.has_whole_key(*key_number));
+            }
+            ScriptValue::TextString(key_text) => match HeldKey::create_key(key_text) {
+                _ if let Some(key_word) = self.read_letter_word() => {
+                    return Some(array_view.has_word_key(key_word));
+                }
+                Some(held_key) => array_view.find_held_text(held_key),
+                None => array_view.find_item(find_text_key(key_text.find_bytes())),
+            },
+            _ => return None,
+        };
+        Some(found_item.is_some())
+    }
+
+    /// Adds to a whole number, a count far from the largest.
+    #[inline(always)]
+    pub fn add_whole(&mut self, added_number: i64) {
+        if let ScriptValue::IntegerNumber(whole_number) = self {
+            *whole_number += added_number;
+        }
+    }
+
+    /// The word a string of at most 7 bytes has as a key
+    /// ([`crate::key_texts`]), when it starts with a letter or any other
+    /// byte past the digits, so that it is no whole number.
+    #[inline(always)]
+    pub fn read_letter_word(&self) -> Option<u64> {
+        match self {
+            ScriptValue::TextString(text_value) => {
+                let key_word = text_value.pack_word();
+                ((key_word >> 8) as u8 > b'9').then_some(key_word)
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Self::read_letter_word`] of one of many values, most of which
+    /// were not written just now ([`TextValue::pack_letter_word`]).
+    #[inline(always)]
+    pub fn read_settled_word(&self) -> Option<u64> {
+        match self {
+            ScriptValue::TextString(text_value) => text_value.pack_letter_word(),
+            _ => None,
+        }
+    }
+
+    /// [`Self::read_letter_word`] of four values; `None` when one has none.
+    ///
+    /// # Safety
+    /// The processor has AVX2.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub unsafe fn read_four_words(text_items: [&ScriptValue; 4]) -> Option<__m256i> {
+        let mut form_starts = [core::ptr::null::<i64>(); 4];
+        for (form_start, text_item) in form_starts.iter_mut().zip(text_items) {
+            let ScriptValue::TextString(text_value) = text_item else {
+                return None;
+            };
+            *form_start = text_value.find_form_start().cast();
+        }
+        // Safety: the blocks are live, and long enough
+        // ([`TextValue::find_form_start`]).
+        let form_words = unsafe {
+            let read_word = |text_index: usize| form_starts[text_index].read_unaligned();
+            _mm256_set_epi64x(read_word(3), read_word(2), read_word(1), read_word(0))
+        };
+        // As [`TextValue::pack_letter_word`] does it.
+        let set_numbers = |lane_number: i64| _mm256_set1_epi64x(lane_number);
+        let text_lengths = _mm256_and_si256(form_words, set_numbers(0xFF));
+        let first_bytes = _mm256_and_si256(form_words, set_numbers(0xFF00));
+        let long_lanes = _mm256_cmpgt_epi64(text_lengths, set_numbers(MOST_PACKED_KEY as i64));
+        let digit_starts = _mm256_cmpgt_epi64(set_numbers((i64::from(b'9') + 1) << 8), first_bytes);
+        let other_lanes = _mm256_or_si256(long_lanes, digit_starts);
+        if _mm256_testz_si256(other_lanes, other_lanes) == 0 {
+            return None;
+        }
+        Some(_mm256_add_epi64(
+            _mm256_add_epi64(form_words, text_lengths),
+            set_numbers(1),
+        ))
+    }
+
+    /// [`Self::read_letter_word`] of each value; `false` when one has none.
+    #[inline(always)]
+    pub fn read_letter_words(
+        place_items: &[ScriptValue],
+        item_words: &mut [core::mem::MaybeUninit<u64>],
+    ) -> bool {
+        for (item_word, item_value) in item_words.iter_mut().zip(place_items) {
+            let Some(key_word) = item_value.read_settled_word() else {
+                return false;
+            };
+            item_word.write(key_word);
+        }
+        true
+    }
+
+    /// The value the array being made takes the place of, asked once for
+    /// each call ([`call_with_spare`]).
+    #[inline(always)]
+    pub fn take_spare_item<'value>() -> Option<&'value mut ScriptValue> {
+        // Safety: set while the value is borrowed for this alone, and given
+        // once: it is emptied here.
+        unsafe { SPARE_ITEM.replace(core::ptr::null_mut()).as_mut() }
+    }
+
+    /// Its whole number, or anything for another value.
+    #[inline(always)]
+    pub fn read_number_bits(&self) -> i64 {
+        self.read_whole().unwrap_or(0)
+    }
+
+    #[inline(always)]
     pub fn create_number(number_value: NumberValue) -> ScriptValue {
         match number_value {
             NumberValue::IntegerNumber(integer_value) => ScriptValue::IntegerNumber(integer_value),
             NumberValue::FloatNumber(float_value) => ScriptValue::FloatNumber(float_value),
         }
+    }
+
+    /// A string of the mode.
+    #[inline(always)]
+    pub fn create_text(text_value: KeyBlock) -> ScriptValue {
+        ScriptValue::TextString(text_value)
     }
 
     pub fn create_boolean(boolean_value: bool) -> ScriptValue {
@@ -243,6 +471,79 @@ impl ScriptValue {
         let mut text_bytes = vec![0; most_length];
         let text_length = fill_bytes(&mut text_bytes);
         TextValue::create_joined(&text_bytes[..text_length], b"").map(ScriptValue::TextString)
+    }
+
+    /// The strings of `byte_count` bytes, each `byte_step` more than the
+    /// one before, one byte each. `None` past a memory limit.
+    pub fn create_character_list(
+        start_byte: u8,
+        byte_count: usize,
+        byte_step: i16,
+    ) -> Option<ArrayValue> {
+        BYTE_TEXTS.with(|byte_texts| {
+            let mut item_byte = start_byte;
+            let mut create_item = || {
+                let byte_text = ScriptValue::share_character(byte_texts, item_byte)?;
+                item_byte = item_byte.wrapping_add(byte_step as u8);
+                Some(byte_text)
+            };
+            if let Some(array_value) = ArrayValue::rewrite_list(byte_count, &mut create_item) {
+                return Some(array_value);
+            }
+            ScriptValue::fill_character_list(byte_texts, (start_byte, byte_step), byte_count)
+        })
+    }
+
+    /// [`Self::create_character_list`] in a new block.
+    #[inline(never)]
+    fn fill_character_list(
+        byte_texts: &[core::cell::Cell<u64>; 256],
+        (start_byte, byte_step): (u8, i16),
+        byte_count: usize,
+    ) -> Option<ArrayValue> {
+        let mut list_filler = ListFiller::create_filler(byte_count)?;
+        let mut item_byte = start_byte;
+        for _ in 0..byte_count {
+            let byte_text = ScriptValue::share_character(byte_texts, item_byte)?;
+            // Safety: as many as the list was made for.
+            unsafe { list_filler.add_item(byte_text) };
+            item_byte = item_byte.wrapping_add(byte_step as u8);
+        }
+        Some(list_filler.finish_list())
+    }
+
+    /// A string of one byte: another use of the one kept for each byte
+    /// ([`BYTE_TEXTS`]). `None` past a memory limit.
+    #[inline(always)]
+    pub fn create_character(text_byte: u8) -> Option<ScriptValue> {
+        BYTE_TEXTS.with(|byte_texts| ScriptValue::share_character(byte_texts, text_byte))
+    }
+
+    /// [`Self::create_character`], of the strings kept.
+    #[inline(always)]
+    fn share_character(
+        byte_texts: &[core::cell::Cell<u64>; 256],
+        text_byte: u8,
+    ) -> Option<ScriptValue> {
+        let mut kept_address = byte_texts[usize::from(text_byte)].get();
+        if kept_address == 0 {
+            kept_address = ScriptValue::keep_character(text_byte)?;
+        }
+        // Safety: the address of a string that is never let go of.
+        let kept_text = core::mem::ManuallyDrop::new(unsafe {
+            core::mem::transmute::<u64, TextValue>(kept_address)
+        });
+        Some(ScriptValue::TextString(TextValue::clone(&kept_text)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn keep_character(text_byte: u8) -> Option<u64> {
+        let text_value = TextValue::create_joined(&[text_byte], b"")?;
+        // Safety: a string is the address of its block, 8 bytes and never 0.
+        let kept_address = unsafe { core::mem::transmute::<TextValue, u64>(text_value) };
+        BYTE_TEXTS.with(|byte_texts| byte_texts[usize::from(text_byte)].set(kept_address));
+        Some(kept_address)
     }
 
     /// `.=` on a string: `false` past a memory limit.
@@ -276,6 +577,39 @@ impl ScriptValue {
         match self {
             ScriptValue::ArrayItems(array_value) => Some(array_value),
             _ => None,
+        }
+    }
+}
+
+/// How a string that is looked for starts ([`TextValue::read_start_word`]).
+#[derive(Clone, Copy)]
+pub struct TextStart(u64);
+
+impl TextStart {
+    #[inline(always)]
+    pub fn read_start(needle_item: &ScriptValue) -> Option<TextStart> {
+        match needle_item {
+            ScriptValue::TextString(text_value) => Some(TextStart(text_value.read_start_word())),
+            _ => None,
+        }
+    }
+
+    /// The first place that has a string that starts as this one does, or
+    /// that has no string at all; how many there are when none does.
+    #[inline(always)]
+    pub fn find_text_stop(self, place_items: &[ScriptValue]) -> usize {
+        place_items
+            .iter()
+            .position(|item_value| self.may_stop(item_value))
+            .unwrap_or(place_items.len())
+    }
+
+    /// Whether the value is no string, or one that starts as this one does.
+    #[inline(always)]
+    pub fn may_stop(self, item_value: &ScriptValue) -> bool {
+        match item_value {
+            ScriptValue::TextString(text_value) => text_value.read_start_word() == self.0,
+            _ => true,
         }
     }
 }

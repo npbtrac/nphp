@@ -244,6 +244,7 @@ pub fn add_to_array(
 
 /// Walks along `key_count` keys (1 at least) from a variable's value, and
 /// does what is asked where they end.
+#[cfg_attr(nphp_borrows_lists, inline(never))]
 pub fn change_path<'value, Reader: PathReader<'value>>(
     root_item: &mut ItemValue,
     key_count: usize,
@@ -540,7 +541,7 @@ fn step_item(
             .ok_or_else(crate::script_memory::find_text_failure)?
         }
     };
-    *changed_item = new_item;
+    changed_item.write_over(new_item);
     Ok(())
 }
 
@@ -572,7 +573,7 @@ fn join_item<'value, Reader: PathReader<'value>>(
     })
     .ok_or_else(crate::script_memory::find_text_failure)?;
     path_reader.keep_notices();
-    *changed_item = new_item;
+    changed_item.write_over(new_item);
     Ok(())
 }
 
@@ -603,7 +604,7 @@ pub fn compute_item(
         let left_view = changed_item.view_value();
         compute_other_values(arithmetic_operator, left_view, source_view, notice_list)?
     };
-    *changed_item = new_item;
+    changed_item.write_over(new_item);
     Ok(())
 }
 
