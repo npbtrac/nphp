@@ -27828,7 +27828,14 @@ impl ScriptInterpreter<'_> {
     /// Keeps what this run found for the program's next one, once it ended
     /// well. A program that ran only once keeps nothing.
     fn keep_run(&mut self, prepared_program: &PreparedProgram) {
-        if !prepared_program.has_run.replace(true) {
+        // Short code that calls nothing has nothing to keep, and is quicker
+        // without.
+        let has_items = self.call_record_items.capacity() != 0
+            || self.kept_places.is_some()
+            || !self.outside_function_items.is_empty()
+            || !self.found_name_items.is_empty()
+            || !self.function_switch_items.is_empty();
+        if !has_items || !prepared_program.has_run.replace(true) {
             return;
         }
         self.pending_call_items.clear();
