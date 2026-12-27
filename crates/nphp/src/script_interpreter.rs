@@ -158,6 +158,8 @@ use quick_shared::{
     join_shared_changes, read_shared_number, replace_shared_number, take_shared_element,
     turn_plain_walk, write_shared_number,
 };
+#[cfg(nphp_runtime)]
+use shared_steps::{read_shared_number, write_shared_number};
 
 /// Why a run stopped early.
 #[derive(Debug)]
@@ -398,10 +400,11 @@ pub fn run_script_program(
     let shared_world = Rc::new(RefCell::new(SharedWorld::create_world(
         ConstantStore::default(),
         included_store,
-        (
+        [
             prepared_program.bytecode_program.reaches_globals,
             prepared_program.script_program.links_globals,
-        ),
+            prepared_program.script_program.keeps_files,
+        ],
     )));
     let mut script_interpreter = create_interpreter(
         &prepared_program,
@@ -1348,6 +1351,8 @@ pub(crate) struct SharedWorld {
     reaches_globals: bool,
     /// Whether one of them may give one of those a reference.
     links_globals: bool,
+    /// Whether the script, or code that arrived, makes references at all.
+    makes_references: bool,
     /// How many interpreters run inside each other, for `eval` or for
     /// a call between code from `eval` and the script.
     nesting_depth: u32,
@@ -1532,11 +1537,12 @@ impl SharedWorld {
     pub(crate) fn create_world(
         constant_store: ConstantStore,
         included_store: IncludedStore,
-        (reaches_globals, links_globals): (bool, bool),
+        [reaches_globals, links_globals, makes_references]: [bool; 3],
     ) -> SharedWorld {
         SharedWorld {
             reaches_globals,
             links_globals,
+            makes_references,
             constant_store,
             included_store,
             kept_file_list: None,
@@ -10160,7 +10166,6 @@ impl<'run> ScriptInterpreter<'run> {
                     }
                     self.read_shared(target_slot, (shared_slot, frame_index), (false, false))
                 }
-                #[cfg(not(nphp_runtime))]
                 RunInstruction::GeneralStep(CodeInstruction::ReadShared {
                     target_slot,
                     variable_slot,
@@ -10179,7 +10184,6 @@ impl<'run> ScriptInterpreter<'run> {
                         (is_quiet, is_taken),
                     )
                 }
-                #[cfg(not(nphp_runtime))]
                 RunInstruction::GeneralStep(CodeInstruction::WriteShared {
                     variable_slot,
                     source_operand,
@@ -18875,8 +18879,11 @@ pub(crate) fn run_eval_in(
     let variable_count = scope_names.count_names();
     let is_script_scope = eval_host.is_script_running();
     // A function the code calls may link the script's own variables.
-    let is_linked = eval_host.has_references(variable_count)
-        || is_script_scope && shared_world.borrow().links_globals;
+    let is_linked = {
+        let shared_world = shared_world.borrow();
+        is_script_scope && shared_world.links_globals
+            || shared_world.makes_references && eval_host.has_references(variable_count)
+    };
     let mut value_buffer = ValueBuffer::default();
     let notice_list = NoticeList::default();
     // The include's word and file, for a stack trace.
@@ -18950,6 +18957,9 @@ pub(crate) fn run_eval_in(
     enter_nesting(shared_world)?;
     let shared_slot_items = prepared_program.script_program.shared_slot_items.as_deref();
     let mut slot_cells = create_first_cells(&prepared_program);
+    if prepared_program.script_program.keeps_files {
+        shared_world.borrow_mut().makes_references = true;
+    }
     if prepared_program.bytecode_program.reaches_globals {
         let mut shared_world = shared_world.borrow_mut();
         shared_world.reaches_globals = true;
@@ -19028,14 +19038,12 @@ pub(crate) fn run_eval_in(
             .filter(|named_scope| named_scope.call_depth == 0)
             .map(|named_scope| named_scope.variable_map)
             .unwrap_or_default();
-        let (left_values, mut made_values) = split_left_values(
+        let (left_values, made_values) = split_left_values(
             &prepared_program.script_program,
             left_cells,
             left_scope,
             &nested_interpreter.given_slot_items,
         );
-        // Its `static` variables are new each time it runs.
-        made_values.retain(|(variable_name, _)| crate::value_rules::is_listed_name(variable_name));
         release_values(left_cells);
         let eval_value = match nested_interpreter.file_return_value.take() {
             Some(return_value) => return_value,
@@ -19318,6 +19326,11 @@ fn split_left_values(
     };
     for (slot_index, variable_name) in script_program.variable_names.list_own_names() {
         let left_value = left_cells[slot_index].take_value();
+        // Its `static` variables are new each time it runs: those that keep
+        // their values have a name no script can write.
+        if !crate::value_rules::is_listed_name(variable_name.as_bytes()) {
+            continue;
+        }
         if !matches!(left_value, ScriptValue::NoValue)
             || given_slots.binary_search(&slot_index).is_ok()
         {

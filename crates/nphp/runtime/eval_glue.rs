@@ -41,7 +41,7 @@ use crate::included_files::{
 use crate::named_arguments::check_required_arguments;
 use crate::scope_rules::add_listed_text;
 use crate::native_layout::{
-    ARRAY_TAG, CLOSURE_TAG, DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_CLOSURE_ADDRESS, EVAL_FIND_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_LIST_ADDRESS, EVAL_PARAMETER_ADDRESS, EVAL_PLACE_ADDRESS, EVAL_SPOT_ADDRESS, EVAL_STATE_ADDRESS, FALSE_TAG, FLOAT_TAG, GLOBAL_USE_ADDRESS, INTEGER_TAG, NULL_TAG, REFERENCE_TAG, RETURN_CELL_ADDRESS, TEXT_TAG, UNSET_TAG,
+    ARRAY_TAG, CLOSURE_TAG, DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_CLOSURE_ADDRESS, EVAL_FIND_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_LIST_ADDRESS, EVAL_PARAMETER_ADDRESS, EVAL_PLACE_ADDRESS, EVAL_SPOT_ADDRESS, EVAL_STATE_ADDRESS, FALSE_TAG, FLOAT_TAG, GLOBAL_USE_ADDRESS, INTEGER_TAG, LINKS_GLOBALS_USE, MAKES_REFERENCES_USE, NULL_TAG, REACHES_GLOBALS_USE, REFERENCE_TAG, RETURN_CELL_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
 use crate::number_cells::{NumberPair, call_number};
 use crate::number_functions::NumberCall;
@@ -1369,7 +1369,8 @@ fn find_eval_state() -> &'static EvalState {
                 shared_world: Rc::new(RefCell::new(SharedWorld::create_world(
                     constant_store,
                     IncludedStore::default(),
-                    [*(GLOBAL_USE_ADDRESS as *const u64) != 0; 2].into(),
+                    [REACHES_GLOBALS_USE, LINKS_GLOBALS_USE, MAKES_REFERENCES_USE]
+                        .map(|use_bit| *(GLOBAL_USE_ADDRESS as *const u64) & use_bit != 0),
                 ))),
                 found_name_items: RefCell::new(Vec::new()),
                 taken_handler_items: RefCell::new(Vec::new()),

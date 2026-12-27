@@ -56,6 +56,8 @@ FAR_LINE = "# far: the script nearest to its limit takes none from here on."
 # The script with the least room under its memory limit: what it takes
 # stands together, before what only others take.
 NEAREST_SCRIPT = "script-epic-12-include.php"
+# Parts with loops whose steps no whole script has.
+MEASURED_PARTS = (COMPARISON_FOLDER / "parts-epic-19/links-in-eval.php",)
 
 PTRACE_TRACEME = 0
 PTRACE_CONT = 7
@@ -166,12 +168,13 @@ def copy_scripts(script_folder):
     with few turns, then those whose output must be PHP's."""
     os.symlink(COMPARISON_FOLDER / "parts-epic-12-include", script_folder / "parts-epic-12-include")
     measured_items = []
-    for source_path in sorted(COMPARISON_FOLDER.glob("script-*.php")):
+    source_items = sorted(COMPARISON_FOLDER.glob("script-*.php"))
+    for source_path in [*source_items, *MEASURED_PARTS]:
         if source_path.name == "script-web.php":
             continue
         script_text = source_path.read_text()
         copy_path = script_folder / source_path.name
-        copy_path.write_text(re.sub(r"< 1000000;", f"< {TURN_COUNT};", script_text))
+        copy_path.write_text(re.sub(r"< 10{5,6};", f"< {TURN_COUNT};", script_text))
         measured_items.append(copy_path)
     return measured_items, sorted((COMPARISON_FOLDER / "same_output").glob("*.php"))
 

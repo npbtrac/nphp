@@ -43,13 +43,13 @@ use crate::native_layout::{
     FLOAT_TAG, FUNCTION_ENTRIES_START, FUNCTION_ENTRY_SIZE, FUNCTION_FILTER_SIZE, GIVEN_COUNT_SLOT,
     GLOBAL_BASE_FIELD, GLOBAL_TABLE_FIELD, GLOBAL_USE_FIELD, HANDLER_CALL_FIELD, HEAP_STATE_FIELD,
     HEAP_STATE_SIZE, HIDDEN_NAME_LENGTH, INCLUDE_COUNT_FIELD, INCLUDE_MARKS_FIELD,
-    INCLUDE_TABLE_FIELD, INCLUDE_TOP_FIELD, INTEGER_TAG, INTERNAL_PLACE_FLAG, MEMORY_LIMIT_FIELD,
-    MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS, NULL_TAG, NUMBER_CALL_FIELD, NUMBERS_RUNTIME_ADDRESS,
-    OUTPUT_LINK_FIELD, PENDING_FIELD, POWER_PATH_FIELD, RETURN_CELL_FIELD, ROOT_BUFFER_SIZE,
-    RUNTIME_ADDRESS, SEEDED_STATE_FIELD, SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD, STACK_MARGIN_SIZE,
-    STATIC_COUNT, STORE_TAG, STRICT_PLACE_FLAG, STRICT_SCOPE_USE, TEXT_HEADER_SIZE,
-    TEXT_LENGTH_OFFSET, TEXT_TAG, TIME_PENDING_FIELD, TRACE_TABLE_FIELD, TRUE_TAG,
-    TYPES_RUNTIME_ADDRESS, UNSET_TAG,
+    INCLUDE_TABLE_FIELD, INCLUDE_TOP_FIELD, INTEGER_TAG, INTERNAL_PLACE_FLAG, LINKS_GLOBALS_USE,
+    MAKES_REFERENCES_USE, MEMORY_LIMIT_FIELD, MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS, NULL_TAG,
+    NUMBER_CALL_FIELD, NUMBERS_RUNTIME_ADDRESS, OUTPUT_LINK_FIELD, PENDING_FIELD, POWER_PATH_FIELD,
+    REACHES_GLOBALS_USE, RETURN_CELL_FIELD, ROOT_BUFFER_SIZE, RUNTIME_ADDRESS, SEEDED_STATE_FIELD,
+    SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD, STACK_MARGIN_SIZE, STATIC_COUNT, STORE_TAG,
+    STRICT_PLACE_FLAG, STRICT_SCOPE_USE, TEXT_HEADER_SIZE, TEXT_LENGTH_OFFSET, TEXT_TAG,
+    TIME_PENDING_FIELD, TRACE_TABLE_FIELD, TRUE_TAG, TYPES_RUNTIME_ADDRESS, UNSET_TAG,
 };
 use crate::number_functions::BELOW_HALF_BITS;
 use crate::php_messages::{E_ALL, E_WARNING, SILENCE_MASK, ThrownClass};
@@ -6488,9 +6488,20 @@ impl NativeCompiler<'_> {
             assembler.emit_store_memory(GLOBAL_BASE_FIELD, RAX_REGISTER);
             assembler.emit_load_address(RAX_REGISTER, table_offset);
             assembler.emit_store_memory(GLOBAL_TABLE_FIELD, RAX_REGISTER);
-            if bytecode_program.reaches_globals {
-                assembler.emit_store_memory(GLOBAL_USE_FIELD, RAX_REGISTER);
-            }
+        }
+        let global_use = [
+            (bytecode_program.reaches_globals, REACHES_GLOBALS_USE),
+            (self.script_program.links_globals, LINKS_GLOBALS_USE),
+            (self.script_program.keeps_files, MAKES_REFERENCES_USE),
+        ]
+        .into_iter()
+        .filter(|&(is_so, _)| is_so)
+        .map(|(_, use_bit)| use_bit)
+        .sum::<u64>();
+        if self.script_program.uses_eval && global_use != 0 {
+            let assembler = &mut self.code_assembler;
+            assembler.emit_load_constant(RAX_REGISTER, global_use as i64);
+            assembler.emit_store_memory(GLOBAL_USE_FIELD, RAX_REGISTER);
         }
         // A function of an extension may call one by its name too.
         let calls_found = self.call_found_label.is_some()

@@ -489,3 +489,40 @@ fn view_walked(walked_cell: &ScriptValue) -> ValueView<'_> {
         walked_value => view_argument(walked_value),
     }
 }
+
+/// The whole number of a variable that may have a reference, in it or its
+/// own (`quick_shared.rs` has interpreter mode's).
+#[cfg(nphp_runtime)]
+#[inline(always)]
+pub(super) fn read_shared_number(slot_cells: &[ScriptValue], shared_slot: u32) -> Option<i64> {
+    match slot_cells.get(shared_slot as usize)? {
+        ScriptValue::SharedValue(shared_value) => shared_value.find_value().view_integer(),
+        ScriptValue::IntegerNumber(own_number) => Some(*own_number),
+        _ => None,
+    }
+}
+
+/// Puts a slot's whole number over the one such a variable has; `false`,
+/// with nothing done, for any other values.
+#[cfg(nphp_runtime)]
+#[inline(always)]
+pub(super) fn write_shared_number(
+    slot_cells: &mut [ScriptValue],
+    shared_slot: u32,
+    source_slot: u32,
+) -> bool {
+    let Some(&ScriptValue::IntegerNumber(new_number)) = slot_cells.get(source_slot as usize) else {
+        return false;
+    };
+    match slot_cells.get_mut(shared_slot as usize) {
+        Some(ScriptValue::SharedValue(shared_value)) => {
+            // Safety: nothing else looks at the reference's value meanwhile.
+            unsafe { &mut *shared_value.find_value_mut() }.replace_integer(new_number)
+        }
+        Some(ScriptValue::IntegerNumber(own_number)) => {
+            *own_number = new_number;
+            true
+        }
+        _ => false,
+    }
+}
