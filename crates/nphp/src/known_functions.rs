@@ -79,6 +79,9 @@ pub struct KnownFunctions {
     /// The name of each function, in small letters; none for one without a
     /// body, whose result nothing is known of.
     body_names: Vec<Option<Vec<u8>>>,
+    /// Which parameters of each function are `&$name`: the last answer
+    /// stands for every value past its parameters.
+    shared_places: Vec<Vec<bool>>,
     has_changed: bool,
     /// Whether nothing is known.
     is_unknown: bool,
@@ -106,6 +109,15 @@ impl KnownFunctions {
                     .push(function_index);
             }
             let function_body = script_function.function_body.as_ref();
+            known_functions
+                .shared_places
+                .push(function_body.map_or(Vec::new(), |function_body| {
+                    let parameter_items = function_body.parameter_items.iter();
+                    parameter_items
+                        .map(|function_parameter| function_parameter.is_reference)
+                        .chain([function_body.is_rest_reference])
+                        .collect()
+                }));
             known_functions
                 .body_names
                 .push(function_body.map(|_| lower_name));
@@ -237,6 +249,16 @@ impl KnownFunctions {
                         scope_use: ScopeUse::ExtractArray,
                         ..
                     } => self.open_scope(scope_function),
+                    // Its call was read before (`shared_arguments.rs`).
+                    ScriptExpression::ShareFound(found_argument) => {
+                        self.open_shared(scope_function, &found_argument.argument_value);
+                    }
+                    ScriptExpression::CallFunction { .. } | ScriptExpression::CallByName { .. } => {
+                        self.open_arguments(scope_function, script_expression, true);
+                    }
+                    ScriptExpression::NamedCall(named_call) => {
+                        self.open_arguments(scope_function, &named_call.call_expression, false);
+                    }
                     _ => {}
                 }
                 visit_expression_parts(script_expression, &mut |inner_part| {
@@ -260,6 +282,76 @@ impl KnownFunctions {
                     self.read_part(scope_function, inner_part);
                 });
             }
+        }
+    }
+
+    /// The variables a call gives to a parameter `&$name` may have any
+    /// value after it. `has_places`: each value is for the parameter at its
+    /// place.
+    fn open_arguments(
+        &mut self,
+        scope_function: Option<usize>,
+        call_expression: &ScriptExpression,
+        has_places: bool,
+    ) {
+        let (called_functions, argument_items) = match call_expression {
+            ScriptExpression::CallFunction {
+                function_index,
+                argument_items,
+                ..
+            } => match self.body_names.get(*function_index) {
+                Some(Some(body_name)) => (self.find_named(body_name), argument_items),
+                _ => return,
+            },
+            ScriptExpression::CallByName {
+                name_value,
+                argument_items,
+                ..
+            } => (
+                self.find_functions(scope_function, name_value, MAX_VALUE_DEPTH),
+                argument_items,
+            ),
+            _ => return,
+        };
+        let takes_reference = |shared_places: &Vec<bool>, argument_index: usize| {
+            let shared_place = shared_places.get(argument_index);
+            !has_places && shared_places.contains(&true)
+                || shared_place.or(shared_places.last()) == Some(&true)
+        };
+        for (argument_index, argument_value) in argument_items.iter().enumerate() {
+            let is_shared = if called_functions.is_any {
+                self.shared_places
+                    .iter()
+                    .any(|shared_places| takes_reference(shared_places, argument_index))
+            } else {
+                called_functions.function_items.iter().any(|&called_index| {
+                    takes_reference(&self.shared_places[called_index], argument_index)
+                })
+            };
+            if is_shared {
+                self.open_shared(scope_function, argument_value);
+            }
+        }
+    }
+
+    /// The variable a value is, or is an element of, may have any value.
+    fn open_shared(&mut self, scope_function: Option<usize>, mut shared_value: &ScriptExpression) {
+        while let ScriptExpression::ReadOffset {
+            container_value, ..
+        } = shared_value
+        {
+            shared_value = container_value;
+        }
+        match shared_value {
+            ScriptExpression::VariableRead { variable_slot, .. } => {
+                self.open_variable(scope_function, *variable_slot);
+            }
+            ScriptExpression::VariableByName { name_value, .. } => {
+                if let Some(named_holder) = find_named_holder(scope_function, name_value) {
+                    self.add_functions(named_holder, &CalledFunctions::ANY_FUNCTION);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -562,6 +654,25 @@ $found = 5; $name = 'found'; {any_write}
                 "{any_write}"
             );
         }
+    }
+
+    #[test]
+    fn follow_given_variables() {
+        assert_eq!(
+            list_possible(
+                b"<?php
+function set_word($word) { return $word; }
+function change_word($size, &$word) { $word = 'set_word'; }
+function change_every(&...$word_items) { }
+$placed = 5; $named = 5; $found = 5; $gathered = 5; $kept = 5; $by_name = 'change_word';
+change_word($kept, $placed); change_word(word: $named, size: 1);
+$by_name(1, $found); change_every(1, 2, $gathered);
+$listed = [[fn($size) => $size]]; change_word(1, $listed[0][0]);
+",
+                &["placed", "named", "found", "gathered", "listed", "kept"],
+            ),
+            [true, true, true, true, true, false]
+        );
     }
 
     #[test]
