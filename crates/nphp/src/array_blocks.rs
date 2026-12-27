@@ -3937,6 +3937,8 @@ impl ArrayValue {
                 item_address.write(ItemValue::NULL_VALUE);
                 *array_view.find_keys() = key_number as u64;
                 *array_view.find_hashes() = key_hash;
+                // The key taken out last may go to that very place.
+                forget_last_miss();
                 *array_view.find_index().add((key_hash & 7) as usize) = 1;
                 // Its only key is this whole number.
                 (*array_header).key_marks = NUMBER_KEYS_MARK;
@@ -4045,6 +4047,7 @@ impl ArrayValue {
                     (*array_header).element_count = 0;
                     (*array_header).used_count = 0;
                     (*array_header).pointer_place = 0;
+                    forget_last_miss();
                     (array_view.find_index() as *mut u64).write_unaligned(0);
                     drop(array_view.find_items().replace(ItemValue::NO_VALUE));
                 }

@@ -1865,7 +1865,8 @@ choosing and the words `and`, `or` and `xor`,
 every cast of every kind of value, `isset`, `empty` and `unset` (story 6:
 `casts.php` and `variable_checks.php`), the other statements (story 7:
 `statements.php` and `jumps.php`), arrays (epic 18, story 2:
-`array_values.php` and `array_loops.php`; story 3: `array_compare.php`,
+`array_values.php`, `array_loops.php` and `array_missed_keys.php`;
+story 3: `array_compare.php`,
 `array_copies.php`, under a memory limit no needless copy fits in,
 `changed_copies.php` for the copies written over the array a variable
 holds, `nan_arrays.php` for arrays with `NAN` in them,
