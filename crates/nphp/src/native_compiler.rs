@@ -1711,6 +1711,9 @@ struct RuntimeLabels {
 struct ErrorStub {
     stub_label: CodeLabel,
     stub_kind: StubKind,
+    /// Whether the code that goes here runs once
+    /// (`NativeCompiler::repeated_items`): less code, with a call.
+    is_short: bool,
 }
 
 enum StubKind {
@@ -14034,6 +14037,7 @@ impl NativeCompiler<'_> {
         self.error_stub_items.push(ErrorStub {
             stub_label,
             stub_kind,
+            is_short: !self.is_repeated(),
         });
         stub_label
     }
@@ -14042,6 +14046,8 @@ impl NativeCompiler<'_> {
     /// of the code that runs.
     fn emit_error_stubs(&mut self) {
         let stop_label = self.find_label(self.runtime_labels.report_stop);
+        let mut notices_item = None;
+        let mut release_item = None;
         for error_stub in std::mem::take(&mut self.error_stub_items) {
             let assembler = &mut self.code_assembler;
             assembler.place_label(error_stub.stub_label);
@@ -14103,20 +14109,13 @@ impl NativeCompiler<'_> {
                     place_offset,
                     return_label,
                 } => {
-                    // Twice 8 bytes: the stack stays aligned for the call.
-                    assembler.emit_push(RAX_REGISTER);
-                    assembler.emit_push(RDX_REGISTER);
+                    // There are many of these, which seldom run: they
+                    // share what they do.
+                    let notices_label =
+                        *notices_item.get_or_insert_with(|| assembler.create_label());
                     assembler.emit_load_address(RDI_REGISTER, place_offset);
-                    assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RBP_REGISTER);
-                    assembler.emit_call_address(NPHP_PRINT_NOTICES_ADDRESS);
-                    let stopped_label = assembler.create_label();
-                    assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
-                    assembler.emit_jump_if(NOT_EQUAL_CONDITION, stopped_label);
-                    assembler.emit_pop(RDX_REGISTER);
-                    assembler.emit_pop(RAX_REGISTER);
+                    assembler.emit_call(notices_label);
                     assembler.emit_jump(return_label);
-                    assembler.place_label(stopped_label);
-                    emit_placed_stop(assembler, place_offset, stop_label);
                 }
                 StubKind::PrintWarning {
                     message_offset,
@@ -14177,6 +14176,14 @@ impl NativeCompiler<'_> {
                         RDI_REGISTER
                     };
                     debug_assert!(![first_register, second_register].contains(&text_register));
+                    if error_stub.is_short && text_register == RDI_REGISTER {
+                        let release_label =
+                            *release_item.get_or_insert_with(|| assembler.create_label());
+                        assembler.emit_load_effective(RDI_REGISTER, cell_field);
+                        assembler.emit_call(release_label);
+                        assembler.emit_jump(return_label);
+                        continue;
+                    }
                     assembler.emit_load_memory(text_register, cell_field);
                     assembler.emit_compare_byte(cell_field + CELL_TAG_OFFSET, TEXT_TAG);
                     assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
@@ -14213,24 +14220,98 @@ impl NativeCompiler<'_> {
                     assembler.emit_bytes(&[0x83, 0x38 | text_register, 0xFF]); // cmp dword [text_register], -1
                     assembler.emit_jump_if(EQUAL_CONDITION, emptied_label);
                     assembler.place_label(counted_label);
-                    // Two (one may be twice), to keep the stack aligned
-                    // for the call.
-                    assembler.emit_push(first_register);
-                    assembler.emit_push(second_register);
-                    assembler.emit_load_effective(RDI_REGISTER, cell_field);
-                    assembler.emit_call_address(NPHP_RELEASE_CELL_ADDRESS);
-                    assembler.emit_pop(second_register);
-                    assembler.emit_pop(first_register);
-                    if first_register == RAX_REGISTER {
-                        // A float's bits may be in xmm0 too, for the next
-                        // instruction (`held_float`).
-                        assembler.emit_float_from_bits(0, RAX_REGISTER);
-                    }
-                    assembler.emit_jump(return_label);
+                    emit_cell_release(
+                        assembler,
+                        cell_field,
+                        (first_register, second_register),
+                        return_label,
+                    );
                 }
             }
         }
+        if let Some(notices_label) = notices_item {
+            emit_notice_routine(&mut self.code_assembler, notices_label, stop_label);
+        }
+        if let Some(release_label) = release_item {
+            emit_release_routine(&mut self.code_assembler, release_label);
+        }
     }
+}
+
+/// The warnings that wait, printed at the place whose record is at rdi: a
+/// routine the stubs call ([`StubKind::PrintNotices`]), which keeps rax
+/// and rdx.
+fn emit_notice_routine(
+    assembler: &mut CodeAssembler,
+    notices_label: CodeLabel,
+    stop_label: CodeLabel,
+) {
+    assembler.place_label(notices_label);
+    assembler.emit_push(RAX_REGISTER);
+    assembler.emit_push(RDX_REGISTER);
+    assembler.emit_push(RDI_REGISTER);
+    assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RBP_REGISTER);
+    assembler.emit_call_address(NPHP_PRINT_NOTICES_ADDRESS);
+    let stopped_label = assembler.create_label();
+    assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+    assembler.emit_jump_if(NOT_EQUAL_CONDITION, stopped_label);
+    assembler.emit_pop(RDI_REGISTER);
+    assembler.emit_pop(RDX_REGISTER);
+    assembler.emit_pop(RAX_REGISTER);
+    assembler.emit_return();
+    // An error handler ended the script: rax has its message's length.
+    // Two of the four values pushed stay, so the stack is aligned as it was.
+    assembler.place_label(stopped_label);
+    assembler.emit_pop(RDX_REGISTER);
+    assembler.emit_pop(RCX_REGISTER);
+    assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RAX_REGISTER);
+    assembler.emit_load_memory(RDI_REGISTER, MESSAGE_FIELD);
+    assembler.emit_load_extended_constant(0, 0);
+    assembler.emit_register_operation(MOV_OPCODE, RCX_REGISTER, RBP_REGISTER);
+    assembler.emit_jump(stop_label);
+}
+
+/// Lets go of what the slot at rdi holds: a routine the stubs of code that
+/// runs once call ([`StubKind::ReleaseString`]). It keeps every register a
+/// value to store may be in.
+fn emit_release_routine(assembler: &mut CodeAssembler, release_label: CodeLabel) {
+    const KEPT_REGISTERS: [RegisterCode; 4] =
+        [RAX_REGISTER, RCX_REGISTER, RDX_REGISTER, RSI_REGISTER];
+    assembler.place_label(release_label);
+    for kept_register in KEPT_REGISTERS {
+        assembler.emit_push(kept_register);
+    }
+    assembler.emit_call_address(NPHP_RELEASE_CELL_ADDRESS);
+    for kept_register in KEPT_REGISTERS.into_iter().rev() {
+        assembler.emit_pop(kept_register);
+    }
+    // A float's bits may be in xmm0 too, for the next instruction
+    // (`held_float`).
+    assembler.emit_float_from_bits(0, RAX_REGISTER);
+    assembler.emit_return();
+}
+
+/// Lets go of what a slot holds, keeping two registers, then goes to
+/// `return_label`.
+fn emit_cell_release(
+    assembler: &mut CodeAssembler,
+    cell_field: u32,
+    (first_register, second_register): (RegisterCode, RegisterCode),
+    return_label: CodeLabel,
+) {
+    // Two (one may be twice), to keep the stack aligned for the call.
+    assembler.emit_push(first_register);
+    assembler.emit_push(second_register);
+    assembler.emit_load_effective(RDI_REGISTER, cell_field);
+    assembler.emit_call_address(NPHP_RELEASE_CELL_ADDRESS);
+    assembler.emit_pop(second_register);
+    assembler.emit_pop(first_register);
+    if first_register == RAX_REGISTER {
+        // A float's bits may be in xmm0 too, for the next instruction
+        // (`held_float`).
+        assembler.emit_float_from_bits(0, RAX_REGISTER);
+    }
+    assembler.emit_jump(return_label);
 }
 
 /// An error a routine of the runtime wrote (rax: its message's length),

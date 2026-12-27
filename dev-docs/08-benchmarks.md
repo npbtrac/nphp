@@ -3410,9 +3410,10 @@ compiled, and `eval` with none of it 13% slower interpreted:
   `found-references.php` took twice the time. They do now.
 - **Code that runs once is short.** With the look for a reference in each
   read and write, the 50 files of `script-epic-12-include.php` took 852 KB
-  of machine code (520 KB before), and the program 10.3% of PHP's memory on
-  GitHub's machine, over its limit. Outside loops and functions these steps,
-  and the arithmetic on what they read, now only call their routine: 704 KB.
+  of machine code (520 KB before), and the program over 10% of PHP's memory
+  on GitHub's machines, its limit. Outside loops and functions these steps,
+  the arithmetic on what they read and the release of an old value now only
+  call a routine, and all warnings of a program share one: 520 KB again.
 - **The step that adds an instruction is there once** in the part of a
   compiled program that reads `eval` code: 37 KB less of it, in the same
   time.
