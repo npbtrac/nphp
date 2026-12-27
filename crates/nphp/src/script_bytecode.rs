@@ -5870,6 +5870,19 @@ fn is_shared_read(script_expression: &ScriptExpression) -> bool {
         if matches!(**name_value, ScriptExpression::SharedName { .. }))
 }
 
+/// Whether it is a variable alone, used with `&` or not, or one that
+/// `global` or `static` links: PHP reads it in the step that uses it.
+fn is_variable_alone(script_expression: &ScriptExpression) -> bool {
+    match script_expression {
+        ScriptExpression::VariableRead { .. } => true,
+        ScriptExpression::VariableByName { name_value, .. } => matches!(
+            **name_value,
+            ScriptExpression::SharedName { .. } | ScriptExpression::LinkedName { .. }
+        ),
+        _ => false,
+    }
+}
+
 /// The slot of a variable read, used with `&` or not.
 fn find_taken_slot(taken_variable: &ScriptExpression) -> Option<u32> {
     match taken_variable {
@@ -5987,6 +6000,37 @@ fn has_own_steps(script_expression: &ScriptExpression) -> bool {
         script_expression,
         ScriptExpression::ConstantValue(_) | ScriptExpression::VariableRead { .. }
     ) && !is_shared_read(script_expression)
+}
+
+/// Whether a side is a variable used with `&`, compared with what may be an
+/// array or `null`, so that it may well be an array.
+fn may_compare_array(left_value: &ScriptExpression, right_value: &ScriptExpression) -> bool {
+    [(left_value, right_value), (right_value, left_value)]
+        .into_iter()
+        .any(|(side_value, other_value)| {
+            is_shared_read(side_value)
+                && matches!(
+                    other_value,
+                    ScriptExpression::ArrayLiteral { .. }
+                        | ScriptExpression::ConstantValue(
+                            ScriptConstant::NullValue | ScriptConstant::ArrayItems(_)
+                        )
+                        | ScriptExpression::VariableRead { .. }
+                        | ScriptExpression::VariableByName { .. }
+                )
+        })
+}
+
+/// Whether the value may be an array or a string, but for the array `+`
+/// makes of two.
+fn may_hold_block(script_expression: &ScriptExpression) -> bool {
+    script_expression.find_fixed_kind().is_none()
+        && !matches!(
+            script_expression,
+            ScriptExpression::ArithmeticValue { .. }
+                | ScriptExpression::CompareValues { .. }
+                | ScriptExpression::RandomNumber { .. }
+        )
 }
 
 /// Whether working out `script_expression` may change a variable: an
@@ -10149,6 +10193,10 @@ impl BlockCompiler {
             return;
         };
         let (settled_slot, source_operand) = self.waiting_name_items.swap_remove(waiting_index);
+        self.settle_late_reads(&[Some(CompiledValue {
+            value_operand: source_operand,
+            read_line: 0,
+        })]);
         self.emit_instruction(
             CodeInstruction::CastValue {
                 cast_kind: CastKind::JoinedPart,
@@ -10450,8 +10498,21 @@ impl BlockCompiler {
             ScriptExpression::CheckPresent { checked_items } => {
                 let mut missing_jumps = Vec::new();
                 for checked_value in checked_items {
+                    let read_count = self.count_named_reads();
                     let checked_operand = self.compile_checked(checked_value);
-                    missing_jumps.extend(self.emit_missing_jump(checked_operand));
+                    match self.release_held_value(read_count, checked_operand, true) {
+                        Some(condition_operand) => {
+                            missing_jumps.push(self.emit_instruction(
+                                CodeInstruction::JumpIfValue {
+                                    condition_operand,
+                                    jump_when: false,
+                                    target_index: 0,
+                                },
+                                InstructionPlace::default(),
+                            ));
+                        }
+                        None => missing_jumps.extend(self.emit_missing_jump(checked_operand)),
+                    }
                 }
                 self.finish_check(missing_jumps, !jump_when)
             }
@@ -10462,7 +10523,11 @@ impl BlockCompiler {
                 else {
                     return self.compile_branch(checked_value, !jump_when);
                 };
+                let read_count = self.count_named_reads();
                 let checked_operand = self.compile_checked(checked_value);
+                let checked_operand = self
+                    .release_held_value(read_count, checked_operand, false)
+                    .unwrap_or(checked_operand);
                 // A variable may have no value; what is read has one.
                 let mut empty_jumps = Vec::new();
                 if let ScriptExpression::VariableRead { variable_slot, .. } = &**checked_value
@@ -10486,6 +10551,20 @@ impl BlockCompiler {
                 right_value,
                 line_number,
             } if !is_constant_expression(condition_value) => {
+                if self.named_read_slots.is_some() && may_compare_array(left_value, right_value) {
+                    let read_count = self.count_named_reads();
+                    let condition_slot = self.allocate_temporary();
+                    self.compile_into(condition_value, condition_slot);
+                    self.release_named_reads(read_count, None);
+                    return vec![self.emit_instruction(
+                        CodeInstruction::JumpIfValue {
+                            condition_operand: ValueOperand::SlotValue(condition_slot),
+                            jump_when,
+                            target_index: 0,
+                        },
+                        InstructionPlace::default(),
+                    )];
+                }
                 let (left_compiled, right_compiled) =
                     self.compile_sides(left_value, right_value, *line_number);
                 vec![self.emit_compare_jump(
@@ -10522,8 +10601,12 @@ impl BlockCompiler {
             _ => {
                 let start_index = self.instruction_items.len();
                 let temporary_start = self.slot_count;
+                let read_count = self.count_named_reads();
                 let compiled_value = self.compile_condition(condition_value);
                 let condition_operand = compiled_value.value_operand;
+                if let ScriptExpression::ReadOffset { .. } = condition_value {
+                    self.release_named_reads(read_count, None);
+                }
                 // A comparison into a temporary value just made, then the
                 // jump on it (a call whose body gives a comparison): one
                 // jump on the comparison, when no jump made here goes past
@@ -11093,8 +11176,51 @@ impl BlockCompiler {
         }
     }
 
+    /// How many values were read by name in the statement so far.
+    fn count_named_reads(&self) -> usize {
+        self.named_read_slots.as_ref().map_or(0, Vec::len)
+    }
+
+    /// Lets go of what a condition read by name, before its jump: the
+    /// statements after it may write an array it looked at. When that is
+    /// `checked_operand` itself, gives whether it has a value
+    /// (`tests_present`), or counts as true.
+    fn release_held_value(
+        &mut self,
+        read_count: usize,
+        checked_operand: ValueOperand,
+        tests_present: bool,
+    ) -> Option<ValueOperand> {
+        let read_slots = self.named_read_slots.as_ref()?;
+        let is_held = matches!(checked_operand, ValueOperand::SlotValue(checked_slot)
+            if read_slots[read_count..].contains(&checked_slot));
+        let condition_operand = if is_held {
+            let condition_slot = self.allocate_temporary();
+            let look_instruction = if tests_present {
+                CodeInstruction::CompareValues {
+                    comparison_operator: ComparisonOperator::NotIdentical,
+                    target_slot: condition_slot,
+                    left_operand: checked_operand,
+                    right_operand: self.add_constant(ScriptConstant::NullValue),
+                }
+            } else {
+                CodeInstruction::CastValue {
+                    cast_kind: CastKind::BooleanValue,
+                    target_slot: condition_slot,
+                    source_operand: checked_operand,
+                }
+            };
+            self.emit_instruction(look_instruction, InstructionPlace::default());
+            Some(ValueOperand::SlotValue(condition_slot))
+        } else {
+            None
+        };
+        self.release_named_reads(read_count, None);
+        condition_operand
+    }
+
     fn compile_statement(&mut self, script_statement: &ScriptStatement) {
-        let read_count = self.named_read_slots.as_ref().map_or(0, Vec::len);
+        let read_count = self.count_named_reads();
         self.compile_plain_statement(script_statement);
         debug_assert!(self.late_read_items.is_empty(), "a read nothing waits for");
         self.release_named_reads(read_count, None);
@@ -13243,23 +13369,31 @@ impl BlockCompiler {
         case_items: &[SwitchCase],
         line_number: u32,
     ) {
-        let mut subject_compiled = self.compile_value(subject_value);
+        let subject_compiled = self.compile_waiting_value(subject_value);
         let mut branch_start = self.enter_branch();
-        let mut case_jumps = Vec::with_capacity(case_items.len());
-        for switch_case in case_items {
-            case_jumps.push(match &switch_case.case_value {
-                Some(case_value) => {
-                    self.read_subject_again(subject_value, case_value, &mut subject_compiled);
-                    self.compile_case(
-                        ComparisonOperator::IsEqual,
-                        (subject_compiled, line_number),
-                        (case_value, switch_case.line_number),
-                    )
-                }
+        let compared_items: Vec<(&ScriptExpression, u32)> = case_items
+            .iter()
+            .filter_map(|switch_case| {
+                let case_value = switch_case.case_value.as_ref()?;
+                Some((case_value, switch_case.line_number))
+            })
+            .collect();
+        let mut compared_jumps = self
+            .compile_cases(
+                ComparisonOperator::IsEqual,
+                (subject_value, subject_compiled, line_number),
+                (&compared_items, false),
+            )
+            .into_iter();
+        let case_jumps: Vec<Vec<usize>> = case_items
+            .iter()
+            .map(|switch_case| match switch_case.case_value {
+                Some(_) => compared_jumps.next().unwrap_or_default(),
                 None => Vec::new(),
-            });
-        }
+            })
+            .collect();
         self.leave_branch(&mut branch_start);
+        self.drop_late_read(subject_compiled);
         let other_jump = self.emit_jump();
         self.level_items.push(LevelJumps::default());
         let mut default_index = None;
@@ -13283,20 +13417,101 @@ impl BlockCompiler {
         self.land_jumps(leave_jumps);
     }
 
-    /// The subject of a `switch` or a `match` that is a variable used with
-    /// `&` is read again once `case_value`, which may change it, is worked
-    /// out; the values after it are compared with what was read then.
-    fn read_subject_again(
+    /// The jumps of each case of a `switch` or a `match`
+    /// ([`Self::compile_case`]). A subject that is a variable used with `&`
+    /// is read before the first comparison, and again for a case that may
+    /// change it: the ones after are compared with what was read then. One
+    /// with no value warns for each case, unless PHP reads it once: then
+    /// the cases are there again, each with its own read.
+    fn compile_cases(
         &mut self,
-        subject_value: &ScriptExpression,
-        case_value: &ScriptExpression,
-        subject_compiled: &mut CompiledValue,
-    ) {
-        if is_changing_variables(case_value)
-            && let Some(late_compiled) = self.compile_late(subject_value, false)
+        comparison_operator: ComparisonOperator,
+        (subject_value, subject_compiled, subject_line): (&ScriptExpression, CompiledValue, u32),
+        (compared_items, is_read_once): (&[(&ScriptExpression, u32)], bool),
+    ) -> Vec<Vec<usize>> {
+        let [first_item, later_items @ ..] = compared_items else {
+            return Vec::new();
+        };
+        let subject_item = (subject_value, subject_compiled, subject_line);
+        let mut case_jumps = vec![self.compile_subject_case(
+            comparison_operator,
+            subject_item,
+            *first_item,
+            [false, is_read_once],
+        )];
+        let warns_again = !is_read_once && is_shared_read(subject_value) && !later_items.is_empty();
+        let is_written = later_items
+            .iter()
+            .all(|(case_value, _)| matches!(case_value, ScriptExpression::ConstantValue(_)));
+        let mut missing_jumps = Vec::new();
+        let mut end_jump = None;
+        if warns_again
+            && is_written
+            && let ValueOperand::SlotValue(checked_slot) = subject_compiled.value_operand
         {
-            *subject_compiled = late_compiled;
+            let present_jump = self.emit_instruction(
+                CodeInstruction::JumpIfPresent {
+                    checked_slot,
+                    jump_when: true,
+                    target_index: 0,
+                },
+                InstructionPlace::default(),
+            );
+            for later_item in later_items {
+                missing_jumps.push(self.compile_subject_case(
+                    comparison_operator,
+                    subject_item,
+                    *later_item,
+                    [true, false],
+                ));
+            }
+            end_jump = Some(self.emit_jump());
+            self.patch_jump_here(present_jump);
         }
+        let mut missing_jumps = missing_jumps.into_iter();
+        for later_item in later_items {
+            let mut jump_items = self.compile_subject_case(
+                comparison_operator,
+                subject_item,
+                *later_item,
+                [warns_again && !is_written, is_read_once],
+            );
+            jump_items.extend(missing_jumps.next().unwrap_or_default());
+            case_jumps.push(jump_items);
+        }
+        if let Some(end_jump) = end_jump {
+            self.patch_jump_here(end_jump);
+        }
+        case_jumps
+    }
+
+    /// One of [`Self::compile_cases`], which reads the subject again when
+    /// `reads_again`, or when the case may change it.
+    fn compile_subject_case(
+        &mut self,
+        comparison_operator: ComparisonOperator,
+        (subject_value, subject_compiled, subject_line): (&ScriptExpression, CompiledValue, u32),
+        (case_value, case_line): (&ScriptExpression, u32),
+        [reads_again, is_read_once]: [bool; 2],
+    ) -> Vec<usize> {
+        if (reads_again || is_changing_variables(case_value))
+            && let ValueOperand::SlotValue(subject_slot) = subject_compiled.value_operand
+        {
+            self.read_late_again(subject_value, subject_slot);
+        }
+        // It is read where the case is.
+        if !is_read_once {
+            for (late_slot, _, read_place) in &mut self.late_read_items {
+                if subject_compiled.value_operand == ValueOperand::SlotValue(*late_slot) {
+                    read_place.instruction_line = case_line;
+                }
+            }
+        }
+        self.compile_case(
+            comparison_operator,
+            (subject_compiled, subject_line),
+            (case_value, case_line),
+        )
     }
 
     /// The jumps taken when `case_value` is equal to the subject of a
@@ -13323,8 +13538,8 @@ impl BlockCompiler {
             }
             return jump_items;
         }
-        let case_compiled = self.compile_value(case_value);
-        self.settle_late_reads(&[Some(subject_compiled)]);
+        let case_compiled = self.compile_waiting_value(case_value);
+        self.settle_late_reads(&[Some(subject_compiled), Some(case_compiled)]);
         self.emit_case_jump(
             comparison_operator,
             subject_compiled,
@@ -13380,7 +13595,7 @@ impl BlockCompiler {
         arm_items: &[MatchArm],
         target_slot: Option<u32>,
     ) {
-        let mut subject_compiled = self.compile_value(subject_value);
+        let mut subject_compiled = self.compile_waiting_value(subject_value);
         let condition_count: usize = arm_items
             .iter()
             .map(|match_arm| match_arm.condition_items.len())
@@ -13408,28 +13623,39 @@ impl BlockCompiler {
             subject_compiled = self.copy_read_value(subject_compiled, subject_compiled.read_line);
         }
         let mut branch_start = self.enter_branch();
-        let mut arm_jumps = Vec::with_capacity(arm_items.len());
-        let mut stop_line = subject_line;
-        for match_arm in arm_items {
-            let mut jump_items = Vec::new();
-            for (condition_value, condition_line) in &match_arm.condition_items {
-                self.read_subject_again(subject_value, condition_value, &mut subject_compiled);
-                jump_items.extend(self.compile_case(
-                    ComparisonOperator::IsIdentical,
-                    (subject_compiled, subject_line),
-                    (condition_value, *condition_line),
-                ));
-                if !is_read_once {
-                    stop_line = *condition_line;
-                }
-            }
-            arm_jumps.push(jump_items);
-        }
+        let compared_items: Vec<(&ScriptExpression, u32)> = arm_items
+            .iter()
+            .flat_map(|match_arm| &match_arm.condition_items)
+            .map(|(condition_value, condition_line)| (condition_value, *condition_line))
+            .collect();
+        let stop_line = match compared_items.last() {
+            Some(&(_, condition_line)) if !is_read_once => condition_line,
+            _ => subject_line,
+        };
+        let mut compared_jumps = self
+            .compile_cases(
+                ComparisonOperator::IsIdentical,
+                (subject_value, subject_compiled, subject_line),
+                (&compared_items, is_read_once),
+            )
+            .into_iter();
+        let mut arm_jumps: Vec<Vec<usize>> = arm_items
+            .iter()
+            .map(|match_arm| {
+                let condition_count = match_arm.condition_items.len();
+                compared_jumps
+                    .by_ref()
+                    .take(condition_count)
+                    .flatten()
+                    .collect()
+            })
+            .collect();
         self.leave_branch(&mut branch_start);
         let has_default = arm_items
             .iter()
             .any(|match_arm| match_arm.condition_items.is_empty());
         if has_default {
+            self.drop_late_read(subject_compiled);
             let default_jump = self.emit_jump();
             for (match_arm, jump_items) in arm_items.iter().zip(&mut arm_jumps) {
                 if match_arm.condition_items.is_empty() {
@@ -13437,6 +13663,7 @@ impl BlockCompiler {
                 }
             }
         } else {
+            self.settle_late_reads(&[Some(subject_compiled)]);
             self.emit_instruction(
                 CodeInstruction::StopUnmatched {
                     subject_operand: subject_compiled.value_operand,
@@ -13453,7 +13680,7 @@ impl BlockCompiler {
                 Some(target_slot) => self.compile_into(&match_arm.arm_value, target_slot),
                 // A variable alone is read, where one that is a statement
                 // isn't.
-                None if matches!(match_arm.arm_value, ScriptExpression::VariableRead { .. }) => {
+                None if is_variable_alone(&match_arm.arm_value) => {
                     let unused_slot = self.allocate_temporary();
                     self.compile_into(&match_arm.arm_value, unused_slot);
                 }
@@ -13619,7 +13846,17 @@ impl BlockCompiler {
                 assigned_value,
                 line_number,
             } => {
-                self.compile_write_by_name(name_value, assigned_value, *line_number);
+                let written_operand =
+                    self.compile_write_by_name(name_value, assigned_value, *line_number);
+                // The variable alone holds it from here on.
+                if may_hold_block(assigned_value)
+                    && let Some(read_slots) = &mut self.named_read_slots
+                    && let ValueOperand::SlotValue(written_slot) = written_operand
+                    && written_slot >= self.variable_count
+                    && !read_slots.contains(&written_slot)
+                {
+                    read_slots.push(written_slot);
+                }
             }
             ScriptExpression::StepVariable {
                 assign_target,
@@ -13919,7 +14156,7 @@ impl BlockCompiler {
                 line_number,
             } => {
                 let name_operand = self.compile_steady_name(name_value, None);
-                let value_slot = self.emit_read_by_name(name_operand, *line_number);
+                let value_slot = self.emit_read_by_name(name_operand, false, *line_number);
                 self.emit_instruction(
                     CodeInstruction::StepInto {
                         target_slot,
@@ -14343,12 +14580,10 @@ impl BlockCompiler {
                 let reads_first_late = late_number.is_some_and(reads_values_late)
                     && matches!(
                         &argument_items[..],
-                        [ScriptExpression::VariableRead { .. }, second_value]
-                            if !matches!(
-                                second_value,
-                                ScriptExpression::VariableRead { .. }
-                                    | ScriptExpression::ConstantValue(_)
-                            )
+                        [first_value, second_value]
+                            if is_variable_alone(first_value)
+                                && !is_variable_alone(second_value)
+                                && !matches!(second_value, ScriptExpression::ConstantValue(_))
                     );
                 if reads_first_late {
                     self.compile_into(&argument_items[1], argument_slot + 1);
@@ -15432,6 +15667,24 @@ impl BlockCompiler {
             self.patch_jump_here(present_jump);
             self.mark_slot_set(*variable_slot as u32);
         }
+        if scope_use == ScopeUse::ExtractArray
+            && let Some(ScriptExpression::VariableByName { name_value, .. }) =
+                argument_items.first()
+            && let ScriptExpression::SharedName {
+                variable_slot,
+                is_global: false,
+            } = **name_value
+        {
+            let assign_target = AssignTarget::NamedVariable {
+                name_value: Box::new(ScriptExpression::SharedName {
+                    variable_slot,
+                    is_global: false,
+                }),
+                line_number,
+            };
+            let null_value = ScriptExpression::ConstantValue(ScriptConstant::NullValue);
+            self.compile_fill(&assign_target, &null_value, line_number, None);
+        }
         let argument_slot = self.slot_count;
         for _ in argument_items {
             self.allocate_temporary();
@@ -15975,7 +16228,9 @@ impl BlockCompiler {
             };
             waiting_items.push(part_compiled);
             self.keeps_known_arrays = was_keeping;
-            if is_variable || matches!(part_value, ScriptExpression::ReadOffset { .. }) {
+            if is_variable_alone(part_value)
+                || matches!(part_value, ScriptExpression::ReadOffset { .. })
+            {
                 unsettled_items.push((waiting_items.len() - 1, template_part.line_number));
             }
             last_line = Some(template_part.line_number);
@@ -17011,7 +17266,7 @@ impl BlockCompiler {
             }
             AssignTarget::NamedVariable { name_value, .. } => {
                 let name_operand = self.compile_steady_name(name_value, None);
-                let value_slot = self.emit_read_by_name(name_operand, line_number);
+                let value_slot = self.emit_read_by_name(name_operand, false, line_number);
                 self.emit_instruction(
                     CodeInstruction::StepSlot {
                         variable_slot: value_slot,
@@ -17084,8 +17339,38 @@ impl BlockCompiler {
                     0 => line_number,
                     name_line => name_line,
                 };
-                let value_slot = self.emit_read_by_name(name_operand, read_line);
+                // PHP adds to the array the variable holds, and to no copy.
+                let is_shared = matches!(&**name_value, ScriptExpression::SharedName { .. });
+                let is_taken = is_shared
+                    && combine_operator
+                        == CombineOperator::ComputeNumber(ArithmeticOperator::AddOperator)
+                    && (matches!(
+                        right_value,
+                        ScriptExpression::ArrayLiteral { .. }
+                            | ScriptExpression::ConstantValue(ScriptConstant::ArrayItems(_))
+                    ) || may_hold_block(right_value));
+                let value_slot = self.emit_read_by_name(name_operand, is_taken, read_line);
                 self.settle_late_reads(&[Some(right_compiled)]);
+                // Of an array and itself, PHP makes one string.
+                if is_shared
+                    && combine_operator == CombineOperator::JoinText
+                    && find_taken_slot(right_value).is_some()
+                    && find_taken_slot(right_value) == find_shared_slot(assign_target)
+                {
+                    let mut joined_compiled = CompiledValue {
+                        value_operand: ValueOperand::SlotValue(value_slot),
+                        read_line: 0,
+                    };
+                    self.settle_joined_part(&mut joined_compiled, line_number);
+                    right_compiled = joined_compiled;
+                    self.emit_instruction(
+                        CodeInstruction::CopyValue {
+                            target_slot: value_slot,
+                            source_operand: joined_compiled.value_operand,
+                        },
+                        InstructionPlace::default(),
+                    );
+                }
                 (value_slot, right_compiled, name_operand)
             }
             AssignTarget::TextOffset { .. } => {
@@ -17292,7 +17577,7 @@ impl BlockCompiler {
     ) -> ValueOperand {
         let name_compiled = match name_compiled {
             Some(name_compiled) => name_compiled,
-            None => self.compile_value(name_value),
+            None => self.compile_waiting_value(name_value),
         };
         let name_operand = self.settle_name(name_compiled).value_operand;
         // An array or NAN warns each time it is made a string, and the
@@ -17405,6 +17690,36 @@ impl BlockCompiler {
         script_expression: &ScriptExpression,
         is_quiet: bool,
     ) -> Option<CompiledValue> {
+        self.compile_late_into(script_expression, is_quiet, None)
+    }
+
+    /// Has the variable [`Self::compile_late`] gave `target_slot` for read
+    /// into it once more, unless its first read waits still. Nothing for
+    /// any other expression.
+    fn read_late_again(&mut self, script_expression: &ScriptExpression, target_slot: u32) {
+        let is_waiting = self
+            .late_read_items
+            .iter()
+            .any(|&(late_slot, ..)| late_slot == target_slot);
+        if !is_waiting {
+            self.compile_late_into(script_expression, false, Some(target_slot));
+        }
+    }
+
+    /// Forgets the read of a variable no step uses.
+    fn drop_late_read(&mut self, compiled_value: CompiledValue) {
+        self.late_read_items.retain(|&(late_slot, ..)| {
+            compiled_value.value_operand != ValueOperand::SlotValue(late_slot)
+        });
+    }
+
+    /// [`Self::compile_late`] into a slot, or a new temporary value.
+    fn compile_late_into(
+        &mut self,
+        script_expression: &ScriptExpression,
+        is_quiet: bool,
+        target_slot: Option<u32>,
+    ) -> Option<CompiledValue> {
         let ScriptExpression::VariableByName {
             name_value,
             line_number,
@@ -17423,7 +17738,7 @@ impl BlockCompiler {
             }
             _ => return None,
         };
-        let target_slot = self.allocate_temporary();
+        let target_slot = target_slot.unwrap_or_else(|| self.allocate_temporary());
         self.late_read_items.push((
             target_slot,
             match known_place {
@@ -17493,7 +17808,12 @@ impl BlockCompiler {
 
     /// The value of the variable `name_operand` names, in a new temporary
     /// value; `null`, with PHP's warning, when it has none.
-    fn emit_read_by_name(&mut self, name_operand: ValueOperand, line_number: u32) -> u32 {
+    fn emit_read_by_name(
+        &mut self,
+        name_operand: ValueOperand,
+        is_taken: bool,
+        line_number: u32,
+    ) -> u32 {
         let target_slot = self.allocate_temporary();
         self.emit_instruction(
             CodeInstruction::ReadByName {
@@ -17501,7 +17821,7 @@ impl BlockCompiler {
                 name_operand,
                 frame_index: self.current_frame_index,
                 is_quiet: false,
-                is_taken: false,
+                is_taken,
             },
             create_place(line_number, [0, 0]),
         );

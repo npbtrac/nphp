@@ -6597,51 +6597,46 @@ impl NativeCompiler<'_> {
         let assembler = &mut self.code_assembler;
         let unset_label = assembler.create_label();
         let done_label = assembler.create_label();
-        if !is_taken {
-            // A reference's value that is no string or array: copied here.
-            let general_label = assembler.create_label();
-            let target_tag = find_tag_field(self.slot_base, target_slot);
-            assembler.emit_compare_byte(tag_field, crate::native_layout::REFERENCE_TAG);
-            assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
-            assembler.emit_load_memory(RDX_REGISTER, variable_field);
-            assembler.emit_base_operation(
-                native_arrays::LOAD_WORD,
-                RCX_REGISTER,
-                RDX_REGISTER,
-                HELD_TAG_PLACE,
-            );
-            assembler.emit_compare_constant(RCX_REGISTER, i32::from(FLOAT_TAG));
-            assembler.emit_jump_if(ABOVE_CONDITION, general_label);
-            assembler.emit_compare_byte(target_tag, FLOAT_TAG);
-            assembler.emit_jump_if(ABOVE_CONDITION, general_label);
-            assembler.emit_base_operation(
-                native_arrays::LOAD_WORD,
-                RAX_REGISTER,
-                RDX_REGISTER,
-                HELD_VALUE_PLACE,
-            );
-            assembler.emit_store_memory(target_field, RAX_REGISTER);
-            assembler.emit_store_memory(target_tag, RCX_REGISTER);
-            assembler.begin_cold_code();
-            assembler.place_label(general_label);
-            assembler.emit_compare_byte(tag_field, UNSET_TAG);
-            assembler.emit_jump_if(EQUAL_CONDITION, unset_label);
-            // The value of a variable that is none, over one of no string.
-            let routine_label = assembler.create_label();
-            assembler.emit_load_memory(RCX_REGISTER, tag_field);
-            assembler.emit_compare_constant(RCX_REGISTER, i32::from(FLOAT_TAG));
-            assembler.emit_jump_if(ABOVE_CONDITION, routine_label);
-            assembler.emit_compare_byte(target_tag, FLOAT_TAG);
-            assembler.emit_jump_if(ABOVE_CONDITION, routine_label);
-            assembler.emit_load_memory(RAX_REGISTER, variable_field);
-            assembler.emit_store_memory(target_field, RAX_REGISTER);
-            assembler.emit_store_memory(target_tag, RCX_REGISTER);
-            assembler.emit_jump(done_label);
-            assembler.place_label(routine_label);
-        } else {
-            assembler.emit_compare_byte(tag_field, UNSET_TAG);
-            assembler.emit_jump_if(EQUAL_CONDITION, unset_label);
-        }
+        // A reference's value that is no string or array: copied here.
+        let general_label = assembler.create_label();
+        let target_tag = find_tag_field(self.slot_base, target_slot);
+        assembler.emit_compare_byte(tag_field, crate::native_layout::REFERENCE_TAG);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+        assembler.emit_load_memory(RDX_REGISTER, variable_field);
+        assembler.emit_base_operation(
+            native_arrays::LOAD_WORD,
+            RCX_REGISTER,
+            RDX_REGISTER,
+            HELD_TAG_PLACE,
+        );
+        assembler.emit_compare_constant(RCX_REGISTER, i32::from(FLOAT_TAG));
+        assembler.emit_jump_if(ABOVE_CONDITION, general_label);
+        assembler.emit_compare_byte(target_tag, FLOAT_TAG);
+        assembler.emit_jump_if(ABOVE_CONDITION, general_label);
+        assembler.emit_base_operation(
+            native_arrays::LOAD_WORD,
+            RAX_REGISTER,
+            RDX_REGISTER,
+            HELD_VALUE_PLACE,
+        );
+        assembler.emit_store_memory(target_field, RAX_REGISTER);
+        assembler.emit_store_memory(target_tag, RCX_REGISTER);
+        assembler.begin_cold_code();
+        assembler.place_label(general_label);
+        assembler.emit_compare_byte(tag_field, UNSET_TAG);
+        assembler.emit_jump_if(EQUAL_CONDITION, unset_label);
+        // The value of a variable that is none, over one of no string.
+        let routine_label = assembler.create_label();
+        assembler.emit_load_memory(RCX_REGISTER, tag_field);
+        assembler.emit_compare_constant(RCX_REGISTER, i32::from(FLOAT_TAG));
+        assembler.emit_jump_if(ABOVE_CONDITION, routine_label);
+        assembler.emit_compare_byte(target_tag, FLOAT_TAG);
+        assembler.emit_jump_if(ABOVE_CONDITION, routine_label);
+        assembler.emit_load_memory(RAX_REGISTER, variable_field);
+        assembler.emit_store_memory(target_field, RAX_REGISTER);
+        assembler.emit_store_memory(target_tag, RCX_REGISTER);
+        assembler.emit_jump(done_label);
+        assembler.place_label(routine_label);
         assembler.emit_load_effective(RSI_REGISTER, variable_field);
         assembler.emit_load_effective(RDI_REGISTER, target_field);
         assembler.emit_load_constant(RDX_REGISTER, i64::from(is_taken));
@@ -6669,13 +6664,9 @@ impl NativeCompiler<'_> {
         self.code_assembler
             .emit_store_tag(find_tag_field(self.slot_base, target_slot), NULL_TAG);
         let assembler = &mut self.code_assembler;
-        if is_taken {
-            assembler.place_label(done_label);
-        } else {
-            assembler.emit_jump(done_label);
-            assembler.end_cold_code();
-            assembler.place_label(done_label);
-        }
+        assembler.emit_jump(done_label);
+        assembler.end_cold_code();
+        assembler.place_label(done_label);
     }
 
     /// Compares a condition: gives whether the processor's "equal" then
