@@ -14037,10 +14037,11 @@ impl<'run> ScriptInterpreter<'run> {
             )?;
             eval_host.give_script_names(left_values, made_values)
         });
-        // What it gave is there only, not here too. The slots after the
-        // variables hold what the code is working out.
-        let variable_count = script_program.variable_names.count_names();
-        script_cells[..variable_count].fill_with(|| ScriptValue::NoValue);
+        // What it gave is there only, not here too: its own variables were
+        // taken out just above. The slots after the variables hold what the
+        // code is working out.
+        let shared_count = script_program.variable_names.count_shared();
+        script_cells[..shared_count].fill_with(|| ScriptValue::NoValue);
         *self.find_script_cells() = script_cells;
         lend_result
     }
@@ -19334,12 +19335,13 @@ fn split_left_values(
         None
     };
     for (slot_index, variable_name) in script_program.variable_names.list_own_names() {
-        let left_value = left_cells[slot_index].take_value();
-        // Its `static` variables are new each time it runs: those that keep
-        // their values have a name no script can write.
+        // Its `static` variables are new each time it runs, and stay here
+        // while it does: those that keep their values have a name no script
+        // can write.
         if !crate::value_rules::is_listed_name(variable_name.as_bytes()) {
             continue;
         }
+        let left_value = left_cells[slot_index].take_value();
         if !matches!(left_value, ScriptValue::NoValue)
             || given_slots.binary_search(&slot_index).is_ok()
         {
@@ -19785,7 +19787,21 @@ impl EvalHost for ScriptInterpreter<'_> {
         shared_slots: Option<&[u32]>,
         slot_cells: &mut [ScriptValue],
     ) -> Result<(), InstructionFailure> {
-        self.take_scope_slots(shared_slots, slot_cells)
+        self.take_scope_slots(shared_slots, slot_cells)?;
+        // The code may have linked one that a loop around it took for a
+        // plain one.
+        #[cfg(not(nphp_runtime))]
+        if match shared_slots {
+            None => self.slot_cells[..slot_cells.len()]
+                .iter()
+                .any(ScriptValue::is_reference),
+            Some(shared_slots) => shared_slots
+                .iter()
+                .any(|&slot_index| self.slot_cells[slot_index as usize].is_reference()),
+        } {
+            crate::reference_blocks::note_link();
+        }
+        Ok(())
     }
 
     fn has_references(&mut self, variable_count: usize) -> bool {

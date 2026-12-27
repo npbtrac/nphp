@@ -49,6 +49,9 @@ struct FunctionCalls {
     /// Whether it calls what only the moment of the call tells.
     calls_unknown: bool,
     may_handle_errors: bool,
+    /// Whether it runs code that is read only then, whose functions may
+    /// link any name.
+    runs_found_code: bool,
 }
 
 impl FunctionCalls {
@@ -82,9 +85,11 @@ impl FunctionCalls {
                             self.may_handle_errors = true;
                         }
                     },
-                    ScriptExpression::EvalCode { .. }
-                    | ScriptExpression::IncludeFile { .. }
-                    | ScriptExpression::IncludePath { .. } => self.calls_unknown = true,
+                    ScriptExpression::IncludeFile { .. } => self.calls_unknown = true,
+                    ScriptExpression::EvalCode { .. } | ScriptExpression::IncludePath { .. } => {
+                        self.calls_unknown = true;
+                        self.runs_found_code = true;
+                    }
                     _ => {}
                 }
                 visit_expression_parts(script_expression, &mut |inner_part| {
@@ -107,9 +112,11 @@ impl FunctionCalls {
 impl LinkingFunctions {
     pub fn read_program(script_program: &mut ScriptProgram) -> LinkingFunctions {
         let mut may_handle_errors = false;
+        let mut runs_found_code = false;
         for script_file in &mut script_program.file_items {
-            may_handle_errors |=
-                FunctionCalls::read_statements(&mut script_file.statement_list).may_handle_errors;
+            let file_calls = FunctionCalls::read_statements(&mut script_file.statement_list);
+            may_handle_errors |= file_calls.may_handle_errors;
+            runs_found_code |= file_calls.runs_found_code;
         }
         let call_items: Vec<FunctionCalls> = script_program
             .function_items
@@ -125,10 +132,16 @@ impl LinkingFunctions {
             .iter()
             .map(|function_calls| function_calls.shared_names.may_link(true))
             .collect();
-        let links_any = linking_items.contains(&true);
-        may_handle_errors |= call_items
+        runs_found_code |= call_items
             .iter()
-            .any(|function_calls| function_calls.may_handle_errors);
+            .any(|function_calls| function_calls.runs_found_code);
+        // Code found while the script runs may have a function that links a
+        // name, and may set a handler of errors.
+        let links_any = runs_found_code || linking_items.contains(&true);
+        may_handle_errors |= runs_found_code
+            || call_items
+                .iter()
+                .any(|function_calls| function_calls.may_handle_errors);
         let mut linking_functions = LinkingFunctions {
             linking_items: linking_items.clone(),
             links_any,

@@ -82,9 +82,9 @@ impl<'text> SpreadSharing<'text> {
 
 #[cfg(not(nphp_runtime))]
 std::thread_local! {
-    /// How many references this thread's scripts made, and how many a
-    /// variable got that something else had: the interpreter looks for a
-    /// new one among a loop's variables only when there are more.
+    /// How many references this thread's scripts made, and how many uses
+    /// more they got: the interpreter looks for a new one among a loop's
+    /// variables only when there are more.
     static LINK_COUNT: core::cell::Cell<i64> = const { core::cell::Cell::new(0) };
 }
 
@@ -145,7 +145,7 @@ impl ReferenceValue {
     }
 
     /// One use more of it, counted where this is written: for the steps
-    /// that share little else.
+    /// that share little else. No loop is told of it ([`count_links`]).
     #[cfg_attr(nphp_runtime, allow(dead_code))]
     #[inline(always)]
     pub fn share_quickly(&self) -> ReferenceValue {
@@ -368,6 +368,8 @@ impl Drop for ReferenceValue {
 #[cold]
 #[inline(never)]
 unsafe extern "C" fn count_use(block_address: NonNull<ReferenceBlock>) {
+    // The variable that gets it may be one a loop took for a plain one.
+    note_link();
     // Safety: the caller's promise. The count can't pass its limit: that
     // takes more places than a script's memory has room for.
     unsafe { (*block_address.as_ptr()).use_count += 1 };

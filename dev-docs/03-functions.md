@@ -339,8 +339,13 @@ functions it declares or calls can do that to the script's own:
   may be references, as the scope of an unknown name does (above). Its
   loops have the same two forms: one looks for a reference only once, after
   each `eval`, and works out the text of the next one before that runs, with
-  plain variables (`plain_loops.rs`). The other functions of the script stay
-  as they are.
+  plain variables (`plain_loops.rs`). It looks only when there are more
+  links than before (`count_links`): a new reference, one more use of one,
+  or an `eval` that leaves one in a variable of the scope. The other
+  functions of the script stay as they are.
+- **A function or a handler of errors that comes with such code** may link
+  the script's own variables too, so the script's loops look after each
+  call of a function that isn't the script's (`eval_linked_again.php`).
 - **The code itself** is read with a look for a reference at each
   variable only when one of the scope's is one at that moment, or a
   function may link the script's own (`run_eval_in`). Otherwise it has
@@ -349,7 +354,8 @@ functions it declares or calls can do that to the script's own:
 - **`global $name` in the script's functions** reads the variable where it
   is each time, as `eval` may give the name another reference meanwhile.
 - **`static`** in the code itself starts anew each time the code runs, as
-  in PHP; in a function it declares, the value lives as long as the
+  in PHP, and stays while a function that code calls runs, though the
+  script has its variables back meanwhile (`eval_static_values.php`); in a function it declares, the value lives as long as the
   function.
 
 ### `global` and `static` variables
