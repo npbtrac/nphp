@@ -19787,7 +19787,21 @@ impl EvalHost for ScriptInterpreter<'_> {
         shared_slots: Option<&[u32]>,
         slot_cells: &mut [ScriptValue],
     ) -> Result<(), InstructionFailure> {
-        self.take_scope_slots(shared_slots, slot_cells)
+        self.take_scope_slots(shared_slots, slot_cells)?;
+        // The code may have linked one that a loop around it took for a
+        // plain one.
+        #[cfg(not(nphp_runtime))]
+        if match shared_slots {
+            None => self.slot_cells[..slot_cells.len()]
+                .iter()
+                .any(ScriptValue::is_reference),
+            Some(shared_slots) => shared_slots
+                .iter()
+                .any(|&slot_index| self.slot_cells[slot_index as usize].is_reference()),
+        } {
+            crate::reference_blocks::note_link();
+        }
+        Ok(())
     }
 
     fn has_references(&mut self, variable_count: usize) -> bool {
