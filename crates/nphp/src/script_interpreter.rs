@@ -10167,7 +10167,11 @@ impl<'run> ScriptInterpreter<'run> {
                         }
                         go_to!(after_index)
                     }
-                    self.read_shared(target_slot, (shared_slot, frame_index), (false, false))
+                    self.read_shared(
+                        target_slot,
+                        (shared_slot, frame_index),
+                        (false, Some(find_next_index!())),
+                    )
                 }
                 RunInstruction::GeneralStep(CodeInstruction::ReadShared {
                     target_slot,
@@ -10184,7 +10188,7 @@ impl<'run> ScriptInterpreter<'run> {
                     self.read_shared(
                         target_slot,
                         (variable_slot, frame_index),
-                        (is_quiet, is_taken),
+                        (is_quiet, is_taken.then_some(find_next_index!())),
                     )
                 }
                 RunInstruction::GeneralStep(CodeInstruction::WriteShared {

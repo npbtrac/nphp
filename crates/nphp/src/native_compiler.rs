@@ -59,10 +59,10 @@ use crate::script_bytecode::{
     BytecodeProgram, CallFailure, ChangedCopy, ClosureStep, CodeInstruction, FRAME_MEMORY_SIZE,
     FrameLayout, GLOBAL_FRAME, InlineSite, InstructionPlace, JOINED_PART_COUNT, MAX_CALL_DEPTH,
     NO_RESULT_SLOT, PartOperand, PlaceItem, SHORT_ARGUMENT_COUNT, STRICT_CALL_BIT, SetVariableMap,
-    StoredOperand, ValueOperand, WholeCast, compile_bytecode, find_array_refill, find_changed_copy,
-    find_character_jump, find_jump_target, find_once_read_texts, find_set_variables,
-    find_whole_cast, find_written_slot, list_operands, list_shown_slots, replace_operand,
-    view_constant,
+    StoredOperand, ValueOperand, WholeCast, compile_bytecode, find_added_slot, find_array_refill,
+    find_changed_copy, find_character_jump, find_jump_target, find_once_read_texts,
+    find_set_variables, find_whole_cast, find_written_slot, list_operands, list_shown_slots,
+    replace_operand, view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{
@@ -5690,6 +5690,10 @@ impl NativeCompiler<'_> {
                 block_index,
                 (target_slot, variable_slot, frame_index),
                 (is_quiet, is_taken),
+                self.instruction_index.and_then(|read_index| {
+                    let code_block = &bytecode_program.block_items[block_index];
+                    code_block.instruction_items.get(read_index + 1).copied()
+                }),
             ),
             CodeInstruction::WriteShared {
                 variable_slot,
@@ -6590,6 +6594,7 @@ impl NativeCompiler<'_> {
         block_index: usize,
         (target_slot, variable_slot, frame_index): (u32, u32, u32),
         (is_quiet, is_taken): (bool, bool),
+        change_step: Option<CodeInstruction>,
     ) {
         let variable_field = find_cell_field(self.slot_base, variable_slot);
         let tag_field = find_tag_field(self.slot_base, variable_slot);
@@ -6639,7 +6644,20 @@ impl NativeCompiler<'_> {
         assembler.place_label(routine_label);
         assembler.emit_load_effective(RSI_REGISTER, variable_field);
         assembler.emit_load_effective(RDI_REGISTER, target_field);
-        assembler.emit_load_constant(RDX_REGISTER, i64::from(is_taken));
+        assembler.emit_load_constant(RDX_REGISTER, 0);
+        // `$list += 5` stops the script, and what runs at its end still
+        // finds the list: it is taken when an array is added.
+        let added_slot = change_step.map_or(Some(NO_RESULT_SLOT), find_added_slot);
+        if is_taken && added_slot != Some(NO_RESULT_SLOT) {
+            let kept_label = assembler.create_label();
+            if let Some(added_slot) = added_slot {
+                let added_field = find_tag_field(self.slot_base, added_slot);
+                assembler.emit_compare_byte(added_field, ARRAY_TAG);
+                assembler.emit_jump_if(NOT_EQUAL_CONDITION, kept_label);
+            }
+            assembler.emit_load_constant(RDX_REGISTER, 1);
+            assembler.place_label(kept_label);
+        }
         assembler.emit_call_address(NPHP_READ_SHARED_ADDRESS);
         assembler.emit_jump(done_label);
         assembler.place_label(unset_label);

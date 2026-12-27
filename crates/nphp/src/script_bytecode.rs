@@ -3737,11 +3737,7 @@ fn create_inline_body(
         CodeInstruction::UseScope { .. } | CodeInstruction::CompactSlot { .. } => false,
         // The reference a closure has, which the copy lets go of when it
         // ends.
-        CodeInstruction::ReadShared {
-            variable_slot,
-            is_taken: false,
-            ..
-        }
+        CodeInstruction::ReadShared { variable_slot, .. }
         | CodeInstruction::WriteShared { variable_slot, .. }
             if is_taken_reference(variable_slot) =>
         {
@@ -6019,6 +6015,25 @@ fn may_compare_array(left_value: &ScriptExpression, right_value: &ScriptExpressi
                         | ScriptExpression::VariableByName { .. }
                 )
         })
+}
+
+/// The slot of the value that an arithmetic step adds to a variable's:
+/// [`NO_RESULT_SLOT`] for a step that takes no array there, and `None` for
+/// one that is no arithmetic, or adds an array the script writes.
+pub fn find_added_slot(change_step: CodeInstruction) -> Option<u32> {
+    match change_step {
+        CodeInstruction::ArithmeticValue {
+            arithmetic_operator: ArithmeticOperator::AddOperator,
+            right_operand,
+            ..
+        } => match right_operand {
+            ValueOperand::SlotValue(added_slot) => Some(added_slot),
+            ValueOperand::ConstantValue(_) => Some(NO_RESULT_SLOT),
+            ValueOperand::ConstantItem(_) => None,
+        },
+        CodeInstruction::ArithmeticValue { .. } => Some(NO_RESULT_SLOT),
+        _ => None,
+    }
 }
 
 /// Whether the value may be an array or a string, but for the array `+`

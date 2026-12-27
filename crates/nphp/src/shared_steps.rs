@@ -5,6 +5,7 @@
 #[cfg(not(nphp_runtime))]
 use super::quick_shared::turn_plain_walk;
 use super::{ScriptInterpreter, *};
+use crate::script_bytecode::find_added_slot;
 
 impl ScriptInterpreter<'_> {
     /// One of these steps, as [`Self::run_general_step`] runs the others.
@@ -24,7 +25,7 @@ impl ScriptInterpreter<'_> {
             } => self.read_shared(
                 target_slot,
                 (variable_slot, frame_index),
-                (is_quiet, is_taken),
+                (is_quiet, is_taken.then_some(*instruction_index)),
             ),
             CodeInstruction::WriteShared {
                 variable_slot,
@@ -149,14 +150,30 @@ impl ScriptInterpreter<'_> {
     }
 
     /// `$name` of a variable used with `&`: the value of its reference,
-    /// when it has one.
+    /// when it has one. An array is taken from it when `taken_for`, the
+    /// index of the step that changes it, is there and can't refuse it.
     #[inline(never)]
     pub(super) fn read_shared(
         &mut self,
         target_slot: u32,
         (variable_slot, frame_index): (u32, u32),
-        (is_quiet, is_taken): (bool, bool),
+        (is_quiet, taken_for): (bool, Option<usize>),
     ) -> Result<(), InstructionFailure> {
+        // `$list += 5` stops the script, and what runs at its end still
+        // finds the list.
+        let is_taken = taken_for.is_some_and(|change_index| {
+            let code_block = &self.bytecode_program.block_items[self.running_block];
+            match code_block.instruction_items.get(change_index) {
+                Some(&change_step) => find_added_slot(change_step).is_none_or(|added_slot| {
+                    added_slot != NO_RESULT_SLOT
+                        && matches!(
+                            self.slot_cells[added_slot as usize],
+                            ScriptValue::ArrayItems(_)
+                        )
+                }),
+                None => false,
+            }
+        });
         let variable_cell = &mut self.slot_cells[variable_slot as usize];
         let found_value = match variable_cell {
             ScriptValue::SharedValue(shared_value) => copy_or_take_shared(shared_value, is_taken)?,
