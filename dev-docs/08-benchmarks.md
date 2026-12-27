@@ -3369,6 +3369,64 @@ that function in its part. The program with `eval` was 5 KB over its limit
 too: the steps that link a variable by its name, which code from `eval`
 can't have yet, are no longer in it.
 
+#### Epic 19, stories 3 and 4: references beside `eval`
+
+Measured on Dec 27, 2026, on a Xeon at 2.10 GHz, `php -n`, 9 rounds each.
+nphp refused the new part before (`&`, `global` and `static` in the code of
+`eval` and beside it). The limits of parts with `eval` are 70% and 30%.
+
+| Part | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| `&`, `global` and `static` in `eval` (`links-in-eval.php`) | 312.1 ms, 23,236 KiB | 70.0 ms (22.4%), 3,236 KiB (13.9%) | 72.9 ms (23.4%), 1,224 KiB (5.3%) |
+| `eval` with none of them (`parts-epic-15/eval-code.php`) | 1,544.1 ms, 23,220 KiB | 325.5 ms (21.1%), 3,516 KiB (15.1%) | 472.0 ms (30.6%), 1,192 KiB (5.1%) |
+| `script-epic-15.php` | 3,631.3 ms, 23,152 KiB | 955.2 ms (26.3%), 3,804 KiB (16.4%) | 900.2 ms (24.8%), 1,464 KiB (6.3%) |
+| `script-epic-12-include.php` | 15.6 ms, 23,276 KiB | 5.3 ms (33.9%), 3,892 KiB (16.7%) | 0.8 ms (5.2%), 2,016 KiB (8.7%) |
+| `script-epic-18.php` | 1,937.5 ms, 23,404 KiB | 813.3 ms (42.0%), 3,608 KiB (15.4%) | 387.1 ms (20.0%), 576 KiB (2.5%) |
+| `script-epic-19.php` | 1,229.3 ms, 23,408 KiB | 436.0 ms (35.5%), 3,888 KiB (16.6%) | 210.1 ms (17.1%), 608 KiB (2.6%) |
+| `script-overall.php` | 3,842.4 ms, 23,472 KiB | 2,132.7 ms (55.5%), 4,216 KiB (18.0%) | 1,021.3 ms (26.6%), 940 KiB (4.0%) |
+
+The machine's times swung by up to 40% that day. Three scripts are at or
+over a limit there, and so are they with the build before, measured in turn
+(7 rounds, twice): `script-overall.php` took 50.5 to 51.2% of PHP's time
+interpreted and 25.8 to 25.9% compiled with that one, `eval-code.php` 27.3
+to 30.7% compiled, and `made-closures.php` 47.7 to 51.7% interpreted (52.1%
+at most with this one, which runs exactly the same instructions). They are
+left to [epic 33](https://github.com/npbtrac/nphp/issues/147).
+
+What it took. The first build ran the new part at 54.7% of PHP's time
+compiled, and `eval` with none of it 13% slower interpreted:
+
+- **A loop looked for references before each `eval`.** The text of an
+  `eval` is worked out before its code can link anything, so it uses the
+  variables as they are now (`plain_loops.rs`): 17 steps a turn became 10.
+- **The names of the variables an `eval` makes were copied**, and a table
+  of names was cleared whole. They are handed on, and only what was used is
+  cleared.
+- **Reading and writing a shared whole number has a short way** in the
+  compiled program's `eval` too.
+- **`$shared += $value` takes the array out of the variable** while it adds
+  another to it, as PHP adds in place. The short ways for numbers and the
+  copies of function bodies didn't know such a read at first, and
+  `found-references.php` took twice the time. They do now.
+- **The step that adds an instruction is there once** in the part of a
+  compiled program that reads `eval` code: 37 KB less of it, in the same
+  time.
+
+**What it costs.** An `include` in a script takes 0.6 to 0.9 ms more, once,
+in interpreter mode, as such a file is no longer read by the quickest
+reader: the file it includes may link any of its variables. The interpreter
+itself takes 300 to 650 KiB more memory. `eval-code.php` compiled takes
+about 2% longer (24 placements in memory). Interpreted, builds of this code
+took from 17% less to 11% more than the build before (the last one 11%
+more), for 1.3% more instructions: the compiler lays the loop out anew in
+each.
+
+Of what uses none of this, the instructions run were counted with the build
+before and this one, for the scripts and parts of epics 12 to 20
+(interpreted): between 1.6% fewer and 0.8% more, but for
+`reference-loops.php` (3.0% more) and `eval-code.php` (1.3% more). Compiled,
+eleven parts with references, arrays and closures run the same number.
+
 ### Epic 20, story 6: functions on numbers (`comparison/parts-epic-20/`)
 
 Measured on Dec 25, 2026 on the Xeon, PHP 8.5.13 as `php -n`, 10 rounds,

@@ -320,7 +320,8 @@ What is left to differ from PHP:
   in another order or place: `$list[$missing][] = $other` warns of both
   before it looks at `$list`, `[$missing => 1]` gives the deprecation of a
   `null` key too, and a side of an operation over several lines warns on its
-  own line, not on the operation's.
+  own line, not on the operation's. `$list .= ${"list"}` of an array warns
+  once there, where PHP warns for each side.
 
 #### Beside `eval` and files whose names are worked out
 
