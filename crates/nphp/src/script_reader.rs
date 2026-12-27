@@ -50,7 +50,7 @@ use crate::script_program::{
     ScriptProgram, ScriptStatement, SharedCall, SharedUse, SlotSet, SwitchCase, TemplatePart,
     UnsetScope, has_shared_pattern,
 };
-use crate::shared_variables::{settle_global_names, share_arguments};
+use crate::shared_variables::{may_share_values, settle_global_names, share_arguments};
 use crate::source_files::{FileCheck, OpenedFile, read_file_second};
 use crate::source_lexer::{
     SourceNotice, SourceToken, SourceTokens, TemplateKey, TokenKind, read_source_tokens,
@@ -580,10 +580,22 @@ impl ProgramReader {
                     .collect()
             }),
         };
+        // What a value that is called can be depends on it.
+        script_program.shares_names |= script_program
+            .function_items
+            .iter()
+            .filter_map(|script_function| script_function.function_body.as_ref())
+            .any(|function_body| function_body.has_references());
         #[cfg(not(nphp_runtime))]
-        let known_functions = (script_program.shares_names && !script_program.is_arriving_code)
-            .then(|| crate::known_functions::KnownFunctions::read_program(&mut script_program));
-        share_arguments(&mut script_program, plain_finder)?;
+        let known_functions = (!script_program.is_arriving_code
+            && (script_program.shares_names || may_share_values(&script_program)))
+        .then(|| crate::known_functions::KnownFunctions::read_program(&mut script_program));
+        share_arguments(
+            &mut script_program,
+            #[cfg(not(nphp_runtime))]
+            known_functions.as_ref(),
+            plain_finder,
+        )?;
         #[cfg(not(nphp_runtime))]
         if !script_program.is_arriving_code {
             crate::plain_names::keep_plain_names(&mut script_program);

@@ -53,16 +53,14 @@ pub const CALLING_NAMES: [&str; 4] = [
 /// variable.
 pub fn share_call_arguments(
     script_program: &mut ScriptProgram,
+    #[cfg(not(nphp_runtime))] known_functions: Option<&KnownFunctions>,
     plain_finder: PlainFinder<'_>,
 ) -> Result<(), ScriptError> {
     let mut called_items = list_sharing_calls(&script_program.function_items, plain_finder);
     called_items.asks_outside = script_program.finds_outside_functions();
-    if !called_items.sharing_functions.is_empty() {
-        script_program.shares_names = true;
-    }
     #[cfg(not(nphp_runtime))]
-    if !script_program.is_arriving_code {
-        called_items.known_functions = Some(KnownFunctions::read_program(script_program));
+    {
+        called_items.known_functions = known_functions;
     }
     if called_items.asks_outside {
         refuse_many_parameters(script_program)?;
@@ -242,7 +240,9 @@ fn settle_call_results(script_program: &mut ScriptProgram, sharing_calls: &mut S
         })
         .map(|script_function| script_function.function_name.as_str())
         .collect();
-    if giving_names.is_empty() && !sharing_calls.asks_outside {
+    if giving_names.is_empty()
+        && !(sharing_calls.asks_outside && sharing_calls.has_named_call.get())
+    {
         return;
     }
     let giving_calls = GivingCalls {
@@ -392,7 +392,7 @@ struct SharingCalls<'finder> {
     sharing_functions: Vec<(usize, String, SharedParameters)>,
     /// What a value that is called can be, when there is one of those.
     #[cfg(not(nphp_runtime))]
-    known_functions: Option<KnownFunctions>,
+    known_functions: Option<&'finder KnownFunctions>,
     /// The function whose code is read now; none for the script's own.
     calling_scope: Option<usize>,
     /// Whether a call may find a function of other code: the script's, or
@@ -405,6 +405,9 @@ struct SharingCalls<'finder> {
     /// Whether the scope read last may give a variable a reference by its
     /// name.
     links_name: Cell<bool>,
+    /// Whether a call by name was read: only one can give a reference of
+    /// other code.
+    has_named_call: Cell<bool>,
     /// The name each function is found by when no code of the program
     /// declares one of that name.
     outside_names: Vec<Option<String>>,
@@ -414,7 +417,7 @@ impl SharingCalls<'_> {
     /// Whether a call of the value may run the function.
     #[cfg(not(nphp_runtime))]
     fn may_call(&self, name_value: &ScriptExpression, function_index: usize) -> bool {
-        self.known_functions.as_ref().is_none_or(|known_functions| {
+        self.known_functions.is_none_or(|known_functions| {
             known_functions.may_call(self.calling_scope, name_value, function_index)
         })
     }
@@ -434,7 +437,7 @@ impl SharingCalls<'_> {
             return self.is_outside_name(name_bytes);
         }
         #[cfg(not(nphp_runtime))]
-        if let Some(known_functions) = &self.known_functions {
+        if let Some(known_functions) = self.known_functions {
             return known_functions.may_call_outside(
                 self.calling_scope,
                 name_value,
@@ -563,6 +566,7 @@ fn list_sharing_calls<'finder>(
         asks_outside: false,
         plain_finder: RefCell::new(plain_finder),
         links_name: Cell::new(false),
+        has_named_call: Cell::new(false),
         steady_names: function_items
             .iter()
             .filter(|script_function| {
@@ -617,6 +621,15 @@ fn share_part_arguments(
         TreePart::ValueExpression(script_expression) => script_expression,
     };
     sharing_calls.find_outside_call(script_expression);
+    if matches!(
+        script_expression,
+        ScriptExpression::CallByName { .. }
+            | ScriptExpression::NamedCall(_)
+            | ScriptExpression::SpreadCall(_)
+            | ScriptExpression::PipeValue { .. }
+    ) {
+        sharing_calls.has_named_call.set(true);
+    }
     match script_expression {
         // The call in it is part of it: its values have places by name.
         ScriptExpression::NamedCall(named_call) => {
