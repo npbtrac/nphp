@@ -1400,6 +1400,7 @@ pub fn compile_native_program(
         current_block: 0,
         whole_range_items: Vec::new(),
         repeated_items: Vec::new(),
+        reads_shared: false,
         passed_labels: Vec::new(),
         element_read_index: None,
         writes_ordinary_form: false,
@@ -1938,6 +1939,9 @@ struct NativeCompiler<'program> {
     /// its file does, and less code is worth more there than a faster way
     /// for types it seldom sees.
     repeated_items: Vec<bool>,
+    /// Whether the block reads variables that may be references, whose
+    /// kinds are never known.
+    reads_shared: bool,
     /// The labels of the instructions that emit nothing, passed with a
     /// value held: placed with the ordinary form of the one that takes
     /// it.
@@ -2945,6 +2949,9 @@ impl NativeCompiler<'_> {
             .function_index
             .is_some();
         self.repeated_items = vec![is_function; instruction_items.len()];
+        self.reads_shared = instruction_items
+            .iter()
+            .any(|code_instruction| matches!(code_instruction, CodeInstruction::ReadShared { .. }));
         for (instruction_index, &code_instruction) in instruction_items.iter().enumerate() {
             if let Some(target_index) = find_jump_target(code_instruction)
                 && target_index as usize <= instruction_index
@@ -3134,7 +3141,10 @@ impl NativeCompiler<'_> {
                     ),
                 );
             }
-            if let Some(shared_change) = find_shared_change(instruction_items, instruction_index) {
+            if self.repeated_items[instruction_index]
+                && let Some(shared_change) =
+                    find_shared_change(instruction_items, instruction_index)
+            {
                 self.emit_shared_change(shared_change, instruction_labels[instruction_index + 4]);
             }
             if self.unjumped_items[instruction_index + 1]
@@ -6599,48 +6609,54 @@ impl NativeCompiler<'_> {
         let variable_field = find_cell_field(self.slot_base, variable_slot);
         let tag_field = find_tag_field(self.slot_base, variable_slot);
         let target_field = find_cell_field(self.slot_base, target_slot);
+        let target_tag = find_tag_field(self.slot_base, target_slot);
+        // Where it runs once, the routine alone takes less code.
+        let is_repeated = self.is_repeated();
         let assembler = &mut self.code_assembler;
         let unset_label = assembler.create_label();
         let done_label = assembler.create_label();
-        // A reference's value that is no string or array: copied here.
-        let general_label = assembler.create_label();
-        let target_tag = find_tag_field(self.slot_base, target_slot);
-        assembler.emit_compare_byte(tag_field, crate::native_layout::REFERENCE_TAG);
-        assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
-        assembler.emit_load_memory(RDX_REGISTER, variable_field);
-        assembler.emit_base_operation(
-            native_arrays::LOAD_WORD,
-            RCX_REGISTER,
-            RDX_REGISTER,
-            HELD_TAG_PLACE,
-        );
-        assembler.emit_compare_constant(RCX_REGISTER, i32::from(FLOAT_TAG));
-        assembler.emit_jump_if(ABOVE_CONDITION, general_label);
-        assembler.emit_compare_byte(target_tag, FLOAT_TAG);
-        assembler.emit_jump_if(ABOVE_CONDITION, general_label);
-        assembler.emit_base_operation(
-            native_arrays::LOAD_WORD,
-            RAX_REGISTER,
-            RDX_REGISTER,
-            HELD_VALUE_PLACE,
-        );
-        assembler.emit_store_memory(target_field, RAX_REGISTER);
-        assembler.emit_store_memory(target_tag, RCX_REGISTER);
-        assembler.begin_cold_code();
-        assembler.place_label(general_label);
+        let routine_label = assembler.create_label();
+        if is_repeated {
+            // A reference's value that is no string or array: copied here.
+            let general_label = assembler.create_label();
+            assembler.emit_compare_byte(tag_field, crate::native_layout::REFERENCE_TAG);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+            assembler.emit_load_memory(RDX_REGISTER, variable_field);
+            assembler.emit_base_operation(
+                native_arrays::LOAD_WORD,
+                RCX_REGISTER,
+                RDX_REGISTER,
+                HELD_TAG_PLACE,
+            );
+            assembler.emit_compare_constant(RCX_REGISTER, i32::from(FLOAT_TAG));
+            assembler.emit_jump_if(ABOVE_CONDITION, general_label);
+            assembler.emit_compare_byte(target_tag, FLOAT_TAG);
+            assembler.emit_jump_if(ABOVE_CONDITION, general_label);
+            assembler.emit_base_operation(
+                native_arrays::LOAD_WORD,
+                RAX_REGISTER,
+                RDX_REGISTER,
+                HELD_VALUE_PLACE,
+            );
+            assembler.emit_store_memory(target_field, RAX_REGISTER);
+            assembler.emit_store_memory(target_tag, RCX_REGISTER);
+            assembler.begin_cold_code();
+            assembler.place_label(general_label);
+        }
         assembler.emit_compare_byte(tag_field, UNSET_TAG);
         assembler.emit_jump_if(EQUAL_CONDITION, unset_label);
-        // The value of a variable that is none, over one of no string.
-        let routine_label = assembler.create_label();
-        assembler.emit_load_memory(RCX_REGISTER, tag_field);
-        assembler.emit_compare_constant(RCX_REGISTER, i32::from(FLOAT_TAG));
-        assembler.emit_jump_if(ABOVE_CONDITION, routine_label);
-        assembler.emit_compare_byte(target_tag, FLOAT_TAG);
-        assembler.emit_jump_if(ABOVE_CONDITION, routine_label);
-        assembler.emit_load_memory(RAX_REGISTER, variable_field);
-        assembler.emit_store_memory(target_field, RAX_REGISTER);
-        assembler.emit_store_memory(target_tag, RCX_REGISTER);
-        assembler.emit_jump(done_label);
+        if is_repeated {
+            // The value of a variable that is none, over one of no string.
+            assembler.emit_load_memory(RCX_REGISTER, tag_field);
+            assembler.emit_compare_constant(RCX_REGISTER, i32::from(FLOAT_TAG));
+            assembler.emit_jump_if(ABOVE_CONDITION, routine_label);
+            assembler.emit_compare_byte(target_tag, FLOAT_TAG);
+            assembler.emit_jump_if(ABOVE_CONDITION, routine_label);
+            assembler.emit_load_memory(RAX_REGISTER, variable_field);
+            assembler.emit_store_memory(target_field, RAX_REGISTER);
+            assembler.emit_store_memory(target_tag, RCX_REGISTER);
+            assembler.emit_jump(done_label);
+        }
         assembler.place_label(routine_label);
         assembler.emit_load_effective(RSI_REGISTER, variable_field);
         assembler.emit_load_effective(RDI_REGISTER, target_field);
@@ -6659,7 +6675,11 @@ impl NativeCompiler<'_> {
             assembler.place_label(kept_label);
         }
         assembler.emit_call_address(NPHP_READ_SHARED_ADDRESS);
-        assembler.emit_jump(done_label);
+        if is_repeated {
+            assembler.emit_jump(done_label);
+        } else {
+            assembler.begin_cold_code();
+        }
         assembler.place_label(unset_label);
         if !is_quiet {
             let mut error_message = String::new();
@@ -6837,7 +6857,9 @@ impl NativeCompiler<'_> {
             ValueOperand::SlotValue(source_slot) => Some(source_slot),
             _ => None,
         };
-        if let Some(source_slot) = source_slot {
+        // Where it runs once, the routine alone takes less code.
+        let short_slot = source_slot.filter(|_| self.is_repeated());
+        if let Some(source_slot) = short_slot {
             // Over a value that is no string or array, another that is
             // none: copied here.
             let tag_field = find_tag_field(self.slot_base, variable_slot);
@@ -6887,7 +6909,7 @@ impl NativeCompiler<'_> {
         let assembler = &mut self.code_assembler;
         assembler.emit_load_effective(RDI_REGISTER, variable_field);
         assembler.emit_call_address(NPHP_WRITE_SHARED_ADDRESS);
-        if source_slot.is_some() {
+        if short_slot.is_some() {
             assembler.emit_jump(done_label);
             assembler.end_cold_code();
         }
@@ -11480,6 +11502,27 @@ impl NativeCompiler<'_> {
         ),
         instruction_place: InstructionPlace,
     ) {
+        // Values of unknown kinds, in code that runs once: the routine for
+        // every kind alone takes less code.
+        if self.reads_shared
+            && !self.is_repeated()
+            && [left_operand, right_operand]
+                .into_iter()
+                .any(|value_operand| !self.find_operand_fact(value_operand).is_number())
+        {
+            self.emit_general_arithmetic(
+                bytecode_program,
+                block_index,
+                (
+                    arithmetic_operator,
+                    target_slot,
+                    left_operand,
+                    right_operand,
+                ),
+                instruction_place,
+            );
+            return;
+        }
         let general_label = self.code_assembler.create_label();
         if self
             .instruction_index
