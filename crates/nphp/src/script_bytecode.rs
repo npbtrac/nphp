@@ -5890,6 +5890,16 @@ fn find_taken_slot(taken_variable: &ScriptExpression) -> Option<u32> {
     }
 }
 
+/// Before the steps that link a variable found by its name: the reader
+/// refuses them in code that arrives while the script runs, and the piece
+/// of a compiled program that runs `eval` is that much shorter.
+#[inline(always)]
+fn check_linked_name() {
+    if cfg!(nphp_runtime) {
+        unreachable!("code that arrives while the script runs links no names");
+    }
+}
+
 /// The slot of a variable used with `&`.
 fn find_shared_slot(shared_target: &AssignTarget) -> Option<u32> {
     match shared_target {
@@ -11851,6 +11861,7 @@ impl BlockCompiler {
         (linked_slot, is_stored): (u32, bool),
         line_number: u32,
     ) {
+        check_linked_name();
         self.emit_instruction(
             CodeInstruction::LinkByName {
                 linked_slot,
@@ -11889,6 +11900,7 @@ impl BlockCompiler {
     #[cold]
     #[inline(never)]
     fn compile_name_link(&mut self, name_value: &ScriptExpression, line_number: u32) {
+        check_linked_name();
         let name_compiled = self.compile_link_name(name_value);
         let global_name = self.push_known_name(name_compiled, None);
         let linked_slot = self.allocate_temporary();

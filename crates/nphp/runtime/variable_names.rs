@@ -709,45 +709,16 @@ unsafe fn write_by_name_slowly(
     (frame_base, name_table): (*mut ValueCell, *const u8),
     site_cache: *mut NameSiteCache,
 ) -> u64 {
-    let mut value_buffer = ValueBuffer::default();
-    let notice_list = NoticeList::default();
-    // Safety: as in [`nphp_read_by_name`].
-    let name_bytes = format_value(unsafe { view_cell(name_cell) }, &mut value_buffer, &notice_list);
-    keep_notices(&notice_list);
-    if let Err(name_failure) = check_special_name(name_bytes, true) {
-        return write_name_failure(name_failure);
-    }
-    let name_hash = hash_name(name_bytes);
-    let site_key = create_site_key(name_bytes);
-    if let Some(variable_slot) = find_hashed_slot(name_bytes, name_hash, name_table) {
-        // Safety: the slot is a cell of the frame; the name's bytes are
-        // not used after the copy, which may let go of the name's string.
-        unsafe {
-            let variable_cell = frame_base.add(variable_slot as usize);
-            if let Some(site_key) = site_key {
-                keep_site_cell(site_cache, site_key, frame_base, variable_cell);
-            }
+    // Safety: the caller's promise. The name's bytes are not used after the
+    // copy, which may let go of its string, and the source is a cell of the
+    // frame, never one of the table that may have moved.
+    match unsafe { make_named_cell(name_cell, (frame_base, name_table), site_cache) } {
+        Ok(variable_cell) => unsafe {
             copy_cell(find_held_cell(variable_cell), source_cell);
-        }
-        return 0;
-    }
-    // Safety: the hidden cell's slot is a cell of the frame.
-    let store_cell = unsafe { frame_base.add(read_table_number(name_table, 4) as usize) };
-    // Safety: the hidden cell is unset or points at the frame's table.
-    match unsafe { make_hashed_cell(store_cell, name_bytes, name_hash, MAX_NAMED_VARIABLES) } {
-        // Safety: the stored cell was just made or found (after the table
-        // grew, if it did, with the shape that change made); the source is
-        // a cell of the frame, never one of the table that may have moved.
-        Ok(stored_cell) => unsafe {
-            if let Some(site_key) = site_key {
-                keep_site_cell(site_cache, site_key, frame_base, stored_cell);
-            }
-            copy_cell(find_held_cell(stored_cell), source_cell)
+            0
         },
-        Err(StoreFailure::TooManyNames) => return write_name_failure(NameFailure::TooManyNames),
-        Err(StoreFailure::NoMemory) => return write_failure(crate::script_memory::find_text_failure()),
+        Err(message_length) => message_length,
     }
-    0
 }
 
 /// The link of a name that is a string this place found before, to a
