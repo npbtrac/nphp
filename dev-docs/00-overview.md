@@ -289,6 +289,9 @@ What differs from PHP, in both modes, until a later story or epic:
 - when both go to one terminal, `error_log()`'s lines (on the error
   output) and the page (on the output) may come in another order than
   PHP's, which writes its output at once;
+- a warning in a statement over several lines can name another line of
+  that statement: of `echo eval('...'), ";";` with code over several
+  lines, PHP names the first line and nphp the last;
 - in a compiled program, a stack trace through code from `eval` that
   calls the script's functions misses the frames of those calls;
 - `call_user_func` given to `register_shutdown_function()`: an error
