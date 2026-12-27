@@ -76,12 +76,22 @@ pub fn call_with_spare(
         return give_value(slot_cells);
     }
     let mut spare_item = core::mem::replace(&mut slot_cells[target_index], ScriptValue::NoValue);
-    SPARE_ITEM.set(&mut spare_item);
-    let given_value = give_value(slot_cells);
-    SPARE_ITEM.set(core::ptr::null_mut());
+    let given_value = lend_spare(&mut spare_item, || give_value(slot_cells));
     if given_value.is_none() {
         slot_cells[target_index] = spare_item;
     }
+    given_value
+}
+
+/// Makes a value that may take the block of the one it takes the place of.
+#[inline(always)]
+pub fn lend_spare(
+    spare_item: &mut ScriptValue,
+    give_value: impl FnOnce() -> Option<ScriptValue>,
+) -> Option<ScriptValue> {
+    SPARE_ITEM.set(spare_item);
+    let given_value = give_value();
+    SPARE_ITEM.set(core::ptr::null_mut());
     given_value
 }
 
@@ -470,17 +480,36 @@ impl ScriptValue {
         byte_count: usize,
         byte_step: i16,
     ) -> Option<ArrayValue> {
-        let mut list_filler = ListFiller::create_filler(byte_count)?;
         BYTE_TEXTS.with(|byte_texts| {
             let mut item_byte = start_byte;
-            for _ in 0..byte_count {
+            let mut create_item = || {
                 let byte_text = ScriptValue::share_character(byte_texts, item_byte)?;
-                // Safety: as many as the list was made for.
-                unsafe { list_filler.add_item(byte_text) };
                 item_byte = item_byte.wrapping_add(byte_step as u8);
+                Some(byte_text)
+            };
+            if let Some(array_value) = ArrayValue::rewrite_list(byte_count, &mut create_item) {
+                return Some(array_value);
             }
-            Some(list_filler.finish_list())
+            ScriptValue::fill_character_list(byte_texts, (start_byte, byte_step), byte_count)
         })
+    }
+
+    /// [`Self::create_character_list`] in a new block.
+    #[inline(never)]
+    fn fill_character_list(
+        byte_texts: &[core::cell::Cell<u64>; 256],
+        (start_byte, byte_step): (u8, i16),
+        byte_count: usize,
+    ) -> Option<ArrayValue> {
+        let mut list_filler = ListFiller::create_filler(byte_count)?;
+        let mut item_byte = start_byte;
+        for _ in 0..byte_count {
+            let byte_text = ScriptValue::share_character(byte_texts, item_byte)?;
+            // Safety: as many as the list was made for.
+            unsafe { list_filler.add_item(byte_text) };
+            item_byte = item_byte.wrapping_add(byte_step as u8);
+        }
+        Some(list_filler.finish_list())
     }
 
     /// A string of one byte: another use of the one kept for each byte

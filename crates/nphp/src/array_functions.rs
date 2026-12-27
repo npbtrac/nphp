@@ -1212,10 +1212,9 @@ pub fn fill_float_range(start_float: f64, last_float: f64, float_step: f64) -> O
     if wanted_count >= MOST_RANGE_COUNT as f64 {
         return None;
     }
-    // Halves up, as PHP rounds it.
-    let whole_count = wanted_count as u32;
-    let number_count =
-        whole_count as usize + usize::from(wanted_count - f64::from(whole_count) >= 0.5);
+    // Halves up, as PHP rounds it: of a number from 1 up the sum is exact,
+    // or past the next whole one either way.
+    let number_count = (wanted_count + 0.5) as u32 as usize;
     let signed_step = if start_float > last_float {
         -float_step
     } else {

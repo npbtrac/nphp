@@ -107,7 +107,21 @@ impl ArrayValue {
         #[cfg(any(not(nphp_runtime), nphp_takes_spares))]
         if item_count >= RUN_STEP && has_fused_path() {
             // Safety: the processor has AVX2.
-            return unsafe { ArrayValue::create_run_widely(item_count, item_run) };
+            return unsafe {
+                if item_run.item_mark == FIRST_BLOCK_MARK {
+                    ArrayValue::create_run_widely::<FIRST_BLOCK_MARK>(
+                        item_count,
+                        (item_run.first_number, item_run.number_step),
+                        (item_run.least_number, item_run.number_bits),
+                    )
+                } else {
+                    ArrayValue::create_run_widely::<INTEGER_MARK>(
+                        item_count,
+                        (item_run.first_number, item_run.number_step),
+                        (0, 0),
+                    )
+                }
+            };
         }
         let mut list_filler = ListFiller::create_filler(item_count)?;
         let mut item_number = item_run.first_number;
@@ -119,34 +133,29 @@ impl ArrayValue {
         Some(list_filler.finish_list())
     }
 
-    /// [`Self::create_run_list`] of [`RUN_STEP`] values or more.
+    /// [`Self::create_run_list`] of [`RUN_STEP`] values or more, all of one
+    /// type: the first number and the step, and what an [`ItemRun`] says of
+    /// strings.
     ///
     /// # Safety
     /// The processor has AVX2.
     #[cfg(any(not(nphp_runtime), nphp_takes_spares))]
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn create_run_widely(item_count: usize, item_run: ItemRun) -> Option<ArrayValue> {
-        let ItemRun {
-            item_mark,
-            first_number,
-            number_step,
-            ..
-        } = item_run;
+    unsafe fn create_run_widely<const ITEM_MARK: u8>(
+        item_count: usize,
+        (first_number, number_step): (i64, i64),
+        (least_number, number_bits): (i64, i64),
+    ) -> Option<ArrayValue> {
         // Safety: the processor has AVX2.
         let array_value = unsafe {
-            if item_mark == FIRST_BLOCK_MARK {
-                let most_number = item_run.least_number.wrapping_add(item_run.number_bits);
-                ArrayValue::start_wide_list::<FIRST_BLOCK_MARK>(
-                    item_count,
-                    most_number,
-                    item_run.number_bits,
-                )?
-            } else {
-                ArrayValue::start_wide_list::<INTEGER_MARK>(item_count, 0, 0)?
-            }
+            ArrayValue::start_wide_list::<ITEM_MARK>(
+                item_count,
+                least_number.wrapping_add(number_bits),
+                number_bits,
+            )?
         };
-        let mark_lane = i64::from(item_mark);
+        let mark_lane = i64::from(ITEM_MARK);
         let mut first_pair = create_pair(
             (mark_lane, first_number),
             (mark_lane, first_number.wrapping_add(number_step)),
@@ -240,7 +249,7 @@ impl ArrayValue {
     /// The processor has AVX2.
     #[cfg(any(not(nphp_runtime), nphp_takes_spares))]
     #[target_feature(enable = "avx2")]
-    #[inline(never)]
+    #[inline]
     unsafe fn start_wide_list<const ITEM_MARK: u8>(
         item_count: usize,
         most_number: i64,
@@ -278,10 +287,16 @@ impl ArrayValue {
                     .find_items()
                     .add(item_count - RUN_STEP)
                     .cast::<__m256i>();
-                while pair_start < last_start {
+                for _ in 0..(item_count - 1) / (2 * RUN_STEP) {
                     joined_bits = _mm256_or_si256(joined_bits, find_bits(pair_start));
                     joined_bits = _mm256_or_si256(joined_bits, find_bits(pair_start.add(1)));
-                    pair_start = pair_start.add(2);
+                    joined_bits = _mm256_or_si256(joined_bits, find_bits(pair_start.add(2)));
+                    joined_bits = _mm256_or_si256(joined_bits, find_bits(pair_start.add(3)));
+                    pair_start = pair_start.add(4);
+                }
+                if pair_start < last_start {
+                    joined_bits = _mm256_or_si256(joined_bits, find_bits(pair_start));
+                    joined_bits = _mm256_or_si256(joined_bits, find_bits(pair_start.add(1)));
                 }
                 joined_bits = _mm256_or_si256(joined_bits, find_bits(last_start));
                 joined_bits = _mm256_or_si256(joined_bits, find_bits(last_start.add(1)));
@@ -305,15 +320,62 @@ impl ArrayValue {
             Some(header_address) => header_address,
             None => ArrayValue::create_run_block(spare_item, item_count)?,
         };
+        // Safety: a block of ours, with room for as many values, which the
+        // caller writes.
+        Some(unsafe { ArrayValue::write_list_header(header_address, item_count) })
+    }
+
+    /// The header of a list as long as its room, used once.
+    ///
+    /// # Safety
+    /// A block with room for `item_count` values, which are there or are
+    /// written next.
+    #[allow(dead_code)]
+    #[inline(always)]
+    unsafe fn write_list_header(
+        header_address: NonNull<ArrayHeader>,
+        item_count: usize,
+    ) -> ArrayValue {
         let use_word = 1
             | u64::from(ARRAY_KIND) << 32
             | u64::from(LIST_FORM) << 40
             | u64::from(find_room_marks(item_count as u32)) << 48;
         let count_word = item_count as u64 | (item_count as u64) << 32;
         let header_words = [use_word, count_word, item_count as u64, item_count as u64];
-        // Safety: a block of ours, with room for as many values.
+        // Safety: the caller's.
         unsafe { header_address.cast::<[u64; 4]>().write(header_words) };
-        Some(ArrayValue { header_address })
+        ArrayValue { header_address }
+    }
+
+    /// A list of `item_count` values, one at least, each written over the
+    /// one at its place in the list it takes the place of, when that one is
+    /// as long and used once. `None` when it isn't, with nothing changed,
+    /// and past a memory limit of `create_item`.
+    #[cfg(not(nphp_runtime))]
+    #[inline(always)]
+    pub fn rewrite_list(
+        item_count: usize,
+        mut create_item: impl FnMut() -> Option<ItemValue>,
+    ) -> Option<ArrayValue> {
+        let spare_item = ItemValue::take_spare_item()?;
+        let array_view = spare_item.find_array_mut()?.find_view();
+        let array_header = array_view.find_header();
+        if array_header.use_count != 1
+            || array_header.block_form != LIST_FORM
+            || array_header.room_count as usize != item_count
+            || array_header.used_count as usize != item_count
+        {
+            return None;
+        }
+        let (header_address, item_start) = (array_view.header_address, array_view.find_items());
+        for place_index in 0..item_count {
+            // Safety: a used place of a list nothing else uses.
+            unsafe { *item_start.add(place_index) = create_item()? };
+        }
+        // Its use of the block is the new list's.
+        core::mem::forget(core::mem::replace(spare_item, ItemValue::NO_VALUE));
+        // Safety: the block has as many values.
+        Some(unsafe { ArrayValue::write_list_header(header_address, item_count) })
     }
 
     /// A block for a list of `item_count` values: that of the list it takes
@@ -1562,27 +1624,29 @@ impl TableFiller {
         let hash_seed = self.hash_seed;
         let (key_start, hash_start) = (self.key_start, self.hash_start);
         let (index_start, index_mask) = (self.index_start, self.index_mask);
-        let first_place = self.used_count as usize;
-        for place_index in first_place..first_place + written_count {
+        let first_number = self.used_count as usize + 1;
+        // Counted from 1, as the index has them.
+        for place_number in first_number..first_number + written_count {
             // Safety: the caller's promise; the index is never full.
             unsafe {
-                let key_word = *key_start.add(place_index);
+                let key_word = *key_start.add(place_number - 1);
                 let key_hash = hash_table_word::<IS_TEXT>(hash_seed, key_word);
-                *hash_start.add(place_index) = key_hash;
+                *hash_start.add(place_number - 1) = key_hash;
                 let mut index_position = key_hash & index_mask;
                 loop {
-                    let place_number = usize::from(*index_start.add(index_position as usize));
-                    if place_number == 0 {
+                    let held_number = usize::from(*index_start.add(index_position as usize));
+                    if held_number == 0 {
                         break;
                     }
-                    if *hash_start.add(place_number - 1) == key_hash
-                        && *key_start.add(place_number - 1) == key_word
+                    core::hint::cold_path();
+                    if *hash_start.add(held_number - 1) == key_hash
+                        && *key_start.add(held_number - 1) == key_word
                     {
-                        return place_index - first_place;
+                        return place_number - first_number;
                     }
                     index_position = (index_position + 1) & index_mask;
                 }
-                *index_start.add(index_position as usize) = place_index as u8 + 1;
+                *index_start.add(index_position as usize) = place_number as u8;
             }
         }
         written_count

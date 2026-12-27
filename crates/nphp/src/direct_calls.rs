@@ -9,11 +9,11 @@ use super::number_steps::replace_value;
 #[cfg(not(nphp_runtime))]
 use super::release_given_value;
 use super::{ScriptValue, ValueOperand, create_number_value, write_known_number};
-use crate::array_blocks::ArrayView;
 #[cfg(not(nphp_runtime))]
 use crate::array_blocks::TableKey;
+use crate::array_blocks::{ArrayKey, ArrayView};
 #[cfg(not(nphp_runtime))]
-use crate::array_items::call_with_spare;
+use crate::array_items::lend_spare;
 #[cfg(not(nphp_runtime))]
 use crate::array_looks::{has_joined_key, is_number_look, look_at_numbers};
 use crate::number_functions::{
@@ -308,10 +308,18 @@ impl NumberRoutine {
     pub(super) fn find_array_call(
         function_number: i64,
         argument_count: u32,
-        operand_items: &[PackedOperand; MOST_OPERANDS],
+        (target_slot, operand_items): (u16, &[PackedOperand; MOST_OPERANDS]),
     ) -> Option<NumberRoutine> {
+        let given_operands = &operand_items[..(argument_count as usize).min(MOST_OPERANDS)];
+        if gives_new_array(function_number)
+            && !given_operands
+                .iter()
+                .any(|packed_operand| packed_operand.0 & !MOVED_MARK == target_slot)
+        {
+            return NumberRoutine::find_renewing_call(function_number, argument_count);
+        }
         // The tests of a key, with their values where they mostly are.
-        let is_usual = operand_items[..(argument_count as usize).min(MOST_OPERANDS)]
+        let is_usual = given_operands
             .iter()
             .enumerate()
             .all(|(argument_index, packed_operand)| {
@@ -328,11 +336,43 @@ impl NumberRoutine {
                 (KEY_EXISTS_FUNCTION, 2) => test_key_directly::<KEY_EXISTS_FUNCTION, 2>,
                 (NAMED_KEY_FUNCTION, 2) => test_key_directly::<NAMED_KEY_FUNCTION, 2>,
                 (JOINED_KEY_LOOK, 3) => test_key_directly::<JOINED_KEY_LOOK, 3>,
+                (FIRST_KEY_FUNCTION, 1) => read_end_directly::<FIRST_KEY_FUNCTION>,
+                (LAST_KEY_FUNCTION, 1) => read_end_directly::<LAST_KEY_FUNCTION>,
+                (FIRST_VALUE_FUNCTION, 1) => read_end_directly::<FIRST_VALUE_FUNCTION>,
+                (LAST_VALUE_FUNCTION, 1) => read_end_directly::<LAST_VALUE_FUNCTION>,
+                (IS_LIST_FUNCTION, 1) => read_end_directly::<IS_LIST_FUNCTION>,
                 _ => return NumberRoutine::find_any_call(function_number, argument_count),
             };
             return Some(NumberRoutine(test_routine));
         }
         NumberRoutine::find_any_call(function_number, argument_count)
+    }
+
+    /// [`Self::find_array_call`] of a function that gives a new array, whose
+    /// target is none of its values.
+    #[cfg(not(nphp_runtime))]
+    fn find_renewing_call(function_number: i64, argument_count: u32) -> Option<NumberRoutine> {
+        macro_rules! pick_routine {
+            ($($function_name:ident: $count:literal,)*) => {
+                match (function_number, argument_count) {
+                    $(($function_name, $count) => {
+                        renew_array_directly::<{ $function_name }, $count> as CallRoutine
+                    })*
+                    _ => return None,
+                }
+            };
+        }
+        Some(NumberRoutine(pick_routine! {
+            LIST_KEYS_FUNCTION: 1,
+            LIST_KEYS_FUNCTION: 2,
+            LIST_KEYS_FUNCTION: 3,
+            LIST_VALUES_FUNCTION: 1,
+            COUNT_VALUES_FUNCTION: 1,
+            COLUMN_FUNCTION: 2,
+            COLUMN_FUNCTION: 3,
+            RANGE_FUNCTION: 2,
+            RANGE_FUNCTION: 3,
+        }))
     }
 
     /// [`Self::find_array_call`] with the values anywhere.
@@ -469,6 +509,66 @@ fn test_key_directly<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
     call_array_directly::<FUNCTION_NUMBER, ARGUMENT_COUNT>(slot_cells, constant_values, call_place)
 }
 
+/// The routine of a function that reads an end of an array in a slot: a
+/// whole number or a boolean here, with nothing to keep for a call, anything
+/// else in [`call_array_directly`].
+#[cfg(not(nphp_runtime))]
+fn read_end_directly<const FUNCTION_NUMBER: i64>(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    call_place: &NumberPlace,
+) -> bool {
+    // A boolean as its number: a value built in memory would be written in
+    // parts and read whole, for which a processor waits.
+    let find_end = || {
+        let array_view = slot_cells
+            .get(usize::from(call_place.operand_items[0].0))?
+            .view_array()?;
+        let place_items = array_view.read_place_items();
+        let place_index = if matches!(FUNCTION_NUMBER, LAST_KEY_FUNCTION | LAST_VALUE_FUNCTION) {
+            place_items.len().wrapping_sub(1)
+        } else {
+            0
+        };
+        let end_item = place_items
+            .get(place_index)
+            .filter(|end_item| !end_item.is_unset())?;
+        if matches!(FUNCTION_NUMBER, FIRST_VALUE_FUNCTION | LAST_VALUE_FUNCTION) {
+            // A reference is no whole number.
+            return end_item.read_whole();
+        }
+        let has_list_form = array_view.is_list();
+        if FUNCTION_NUMBER == IS_LIST_FUNCTION {
+            return if has_list_form {
+                // With no place emptied its keys are those of its places.
+                (array_view.count_elements() == place_items.len()).then_some(1)
+            } else {
+                // Some key is 0 in a list, so the first one is.
+                (array_view.find_place_key(0) != ArrayKey::WholeNumber(0)).then_some(0)
+            };
+        }
+        if has_list_form {
+            return Some(place_index as i64);
+        }
+        match array_view.find_place_key(place_index) {
+            ArrayKey::WholeNumber(key_number) => Some(key_number),
+            ArrayKey::TextKey(_) => None,
+        }
+    };
+    if let Some(end_number) = find_end()
+        && let Some(target_cell) = slot_cells.get_mut(usize::from(call_place.target_slot))
+        && is_plain_value(target_cell)
+    {
+        if FUNCTION_NUMBER == IS_LIST_FUNCTION {
+            target_cell.write_unheld(ScriptValue::BooleanValue(end_number != 0));
+        } else {
+            target_cell.write_unheld(ScriptValue::IntegerNumber(end_number));
+        }
+        return true;
+    }
+    call_array_directly::<FUNCTION_NUMBER, 1>(slot_cells, constant_values, call_place)
+}
+
 /// The routine of a look at a range: numbers here, with nothing to keep for
 /// a call and nothing to let go of, anything else in
 /// [`call_array_directly`].
@@ -500,8 +600,28 @@ fn look_directly<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
     call_array_directly::<FUNCTION_NUMBER, ARGUMENT_COUNT>(slot_cells, constant_values, call_place)
 }
 
-/// The routine of one function on arrays with that many values, each where
-/// it is.
+/// What one function on arrays gives for that many values, each where it is.
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn give_array_value<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
+    slot_cells: &[ScriptValue],
+    constant_values: &[ScriptValue],
+    call_place: &NumberPlace,
+) -> Option<ScriptValue> {
+    call_quick_array(
+        FUNCTION_NUMBER,
+        ARGUMENT_COUNT,
+        #[inline(always)]
+        |argument_index| {
+            call_place.operand_items[argument_index as usize]
+                .find_value(slot_cells, constant_values)
+        },
+        // Never called: no function here takes a random number.
+        |last_number| last_number,
+    )
+}
+
+/// The routine of one function on arrays with that many values.
 #[cfg(not(nphp_runtime))]
 #[inline(never)]
 fn call_array_directly<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
@@ -509,52 +629,66 @@ fn call_array_directly<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
     constant_values: &[ScriptValue],
     call_place: &NumberPlace,
 ) -> bool {
-    let give_value = |slot_cells: &[ScriptValue]| {
-        call_quick_array(
-            FUNCTION_NUMBER,
-            ARGUMENT_COUNT,
-            #[inline(always)]
-            |argument_index| {
-                call_place.operand_items[argument_index as usize]
-                    .find_value(slot_cells, constant_values)
-            },
-            // Never called: no function here takes a random number.
-            |last_number| last_number,
-        )
-    };
-    let given_value = if const { gives_new_array(FUNCTION_NUMBER) }
-        && !call_place.operand_items[..ARGUMENT_COUNT as usize]
-            .iter()
-            .any(|packed_operand| packed_operand.0 & !MOVED_MARK == call_place.target_slot)
-    {
-        call_with_spare(slot_cells, usize::from(call_place.target_slot), give_value)
-    } else {
-        give_value(slot_cells)
-    };
-    let Some(given_value) = given_value else {
+    let Some(given_value) = give_array_value::<FUNCTION_NUMBER, ARGUMENT_COUNT>(
+        slot_cells,
+        constant_values,
+        call_place,
+    ) else {
         return false;
     };
-    let joined_marks = call_place
-        .operand_items
-        .iter()
-        .fold(0, |joined_marks, packed_operand| {
-            joined_marks | packed_operand.0
-        });
-    if joined_marks & MOVED_MARK != 0 {
-        for packed_operand in call_place.operand_items {
-            if packed_operand.0 & MOVED_MARK != 0
-                && let Some(moved_cell) =
-                    slot_cells.get_mut(usize::from(packed_operand.0 ^ MOVED_MARK))
-            {
-                release_given_value(moved_cell);
-            }
-        }
-    }
+    release_moved_operands::<ARGUMENT_COUNT>(slot_cells, call_place);
     let Some(target_cell) = slot_cells.get_mut(usize::from(call_place.target_slot)) else {
         return false;
     };
     replace_value(target_cell, given_value);
     true
+}
+
+/// The routine of one function that gives a new array, where the target is
+/// none of its values: the array takes the block of the one there, when it
+/// can.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn renew_array_directly<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    call_place: &NumberPlace,
+) -> bool {
+    let target_index = usize::from(call_place.target_slot);
+    let Some(target_cell) = slot_cells.get_mut(target_index) else {
+        return false;
+    };
+    let mut spare_item = core::mem::replace(target_cell, ScriptValue::NoValue);
+    let given_value = lend_spare(&mut spare_item, || {
+        give_array_value::<FUNCTION_NUMBER, ARGUMENT_COUNT>(slot_cells, constant_values, call_place)
+    });
+    let Some(target_cell) = slot_cells.get_mut(target_index) else {
+        return false;
+    };
+    // Nothing is there now.
+    let Some(given_value) = given_value else {
+        target_cell.write_unheld(spare_item);
+        return false;
+    };
+    target_cell.write_unheld(given_value);
+    release_moved_operands::<ARGUMENT_COUNT>(slot_cells, call_place);
+    true
+}
+
+/// Lets go of a call's values that nothing uses after it.
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn release_moved_operands<const ARGUMENT_COUNT: u32>(
+    slot_cells: &mut [ScriptValue],
+    call_place: &NumberPlace,
+) {
+    for packed_operand in &call_place.operand_items[..ARGUMENT_COUNT as usize] {
+        if packed_operand.0 & MOVED_MARK != 0
+            && let Some(moved_cell) = slot_cells.get_mut(usize::from(packed_operand.0 ^ MOVED_MARK))
+        {
+            release_given_value(moved_cell);
+        }
+    }
 }
 
 /// Whether a function's quick rules know strings.

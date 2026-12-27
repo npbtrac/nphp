@@ -1688,15 +1688,16 @@ fn find_direct_call(
                         packed_operand
                     };
                 }
+                let target_slot = find_slots([target_slot])?[0];
                 let number_routine = NumberRoutine::find_array_call(
                     find_array_number(function_place),
                     argument_count.into(),
-                    &operand_items,
+                    (target_slot, &operand_items),
                 )?;
                 return Some(NumberStep::CallDirect {
                     number_routine,
                     call_place: NumberPlace {
-                        target_slot: find_slots([target_slot])?[0],
+                        target_slot,
                         operand_items,
                     },
                     next_index,
@@ -6152,6 +6153,24 @@ fn starts_with_numbers(
     number_count >= LEAST_STEPS_TO_LEAVE
 }
 
+/// The float at a place of a list in a slot; `None` for anything else.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn read_list_float(
+    slot_cells: &[ScriptValue],
+    container_slot: u16,
+    place_index: usize,
+) -> Option<f64> {
+    let Some(ScriptValue::ArrayItems(array_value)) = slot_cells.get(usize::from(container_slot))
+    else {
+        return None;
+    };
+    match array_value.find_view().read_list_items()?.get(place_index) {
+        Some(&ScriptValue::FloatNumber(found_float)) => Some(found_float),
+        _ => None,
+    }
+}
+
 /// Gives a slot another kind of value than it has. Slots that hold now a
 /// whole number, now a float do so at once; only a string or an array, to
 /// be let go of, is for a function out of the loop.
@@ -9670,7 +9689,18 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     read_nearby_keyed(slot_cells, container_slot, i64::from(offset_value))
                 {
                     write_whole!(target_slot, found_number);
-                } else if !read_character_into(
+                    step_index += 1;
+                    go_on!();
+                }
+                #[cfg(not(nphp_runtime))]
+                if let Some(found_float) =
+                    read_list_float(slot_cells, container_slot, offset_value as usize)
+                {
+                    write_float!(target_slot, found_float);
+                    step_index += 1;
+                    go_on!();
+                }
+                if !read_character_into(
                     slot_cells,
                     [u32::from(target_slot), u32::from(container_slot)],
                     i64::from(offset_value),
@@ -9925,6 +9955,13 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 {
                     write_whole!(first_target, found_number);
                     add_then!(found_number, second_target, second_left, step_index + 1);
+                }
+                #[cfg(not(nphp_runtime))]
+                if let Some(found_float) =
+                    read_list_float(slot_cells, container_slot, offset_value as usize)
+                {
+                    write_float!(first_target, found_float);
+                    add_float_then!(found_float, second_target, second_left, step_index + 1);
                 }
                 if !read_character_into(
                     slot_cells,
