@@ -368,6 +368,8 @@ struct ProgramReader {
     links_variables: bool,
     /// [`ScriptProgram::shares_names`].
     shares_names: bool,
+    /// Where that is done first.
+    shared_name_place: Option<CallPlace>,
     static_count: usize,
     /// Whether an element of a variable found by name is written, in the
     /// array that is in the variable.
@@ -440,6 +442,12 @@ impl ProgramReader {
             && uses_eval
         {
             return Err(refuse_named_reference(global_place));
+        }
+        if let Some(shared_name_place) = &self.shared_name_place
+            && uses_eval
+            && self.uses_globals
+        {
+            return Err(refuse_named_reference(shared_name_place));
         }
         let mut script_scope = self.scope_items.swap_remove(0);
         script_scope.refuse_named_references(uses_eval)?;
@@ -1592,7 +1600,7 @@ impl<'reader> FileParser<'reader> {
         self.program_reader.mark_any_variable();
         self.program_reader.scope_items[0].finds_variables_by_name = true;
         self.program_reader.uses_globals = true;
-        self.program_reader.shares_names = true;
+        self.note_shared_name(line_number);
         statement_list.push(ScriptStatement::EvaluateExpression(
             ScriptExpression::LinkNames {
                 name_value,
@@ -2403,6 +2411,20 @@ impl<'reader> FileParser<'reader> {
             .get_or_insert(reference_place);
     }
 
+    /// Notes that a variable found by its name is given a reference. It may
+    /// be one of the script's own, which code that arrives while the script
+    /// runs reads as plain ones.
+    fn note_shared_name(&mut self, line_number: u32) {
+        let shared_name_place = CallPlace {
+            file_name: self.file_name.to_string(),
+            line_number,
+        };
+        self.program_reader.shares_names = true;
+        self.program_reader
+            .shared_name_place
+            .get_or_insert(shared_name_place);
+    }
+
     /// Notes a reference of a variable found by its name, which code that
     /// arrives while the script runs can't have yet.
     fn check_shared_target(
@@ -2418,7 +2440,7 @@ impl<'reader> FileParser<'reader> {
             return Ok(shared_target);
         }
         if cfg!(not(nphp_runtime)) {
-            self.program_reader.shares_names = true;
+            self.note_shared_name(mark_line);
             return Ok(shared_target);
         }
         Err(self.create_error(

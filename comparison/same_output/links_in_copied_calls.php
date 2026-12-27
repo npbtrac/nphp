@@ -69,3 +69,53 @@ for ($turn_index = 0; $turn_index < 3; $turn_index++) {
     echo add_marks($given_mark), add_marks($given_mark, $other_mark, 'd');
     echo add_marks($given_mark, third_mark: 'e'), $given_mark, $other_mark, "\n";
 }
+
+// A copied call that gives the variable on, and one that lets go of it.
+function add_total(&$given_total, $given_number)
+{
+    $given_total += $given_number;
+}
+function chain_totals(&$given_value)
+{
+    add_total($given_value, 10);
+    return compact('given_value')['given_value'];
+}
+function drop_value(&$given_value)
+{
+    unset($given_value);
+    $given_value = 'local';
+}
+echo chain_totals($chained_total), $chained_total, "\n";
+drop_value($chained_total);
+for ($turn_index = 0; $turn_index < 3; $turn_index++) {
+    chain_totals($chained_total);
+    drop_value($chained_total);
+}
+echo $chained_total, "\n";
+
+// Beside functions that are called and never declared, a name is still
+// compared with those of the function it is in.
+function choose_later($later_number)
+{
+    if ($later_number > 9) {
+        never_declared($later_number);
+        never_declared_too($later_number);
+    }
+    return $later_number;
+}
+function set_by_name($variable_name, $new_value)
+{
+    global $$variable_name;
+    $$variable_name = $new_value;
+    return $new_value;
+}
+function hold_other($held_value, $held_name)
+{
+    return $held_name . $held_value;
+}
+$new_value = 'script';
+$variable_name = 'own';
+foreach (['new_value', 'later_total', 'variable_name', 'held_name', 'new_value'] as $way_number => $loop_name) {
+    echo set_by_name($loop_name, choose_later($way_number)), $new_value, $variable_name, "\n";
+}
+echo hold_other($later_total, $held_name), "\n";

@@ -1635,13 +1635,12 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         }
     }
     mark_shared_variables(script_program, &shared_slot_map);
+    block_compiler.shared_slot_map = Rc::new(shared_slot_map);
     #[cfg(not(nphp_runtime))]
     if script_program.shares_names {
         block_compiler.named_read_slots = script_program.changes_named_items.then(Vec::new);
-        block_compiler.linked_body_items =
-            find_linked_bodies(script_program, &shared_slot_map, &mut block_compiler);
+        block_compiler.linked_body_items = find_linked_bodies(script_program, &mut block_compiler);
     }
-    block_compiler.shared_slot_map = shared_slot_map;
     block_compiler.named_read_slots = script_program.changes_named_items.then(Vec::new);
     block_compiler.is_arriving_code = script_program.is_arriving_code;
     block_compiler.slot_count = block_compiler.outside_end;
@@ -2306,7 +2305,7 @@ struct BlockCompiler {
     /// more than its own.
     written_names: Option<Rc<ScopeNames>>,
     /// The variables used with `&`, in every scope.
-    shared_slot_map: SharedSlotMap,
+    shared_slot_map: Rc<SharedSlotMap>,
     /// The names of the script's own variables that `$GLOBALS[<name>]`
     /// gives, by the index their operand has ([`GLOBAL_NAME_BASE`]), and
     /// the slot of one written in the script.
@@ -2973,6 +2972,8 @@ struct NameLink {
     name_slot: u32,
     linked_slot: u32,
     line_number: u32,
+    /// The layout of the function's frames.
+    own_frame: u32,
 }
 
 /// Where a copy that starts with a [`NameLink`] goes for any other name:
@@ -3454,9 +3455,9 @@ fn find_inline_bodies(
 #[cfg(not(nphp_runtime))]
 fn find_linked_bodies(
     script_program: &ScriptProgram,
-    shared_slot_map: &SharedSlotMap,
     block_compiler: &mut BlockCompiler,
 ) -> Vec<Option<InlineBody>> {
+    let shared_slot_map = Rc::clone(&block_compiler.shared_slot_map);
     let mut looked_body_items = vec![false; script_program.function_items.len()];
     for call_target in &block_compiler.call_target_items {
         for &body_index in &call_target.body_items {
@@ -3507,7 +3508,14 @@ fn find_linked_bodies(
                 return None;
             }
             linked_slots.push(*linked_slot as u32);
+            // A function that is only called has no frame.
+            let earlier_items = &script_program.function_items[..function_index];
+            let earlier_count = earlier_items
+                .iter()
+                .filter(|script_function| script_function.function_body.is_some())
+                .count();
             name_link = Some(NameLink {
+                own_frame: earlier_count as u32 + 1,
                 name_slot: variable_slot as u32,
                 linked_slot: *linked_slot as u32,
                 line_number: *line_number,
@@ -3521,14 +3529,18 @@ fn find_linked_bodies(
             linked_slots,
             name_link,
         };
-        create_inline_body(
+        // The calls in it give their functions what its variables are.
+        block_compiler.current_function = Some(function_index as u32);
+        let inline_body = create_inline_body(
             script_program,
             (function_index, is_looked_for),
             Some(shared_scope),
             (true, &mut true),
             Some((linked_body, linked_statements.map(Vec::as_slice))),
             block_compiler,
-        )
+        );
+        block_compiler.current_function = None;
+        inline_body
     };
     looked_body_items
         .into_iter()
@@ -8257,7 +8269,7 @@ impl BlockCompiler {
                 frame_index: GLOBAL_FRAME,
                 is_stored: false,
                 checked_slot,
-                own_frame: inline_body.function_index + 1,
+                own_frame: name_link.own_frame,
             },
             create_place(name_link.line_number, [0, 0]),
         );
@@ -9715,7 +9727,7 @@ impl BlockCompiler {
             surely_set_slots: Vec::new(),
             unset_scope: UnsetScope::default(),
             written_names: None,
-            shared_slot_map: SharedSlotMap::create_empty(),
+            shared_slot_map: Rc::new(SharedSlotMap::create_empty()),
             makes_arriving: false,
             #[cfg(not(nphp_runtime))]
             closure_sources: None,
