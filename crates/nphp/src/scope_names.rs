@@ -172,8 +172,8 @@ impl ScopeNames {
     }
 
     /// The names that no other scope shares, each with its slot.
-    pub fn list_own_names(&self) -> impl Iterator<Item = (usize, &str)> {
-        (self.shared_count..).zip(self.own_names.iter().map(|own_name| &**own_name))
+    pub fn list_own_names(&self) -> impl Iterator<Item = (usize, &Rc<str>)> {
+        (self.shared_count..).zip(&self.own_names)
     }
 
     fn find_byte_slot(&self, name_bytes: &[u8]) -> Option<usize> {

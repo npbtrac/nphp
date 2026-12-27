@@ -52,7 +52,7 @@ use crate::script_error::ScriptError;
 use crate::script_program::IncludeKind;
 use crate::script_interpreter::{
     CodeSource, ErrorHandler, HandlerValue, EvalHost, EvalPlace, FatalReport, InstructionFailure,
-    NamedPairs, NamedValues, copy_path_text,
+    MadePairs, NamedPairs, NamedValues, copy_path_text,
     RunStop, ShutdownCall,
     FewArguments, SharedWorld, ThrownError, TraceFrame, call_eval_function, find_eval_parameter,
     describe_function_failure, run_eval_in,
@@ -250,7 +250,7 @@ impl CompiledHost {
     fn write_left_names(
         &self,
         left_values: Option<&NamedValues>,
-        made_values: &[(Box<[u8]>, ScriptValue)],
+        made_values: &[(Rc<[u8]>, ScriptValue)],
     ) -> Result<(), InstructionFailure> {
         for (variable_name, left_value) in left_values.into_iter().flatten() {
             self.write_variable(variable_name, left_value)?;
@@ -297,7 +297,7 @@ impl CompiledHost {
 #[derive(Default)]
 pub(crate) struct IncludedStore {
     /// Each with the number of the file among those included.
-    other_paths: alloc::collections::BTreeMap<String, u32>,
+    other_paths: crate::script_program::sorted_map::SortedMap<String, u32>,
 }
 
 impl IncludedStore {
@@ -557,7 +557,7 @@ impl EvalHost for CompiledHost {
     fn give_script_names(
         &mut self,
         left_values: Option<NamedValues>,
-        made_values: NamedPairs,
+        made_values: MadePairs,
     ) -> Result<(), InstructionFailure> {
         self.write_left_names(left_values.as_ref(), &made_values)
     }

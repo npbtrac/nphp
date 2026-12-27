@@ -56,8 +56,14 @@ FAR_LINE = "# far: the script nearest to its limit takes none from here on."
 # The script with the least room under its memory limit: what it takes
 # stands together, before what only others take.
 NEAREST_SCRIPT = "script-epic-12-include.php"
-# Parts with loops whose steps no whole script has.
+# Parts with loops whose steps no whole script has. Of the functions only
+# they take, those that read and compile code (READING_PATTERN) are no
+# loop's: they run once for each text.
 MEASURED_PARTS = (COMPARISON_FOLDER / "parts-epic-19/links-in-eval.php",)
+READING_PATTERN = re.compile(
+    r"13script_reader|12source_lexer|15script_bytecode|14script_program"
+    r"|12program_walk|16shared_variables|9keep_code|13read_new_code"
+)
 
 PTRACE_TRACEME = 0
 PTRACE_CONT = 7
@@ -299,6 +305,14 @@ def write_used_functions(binary_path, keeps_parts):
                 reached_items = find_reached_items(
                     run_arguments, piece_functions, script_path.parent, True
                 )
+                if script_path.name in [part_path.name for part_path in MEASURED_PARTS]:
+                    read_items = {
+                        file_address
+                        for file_address in reached_items
+                        if READING_PATTERN.search(piece_functions[file_address])
+                    }
+                    piece_counts[2].update(read_items)
+                    reached_items = set(reached_items) - read_items
                 for group_number in group_numbers:
                     piece_counts[group_number].update(reached_items)
     write_list(LIST_PATH, function_items, use_counts)

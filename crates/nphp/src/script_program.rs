@@ -832,7 +832,7 @@ impl FunctionBody {
         self.variable_names
             .list_own_names()
             .take(self.parameter_items.len())
-            .map(|(_, parameter_name)| parameter_name)
+            .map(|(_, parameter_name)| &**parameter_name)
     }
 }
 

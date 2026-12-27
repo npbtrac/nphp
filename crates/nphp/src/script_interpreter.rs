@@ -2338,7 +2338,7 @@ pub(crate) trait EvalHost {
     fn give_script_names(
         &mut self,
         left_values: Option<NamedValues>,
-        made_values: NamedPairs,
+        made_values: MadePairs,
     ) -> Result<(), InstructionFailure>;
     /// `$GLOBALS[<name>]`: a copy of the value of the script's own variable
     /// of this name, or with `is_taken` the array it had, with `[]` left
@@ -2550,6 +2550,9 @@ pub(crate) type NamedValues = crate::scope_names::NamedItems<ScriptValue>;
 
 /// Names, each with a value, in order.
 pub(crate) type NamedPairs = Vec<(Box<[u8]>, ScriptValue)>;
+/// Variables code that arrived made, each with the name its program has:
+/// nothing copies it.
+pub(crate) type MadePairs = Vec<(Rc<[u8]>, ScriptValue)>;
 
 /// Takes a constant's name and value.
 type ConstantVisitor<'visit> =
@@ -18855,7 +18858,7 @@ pub(crate) struct EvalOutcome {
     pub(crate) eval_value: ScriptValue,
     /// The variables it made, by name, and what it left in those the scope
     /// made by name.
-    pub(crate) made_values: NamedPairs,
+    pub(crate) made_values: MadePairs,
     /// What the variables [`EvalHost::take_named_values`] gave are now;
     /// `None` when the code took none of them.
     pub(crate) left_values: Option<NamedValues>,
@@ -19310,18 +19313,20 @@ fn split_left_values(
     left_cells: &mut [ScriptValue],
     left_scope: NamedValues,
     given_slots: &[usize],
-) -> (Option<NamedValues>, NamedPairs) {
+) -> (Option<NamedValues>, MadePairs) {
     if script_program.shared_slot_items.is_some()
         && !script_program.variable_names.has_own_names()
         && left_scope.is_empty()
     {
-        return (None, NamedPairs::new());
+        return (None, MadePairs::new());
     }
-    let mut made_values = NamedPairs::new();
+    let mut made_values = MadePairs::new();
     let left_values = if script_program.shared_slot_items.is_none() {
         Some(left_scope)
     } else {
-        made_values.extend(left_scope);
+        let left_items = left_scope.into_iter();
+        made_values
+            .extend(left_items.map(|(name_bytes, left_value)| (name_bytes.into(), left_value)));
         None
     };
     for (slot_index, variable_name) in script_program.variable_names.list_own_names() {
@@ -19334,7 +19339,7 @@ fn split_left_values(
         if !matches!(left_value, ScriptValue::NoValue)
             || given_slots.binary_search(&slot_index).is_ok()
         {
-            made_values.push((variable_name.as_bytes().into(), left_value));
+            made_values.push((Rc::clone(variable_name).into(), left_value));
         }
     }
     (left_values, made_values)
@@ -19834,7 +19839,7 @@ impl EvalHost for ScriptInterpreter<'_> {
     fn give_script_names(
         &mut self,
         left_values: Option<NamedValues>,
-        made_values: NamedPairs,
+        made_values: MadePairs,
     ) -> Result<(), InstructionFailure> {
         if let Some(left_values) = left_values {
             self.give_named_values(left_values);

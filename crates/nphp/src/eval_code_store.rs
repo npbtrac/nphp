@@ -169,6 +169,7 @@ struct PieceTable {
 }
 
 impl PieceTable {
+    #[cfg_attr(not(nphp_runtime), inline(always))]
     fn find_piece(&self, code_bytes: &[u8]) -> Option<&KeptPiece> {
         if self.index_items.is_empty() {
             return None;
@@ -338,6 +339,7 @@ impl<CodeKind: KeptCode> EvalCodeStore<CodeKind> {
     /// The code kept for `code_bytes` at `eval_spot`, to run now. `None`
     /// too when its program runs already with other numbers (an `eval`
     /// inside itself): the text is read again then.
+    #[cfg_attr(not(nphp_runtime), inline(always))]
     pub(crate) fn find_code(
         &mut self,
         code_bytes: &[u8],
