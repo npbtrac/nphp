@@ -807,16 +807,21 @@ pub fn is_extension_function(lower_name: &[u8]) -> bool {
 
 /// The record of a place in code from `eval`, as nphp writes one for the
 /// program's own (`runtime/stop_reports.rs`): the line, the length of the
-/// path, 8 bytes for no copied call, the path.
+/// path, 8 bytes for no copied call, where the path is. The path comes
+/// after them.
 fn create_spot_record(call_path: &str, call_line: u32) -> Vec<u64> {
-    let mut record_words = Vec::with_capacity(2 + call_path.len().div_ceil(8));
+    const PATH_WORD: usize = crate::native_layout::PLACE_PATH_OFFSET / 8;
+    let mut record_words = Vec::with_capacity(PATH_WORD + 1 + call_path.len().div_ceil(8));
     record_words.push(u64::from(call_line) | (call_path.len() as u64) << 32);
+    record_words.push(0);
     record_words.push(0);
     for path_part in call_path.as_bytes().chunks(8) {
         let mut word_bytes = [0; 8];
         word_bytes[..path_part.len()].copy_from_slice(path_part);
         record_words.push(u64::from_le_bytes(word_bytes));
     }
+    // The words stay where they are, whoever holds the list.
+    record_words[PATH_WORD] = record_words[PATH_WORD + 1..].as_ptr() as u64;
     record_words
 }
 
