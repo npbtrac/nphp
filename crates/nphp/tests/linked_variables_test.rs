@@ -89,79 +89,99 @@ fn hide_test_folder(run_answer: RunAnswer, folder_text: &str) -> RunAnswer {
     }
 }
 
-const BESIDE_TEXT: &str = "\"&\", global or static beside eval, or a file whose name is worked out";
+/// `global`, `static` and references beside code that arrives while the
+/// script runs, and in it. More of it is checked against PHP in
+/// `comparison/same_output/eval_references.php`.
+#[test]
+fn link_beside_arriving_code() {
+    for (test_name, script_line, output_text) in [
+        (
+            "worked-name",
+            "function f($n) { global $$n; $$n++; } eval('$a = 2;'); f('a'); eval('echo $a;');",
+            "3",
+        ),
+        (
+            "global-element",
+            "function f() { $a = &$GLOBALS['b']; $a = 3; } eval('$b = 2;'); f(); eval('echo $b;'); echo $b;",
+            "33",
+        ),
+        (
+            "worked-element",
+            "function f($n) { $GLOBALS[$n] = &$a; $a = 7; } $p = 'part.php'; f('b'); include $p; echo $b;",
+            "7171",
+        ),
+        (
+            "eval-anywhere",
+            "function f() { global $a; $a++; return $a; } eval('$a = 2; echo f();'); echo f(), $a;",
+            "344",
+        ),
+        (
+            "eval-beside",
+            "function f() { static $a = 1; eval('$a += 2;'); return $a; } echo f(), f();",
+            "35",
+        ),
+        (
+            "worked-path",
+            "static $b = 4; $p = 'part.php'; include $p; echo $b;",
+            "4141",
+        ),
+        (
+            "eval-global",
+            "eval('function g() { global $a; return ++$a; }'); $a = 1; echo g(), g(), $a;",
+            "233",
+        ),
+        (
+            "eval-static",
+            "eval('function g() { static $a = 1; return $a++; }'); echo g(), g(), g();",
+            "123",
+        ),
+        (
+            "eval-static-top",
+            "for ($i = 0; $i < 3; $i++) { eval('static $a = 1; $a++; echo $a;'); } echo $a;",
+            "2222",
+        ),
+        (
+            "eval-reference",
+            "$a = 1; eval('$b = &$a;'); $b = 2; echo $a; eval('$a++; unset($b);'); echo $a, isset($b) ? 1 : 0;",
+            "230",
+        ),
+    ] {
+        let script_text = format!("<?php\n{script_line}\n");
+        let run_answer = run_both_modes(
+            test_name,
+            &[
+                ("main.php", &script_text),
+                ("part.php", "<?php $b .= 1; echo $b;"),
+            ],
+        );
+        assert_eq!(
+            run_answer.output_text, output_text,
+            "{test_name}: {run_answer:?}"
+        );
+        assert_eq!(run_answer.exit_code, Some(0), "{test_name}");
+    }
+}
 
 /// What nphp doesn't do yet stops the script before it runs, with its line.
 #[test]
 fn refuse_unbuilt_links() {
-    for (test_name, script_line, refusal_text) in [
-        (
-            "worked-name",
-            "function f($n) { global $$n; } eval('$a = 2;');",
-            BESIDE_TEXT,
-        ),
-        (
-            "global-element",
-            "function f() { $a = &$GLOBALS['b']; } eval('$b = 2;');",
-            BESIDE_TEXT,
-        ),
-        (
-            "worked-element",
-            "function f($n) { $GLOBALS[$n] = &$a; } $p = 'none.php'; include $p;",
-            BESIDE_TEXT,
-        ),
-        (
-            "globals-kept",
-            "function f() { static $GLOBALS; }",
-            "a static variable named $GLOBALS",
-        ),
-        (
-            "eval-anywhere",
-            "function f() { global $a; } eval('$a = 2;');",
-            BESIDE_TEXT,
-        ),
-        (
-            "eval-beside",
-            "function f() { static $a; eval('$a = 2;'); }",
-            BESIDE_TEXT,
-        ),
-        (
-            "worked-path",
-            "static $a; $p = 'none.php'; include $p;",
-            BESIDE_TEXT,
-        ),
-    ] {
-        let script_text = format!("<?php echo 'ran';\n{script_line}\n");
-        let run_answer = run_both_modes(test_name, &[("main.php", &script_text)]);
-        assert_eq!(
-            run_answer,
-            RunAnswer {
-                exit_code: Some(FAILURE_EXIT_CODE),
-                output_text: String::new(),
-                error_text: format!("nphp: not supported: {refusal_text} in main.php on line 2\n"),
-            },
-            "{test_name}"
-        );
-    }
-}
-
-/// Code from `eval` can't have them yet: it stops there.
-#[test]
-fn refuse_links_in_eval() {
-    for (test_name, eval_text) in [
-        ("eval-global", "function g() { global $a; }"),
-        ("eval-static", "function g() { static $a = 1; }"),
-        ("eval-static-top", "static $a = 1;"),
-    ] {
-        let script_text = format!("<?php echo 'ran';\neval('{eval_text}'); echo 'on';\n");
-        let run_answer = run_both_modes(test_name, &[("main.php", &script_text)]);
-        assert_eq!(run_answer.output_text, "ran", "{test_name}: {run_answer:?}");
-        assert_eq!(run_answer.exit_code, Some(FAILURE_EXIT_CODE), "{test_name}");
-        assert!(
-            run_answer.error_text.contains(BESIDE_TEXT),
-            "{test_name}: {run_answer:?}"
-        );
-    }
+    let run_answer = run_both_modes(
+        "globals-kept",
+        &[(
+            "main.php",
+            "<?php echo 'ran';\nfunction f() { static $GLOBALS; }\n",
+        )],
+    );
+    assert_eq!(
+        run_answer,
+        RunAnswer {
+            exit_code: Some(FAILURE_EXIT_CODE),
+            output_text: String::new(),
+            error_text: String::from(
+                "nphp: not supported: a static variable named $GLOBALS in main.php on line 2\n"
+            ),
+        }
+    );
 }
 
 /// A `static` variable of one function is of no matter to `eval` in
