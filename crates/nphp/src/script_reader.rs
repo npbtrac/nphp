@@ -445,6 +445,10 @@ struct ProgramReader {
     /// script runs.
     sharing_scopes: Vec<Option<u32>>,
     static_count: usize,
+    /// Whether it calls a function whose array may be left out
+    /// (`looked_results.rs`).
+    #[cfg(not(nphp_runtime))]
+    may_leave_results: bool,
     /// Whether an element of a variable found by name is written, in the
     /// array that is in the variable.
     changes_named_items: bool,
@@ -487,6 +491,8 @@ impl ProgramReader {
         if !keeps_files {
             self.mark_checked_files();
         }
+        #[cfg(not(nphp_runtime))]
+        let may_leave_results = self.may_leave_results && !self.is_eval_code;
         let uses_eval = self.uses_eval || self.is_eval_code;
         for script_function in &mut self.function_items {
             script_function.is_contested = !script_function.is_unnamed
@@ -590,6 +596,10 @@ impl ProgramReader {
         }
         if script_program.uses_globals {
             settle_global_names(&mut script_program);
+        }
+        #[cfg(not(nphp_runtime))]
+        if may_leave_results {
+            crate::looked_results::leave_out_results(&mut script_program);
         }
         Ok(script_program)
     }
@@ -6104,6 +6114,11 @@ impl<'reader> FileParser<'reader> {
         let mut argument_list = self.parse_argument_list()?;
         let has_names = !argument_list.name_items.is_empty();
         argument_list.drop_own_names(lower_name);
+        #[cfg(not(nphp_runtime))]
+        {
+            self.program_reader.may_leave_results |=
+                crate::looked_results::is_looked_function(lower_name);
+        }
         // Moving an array's own pointer changes the array.
         if matches!(lower_name, "next" | "prev" | "reset" | "end") {
             self.program_reader.find_unset_scope().changes_in_place = true;
@@ -6315,7 +6330,9 @@ impl<'reader> FileParser<'reader> {
             ("func_num_args" | "func_get_args" | "func_get_arg", _) => {
                 Ok(call_by_name(argument_items))
             }
-            _ if crate::value_rules::is_number_name(lower_name) => Ok(call_by_name(argument_items)),
+            _ if crate::value_rules::is_checked_name(lower_name) => {
+                Ok(call_by_name(argument_items))
+            }
             (_, argument_count) => Err(self.create_error(
                 ErrorKind::NotSupported,
                 format!("{lower_name}() with {argument_count} values"),
@@ -6462,7 +6479,7 @@ impl ArgumentList {
     fn drop_own_names(&mut self, lower_name: &str) {
         if matches!(
             lower_name,
-            "count" | "sizeof" | "defined" | "call_user_func"
+            "count" | "sizeof" | "defined" | "call_user_func" | "array_key_exists"
         ) {
             return;
         }

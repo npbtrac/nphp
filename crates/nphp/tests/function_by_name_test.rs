@@ -577,11 +577,11 @@ fn carry_the_piece_only_when_needed() {
     }
     let _ = std::fs::remove_dir_all(&test_folder);
     // The constant data of a piece and its code have a header each. The
-    // second program has the piece for the functions on numbers too, which
-    // a name may be of, and a name in a variable could be one of an
-    // extension's: here `Core`'s and `ctype`'s, whose pieces come
-    // too (dev-docs/10-extensions.md).
-    assert_eq!(header_counts, [5, 9, 13]);
+    // second program has the pieces for the functions on numbers and on
+    // arrays too, which a name may be of, and a name in a variable could
+    // be one of an extension's: here `Core`'s and `ctype`'s, whose pieces
+    // come too (dev-docs/10-extensions.md).
+    assert_eq!(header_counts, [5, 11, 15]);
 }
 
 /// Compiled programs keep the functions the last 8 calls by name found:
