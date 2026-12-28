@@ -1226,17 +1226,26 @@ fn add_light_program(
     (Some(Box::new(light_program)), run_block_items)
 }
 
-/// Empties a frame's cells. Most hold a number or nothing: only a string
-/// or an array is given back, with no call for the others (code from
-/// `eval` leaves some 25 cells each time it runs).
+/// Empties a frame's cells. Most hold a number or nothing: only what counts
+/// its uses is given back, with no call for the others (code from `eval`
+/// leaves some 25 cells each time it runs).
 #[inline(always)]
 fn release_values(value_items: &mut Vec<ScriptValue>) {
-    while let Some(script_value) = value_items.pop() {
-        match script_value {
-            ScriptValue::TextString(_) | ScriptValue::ArrayItems(_) => drop(script_value),
-            plain_value => core::mem::forget(plain_value),
+    for script_value in value_items.iter_mut() {
+        if !matches!(
+            script_value,
+            ScriptValue::NoValue
+                | ScriptValue::NullValue
+                | ScriptValue::BooleanValue(_)
+                | ScriptValue::IntegerNumber(_)
+                | ScriptValue::FloatNumber(_)
+        ) {
+            drop(script_value.take_value());
         }
     }
+    // Safety: a list may always be shorter, and no value left in it holds
+    // anything that must be freed.
+    unsafe { value_items.set_len(0) };
 }
 
 /// The cells of the first file's own code. A temporary value is always
