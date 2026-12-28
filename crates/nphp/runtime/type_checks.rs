@@ -21,7 +21,7 @@ use crate::call_places::{
     CallOrigin, PATH_END, PATH_START, find_call_origin, is_strict_place, read_inline_place, read_place,
 };
 use crate::value_cells::{
-    STOP_PLACE_MARK, ValueCell, keep_notices, release_value, view_cell, write_stop, write_text,
+    STOP_PLACE_MARK, ValueCell, choose_result_cell, give_late_cell, keep_notices, release_value, view_cell, write_stop, write_text,
 };
 use crate::value_rules::{
     CallFailure, NumberValue, ValueBuffer, ValueView, find_given_name, format_integer,
@@ -118,6 +118,9 @@ pub unsafe extern "C" fn nphp_check_type(
         }
     };
     keep_notices(&notice_list);
+    // An error handler still finds what the target held.
+    let mut late_cell = ValueCell::UNSET_CELL;
+    let result_cell = choose_result_cell(target_cell, &mut late_cell);
     let (cell_payload, cell_tag) = match converted_view {
         ValueView::IntegerNumber(integer_value) => (integer_value as u64, INTEGER_TAG),
         ValueView::FloatNumber(float_value) => (float_value.to_bits(), FLOAT_TAG),
@@ -126,7 +129,9 @@ pub unsafe extern "C" fn nphp_check_type(
         }
         ValueView::TextBytes(text_bytes) => {
             // Safety: the text is in the buffer, not in the target.
-            return unsafe { write_text(target_cell, text_bytes) };
+            let message_length = unsafe { write_text(result_cell, text_bytes) };
+            give_late_cell(target_cell, late_cell);
+            return message_length;
         }
         ValueView::NullValue | ValueView::ArrayItems(_) | ValueView::ClosureItem(_) => {
             unreachable!("a conversion gives a number, a boolean or a string")
@@ -134,7 +139,8 @@ pub unsafe extern "C" fn nphp_check_type(
     };
     // Safety: the source's view, maybe of the same cell, is not used any
     // more.
-    unsafe { put_number(target_cell, cell_payload, cell_tag) };
+    unsafe { put_number(result_cell, cell_payload, cell_tag) };
+    give_late_cell(target_cell, late_cell);
     0
 }
 

@@ -98,13 +98,13 @@ use native_layout::{
 };
 use array_blocks::{ArrayKey, ArrayValue, ArrayView, ByteKey};
 use array_items::{ItemValue, KeyBlock, KeyText};
-use error_handlers::LATE_VALUE_FLAG;
 use pointer_uses::{read_pointed_item, refuse_pointer_value};
 use array_paths::{PathAction, PathReader, change_path, find_read_item};
 use text_heap::TextBlock;
 use php_messages::{E_WARNING, NoticeList, ValueNotice};
 use value_cells::{
-    ValueCell, copy_cell, find_heap_state, is_same_view, keep_message, keep_notices, release_value,
+    ValueCell, choose_result_cell, copy_cell, find_heap_state, give_late_cell, is_same_view,
+    keep_late_value, keep_message, keep_notices, release_value,
     view_cell, view_text_pair, write_failure, write_text,
 };
 use value_rules::{PointerUse, 
@@ -140,17 +140,6 @@ fn create_number_cell(number_value: NumberValue) -> ValueCell {
     }
 }
 
-
-/// Keeps what an operation that warns gives, to be put in its cell once
-/// the warnings are shown: an error handler still finds what the cell held.
-#[cold]
-#[inline(never)]
-fn keep_late_value(target_cell: *mut ValueCell, late_cell: ValueCell) {
-    let late_words = [target_cell as u64, late_cell.cell_payload, late_cell.cell_tag];
-    // Safety: the bytes of three words.
-    let late_bytes = unsafe { core::slice::from_raw_parts(late_words.as_ptr().cast::<u8>(), 24) };
-    value_cells::keep_message_bytes(LATE_VALUE_FLAG, late_bytes);
-}
 
 /// Puts a value an array may hold in a cell, letting go of what it held.
 ///
@@ -622,7 +611,12 @@ pub unsafe extern "C" fn nphp_step_value(
     let has_warned = notice_list.has_notices();
     keep_notices(&notice_list);
     if core::ptr::eq(old_cell, variable_cell) {
-        // `$value = $value++`: the value before is what it ends with.
+        // `$value = $value++`: the value before is what it ends with,
+        // whatever an error handler puts there.
+        if has_warned {
+            // Safety: the cell has a value; the copy is a use of its own.
+            keep_late_value(variable_cell, unsafe { ItemValue::copy_from(variable_cell) }.into_cell());
+        }
         return 0;
     }
     // Safety: the cells are the code's. The old value is copied before
@@ -631,13 +625,19 @@ pub unsafe extern "C" fn nphp_step_value(
     // more than that string, as many as increment_text may write.
     unsafe {
         if !old_cell.is_null() {
-            nphp_copy_value(old_cell, variable_cell);
+            let mut late_cell = ValueCell::UNSET_CELL;
+            nphp_copy_value(choose_result_cell(old_cell, &mut late_cell), variable_cell);
+            give_late_cell(old_cell, late_cell);
         }
         match step_outcome {
             StepOutcome::SteppedNumber(number_value) if has_warned => {
                 keep_late_value(variable_cell, create_number_cell(number_value));
             }
             StepOutcome::SteppedNumber(number_value) => write_number(variable_cell, number_value),
+            // PHP writes the value again after the warning.
+            StepOutcome::KeptValue if has_warned => {
+                keep_late_value(variable_cell, ItemValue::copy_from(variable_cell).into_cell());
+            }
             StepOutcome::KeptValue => {}
             StepOutcome::RefusedArray => {
                 return write_failure(OperationFailure::ArrayStep(step_direction));
@@ -804,8 +804,22 @@ unsafe fn copy_read_item(
     }
 }
 
-/// `target = container[key]`: 0 (PHP's warnings for it are kept), or the
-/// length of the message of why it fails. `IS_QUIET`: for `??`.
+/// [`choose_result_cell`] of [`read_any_offset`], or always the target when
+/// the value can't wait.
+#[inline(always)]
+fn choose_offset_cell(
+    target_cell: *mut ValueCell,
+    late_cell: &mut ValueCell,
+    can_wait: bool,
+) -> *mut ValueCell {
+    if can_wait { choose_result_cell(target_cell, late_cell) } else { target_cell }
+}
+
+/// `target = container[key]`: 0 (PHP's warnings for it are kept, and the
+/// value with them), or the length of the message of why it fails.
+/// `IS_QUIET`: for `??`. `can_wait`: not for a key inside a path, whose
+/// value the next key reads, from a cell that is gone when the warnings are
+/// shown.
 ///
 /// # Safety
 /// All three are cells; the key has a value, and so has the container,
@@ -816,6 +830,7 @@ unsafe fn read_any_offset<const IS_QUIET: bool>(
     target_cell: *mut ValueCell,
     container_cell: *const ValueCell,
     key_cell: *const ValueCell,
+    can_wait: bool,
 ) -> u64 {
     let container_tag = value_cells::read_tag(container_cell);
     let container_view = if IS_QUIET && container_tag == UNSET_TAG {
@@ -825,6 +840,7 @@ unsafe fn read_any_offset<const IS_QUIET: bool>(
         unsafe { view_cell(container_cell) }
     };
     let notice_list = NoticeList::default();
+    let mut late_cell = ValueCell::UNSET_CELL;
     if let value_rules::ValueView::ArrayItems(array_view) = container_view {
         // Safety: the key has a value; the target lets go of its own, which
         // may be the array, once the element is copied.
@@ -832,30 +848,36 @@ unsafe fn read_any_offset<const IS_QUIET: bool>(
             let found_result = find_read_item(array_view, view_cell(key_cell), read_kind, &notice_list);
             keep_notices(&notice_list);
             match found_result {
-                Ok((_, Some(item_value))) => copy_read_item(target_cell, item_value.find_cell(), read_kind),
+                Ok((_, Some(item_value))) => {
+                    let result_cell = choose_offset_cell(target_cell, &mut late_cell, can_wait);
+                    copy_read_item(result_cell, item_value.find_cell(), read_kind);
+                }
                 Ok((array_key, None)) => {
                     if !IS_QUIET {
                         warn_missing_key(array_key);
                     }
-                    write_null(target_cell);
+                    write_null(choose_offset_cell(target_cell, &mut late_cell, can_wait));
                 }
                 Err(operation_failure) => return write_failure(operation_failure),
             }
         }
+        give_late_cell(target_cell, late_cell);
         return 0;
     }
     if read_kind == value_rules::OffsetReadKind::ListRead {
         value_rules::warn_other_source(container_view, &notice_list);
         keep_notices(&notice_list);
         // Safety: the view is not used any more.
-        unsafe { write_null(target_cell) };
+        unsafe { write_null(choose_offset_cell(target_cell, &mut late_cell, can_wait)) };
+        give_late_cell(target_cell, late_cell);
         return 0;
     }
     let value_rules::ValueView::TextBytes(text_bytes) = container_view else {
         value_rules::warn_other_container(container_view, IS_QUIET, &notice_list);
         keep_notices(&notice_list);
         // Safety: the view is not used any more.
-        unsafe { write_null(target_cell) };
+        unsafe { write_null(choose_offset_cell(target_cell, &mut late_cell, can_wait)) };
+        give_late_cell(target_cell, late_cell);
         return 0;
     };
     // Safety: the key has a value.
@@ -886,14 +908,17 @@ unsafe fn read_any_offset<const IS_QUIET: bool>(
     // Safety: the byte is read, so the string may be let go of now (the
     // target may be the container).
     unsafe {
-        match found_byte {
-            Some(text_byte) => write_character(target_cell, text_byte),
+        let result_cell = choose_offset_cell(target_cell, &mut late_cell, can_wait);
+        let message_length = match found_byte {
+            Some(text_byte) => write_character(result_cell, text_byte),
             None if IS_QUIET => {
-                write_null(target_cell);
+                write_null(result_cell);
                 0
             }
-            None => write_text(target_cell, b""),
-        }
+            None => write_text(result_cell, b""),
+        };
+        give_late_cell(target_cell, late_cell);
+        message_length
     }
 }
 
@@ -908,8 +933,31 @@ pub unsafe extern "C" fn nphp_read_offset(
     container_cell: *const ValueCell,
     key_cell: *const ValueCell,
 ) -> u64 {
-    // Nearly always: a character the string has, at a whole number, which
-    // counts from the end below 0.
+    // Nearly always: a character the string has.
+    // Safety: the caller's promise.
+    if let Some(message_length) = unsafe { read_plain_character(target_cell, container_cell, key_cell) } {
+        return message_length;
+    }
+    if value_cells::read_tag(container_cell) == ARRAY_TAG {
+        // Safety: the caller's promise, and the tag.
+        return unsafe { read_array_item(target_cell, container_cell, key_cell) };
+    }
+    // Safety: the caller's promise.
+    unsafe { read_other_offset(target_cell, container_cell, key_cell) }
+}
+
+/// [`nphp_read_offset`] of a character the string has, at a whole number,
+/// which counts from the end below 0; `None`, with nothing done, for any
+/// other.
+///
+/// # Safety
+/// As [`nphp_read_offset`].
+#[inline(always)]
+unsafe fn read_plain_character(
+    target_cell: *mut ValueCell,
+    container_cell: *const ValueCell,
+    key_cell: *const ValueCell,
+) -> Option<u64> {
     if value_cells::read_tag(container_cell) == TEXT_TAG
         && value_cells::read_tag(key_cell) == INTEGER_TAG
     {
@@ -927,16 +975,11 @@ pub unsafe extern "C" fn nphp_read_offset(
             };
             if byte_offset < text_length {
                 let text_byte = *text_heap::find_text_bytes(text_block).add(byte_offset as usize);
-                return write_character(target_cell, text_byte);
+                return Some(write_character(target_cell, text_byte));
             }
         }
     }
-    if value_cells::read_tag(container_cell) == ARRAY_TAG {
-        // Safety: the caller's promise, and the tag.
-        return unsafe { read_array_item(target_cell, container_cell, key_cell) };
-    }
-    // Safety: the caller's promise.
-    unsafe { read_other_offset(target_cell, container_cell, key_cell) }
+    None
 }
 
 /// [`nphp_read_offset`] of an array: apart from it, so that a character
@@ -988,7 +1031,15 @@ unsafe fn read_other_offset(
     key_cell: *const ValueCell,
 ) -> u64 {
     // Safety: the caller's promise.
-    unsafe { read_any_offset::<false>(value_rules::OffsetReadKind::PlainRead, target_cell, container_cell, key_cell) }
+    unsafe {
+        read_any_offset::<false>(
+            value_rules::OffsetReadKind::PlainRead,
+            target_cell,
+            container_cell,
+            key_cell,
+            true,
+        )
+    }
 }
 
 /// `target = container[key]` for `??` (`read_kind` is 1), `isset` and
@@ -1006,11 +1057,27 @@ pub unsafe extern "C" fn nphp_check_offset(
 ) -> u64 {
     let read_kind = value_rules::OffsetReadKind::find_kind(read_kind as u8);
     // Safety: the caller's promise.
+    unsafe { check_offset(read_kind, target_cell, container_cell, key_cell, true) }
+}
+
+/// [`read_any_offset`] of any kind, in one copy.
+///
+/// # Safety
+/// As there.
+#[inline(never)]
+unsafe fn check_offset(
+    read_kind: value_rules::OffsetReadKind,
+    target_cell: *mut ValueCell,
+    container_cell: *const ValueCell,
+    key_cell: *const ValueCell,
+    can_wait: bool,
+) -> u64 {
+    // Safety: the caller's promise.
     unsafe {
         if read_kind.is_quiet() {
-            read_any_offset::<true>(read_kind, target_cell, container_cell, key_cell)
+            read_any_offset::<true>(read_kind, target_cell, container_cell, key_cell, can_wait)
         } else {
-            read_any_offset::<false>(read_kind, target_cell, container_cell, key_cell)
+            read_any_offset::<false>(read_kind, target_cell, container_cell, key_cell, can_wait)
         }
     }
 }
@@ -1177,8 +1244,12 @@ impl<'value> PathReader<'value> for CellReader {
 
     fn give_result(&mut self, result_item: &ItemValue) -> Result<(), u64> {
         if !self.result_cell.is_null() {
+            keep_notices(&self.notice_list);
+            let mut late_cell = ValueCell::UNSET_CELL;
+            let result_cell = choose_result_cell(self.result_cell, &mut late_cell);
             // Safety: a cell; the item has a value.
-            unsafe { copy_cell(self.result_cell, result_item.find_cell()) };
+            unsafe { copy_cell(result_cell, result_item.find_cell()) };
+            give_late_cell(self.result_cell, late_cell);
         }
         Ok(())
     }
@@ -1187,18 +1258,23 @@ impl<'value> PathReader<'value> for CellReader {
         if self.result_cell.is_null() {
             return Ok(());
         }
+        keep_notices(&self.notice_list);
+        let mut late_cell = ValueCell::UNSET_CELL;
+        let result_cell = choose_result_cell(self.result_cell, &mut late_cell);
         // Safety: a cell.
-        unsafe {
+        let message_length = unsafe {
             match text_byte {
-                Some(text_byte) => match write_character(self.result_cell, text_byte) {
-                    0 => Ok(()),
-                    message_length => Err(message_length),
-                },
+                Some(text_byte) => write_character(result_cell, text_byte),
                 None => {
-                    write_null(self.result_cell);
-                    Ok(())
+                    write_null(result_cell);
+                    0
                 }
             }
+        };
+        give_late_cell(self.result_cell, late_cell);
+        match message_length {
+            0 => Ok(()),
+            message_length => Err(message_length),
         }
     }
 }
@@ -1333,11 +1409,15 @@ pub unsafe extern "C" fn nphp_read_path(
                 _ => null_cell.find_cell(),
             };
             let mut next_item = ItemValue::NO_VALUE;
-            let message_length = if last_kind.is_quiet() {
-                nphp_check_offset(next_item.find_cell_mut(), current_cell, key_cell, read_kind as u64)
+            let next_cell = next_item.find_cell_mut();
+            let plain_character = if last_kind.is_quiet() {
+                None
             } else {
-                nphp_read_offset(next_item.find_cell_mut(), current_cell, key_cell)
+                read_plain_character(next_cell, current_cell, key_cell)
             };
+            let message_length = plain_character.unwrap_or_else(|| {
+                check_offset(read_kind, next_cell, current_cell, key_cell, false)
+            });
             if message_length != 0 {
                 return message_length;
             }
@@ -1345,8 +1425,13 @@ pub unsafe extern "C" fn nphp_read_path(
             current_cell = held_item.find_cell();
         }
     }
+    let mut late_cell = ValueCell::UNSET_CELL;
     // Safety: the element is copied before anything is let go of.
-    unsafe { copy_read_item(target_cell, current_cell, last_kind) };
+    unsafe {
+        let result_cell = choose_result_cell(target_cell, &mut late_cell);
+        copy_read_item(result_cell, current_cell, last_kind);
+    }
+    give_late_cell(target_cell, late_cell);
     0
 }
 
@@ -2935,11 +3020,26 @@ unsafe fn cast_any_value(
                 let value_text =
                     value_rules::format_value(source_view, &mut value_buffer, &notice_list);
                 keep_notices(&notice_list);
+                let mut late_cell = ValueCell::UNSET_CELL;
                 // Safety: the text is in the buffer, not in the target.
-                return unsafe { write_text(target_cell, value_text) };
+                let message_length = unsafe {
+                    write_text(choose_result_cell(target_cell, &mut late_cell), value_text)
+                };
+                give_late_cell(target_cell, late_cell);
+                return message_length;
             }
         };
-    keep_notices(&notice_list);
+    if notice_list.has_notices() {
+        keep_notices(&notice_list);
+        keep_late_value(
+            target_cell,
+            ValueCell {
+                cell_payload,
+                cell_tag: u64::from(cell_tag),
+            },
+        );
+        return 0;
+    }
     // Safety: the view is not used any more.
     unsafe {
         release_value(target_cell);
@@ -3285,8 +3385,10 @@ unsafe fn join_any_values(
     let left_text = unsafe { format_join_part(left_cell, left_buffer, &notice_list) };
     // Safety: as above.
     let right_text = unsafe { format_join_part(right_cell, right_buffer, &notice_list) };
-    keep_notices(&notice_list);
     let joined_length = left_text.len() + right_text.len();
+    if notice_list.has_notices() {
+        return keep_joined_text(target_cell, [left_text, right_text], &notice_list);
+    }
     // `$a .= ...` on a string nothing else uses: the string grows where it
     // is. (`$a .= $a` reads the string it would move.)
     if core::ptr::eq(target_cell, left_cell)
@@ -3324,6 +3426,25 @@ unsafe fn join_any_values(
     // Safety: the target is a cell, and the texts are of other cells unless
     // `is_target_read`.
     unsafe { write_joined_text(target_cell, &[left_text, right_text], joined_length, is_target_read) }
+}
+
+/// A join that warns: its text is put in the target once the warnings are
+/// shown.
+#[cold]
+#[inline(never)]
+fn keep_joined_text(
+    target_cell: *mut ValueCell,
+    text_items: [&[u8]; 2],
+    notice_list: &NoticeList,
+) -> u64 {
+    keep_notices(notice_list);
+    let mut late_cell = ValueCell::UNSET_CELL;
+    let joined_length = text_items[0].len() + text_items[1].len();
+    // Safety: a cell of its own, which neither side is in.
+    let message_length =
+        unsafe { write_joined_text(&mut late_cell, &text_items, joined_length, true) };
+    give_late_cell(target_cell, late_cell);
+    message_length
 }
 
 /// A whole number of four digits at most, without its sign, and how many
@@ -3837,16 +3958,19 @@ unsafe fn join_long_parts(
         }
         joined_length += text_item.len();
     }
+    let mut late_cell = ValueCell::UNSET_CELL;
     // Safety: the target is a cell, which no part is in unless
     // `is_target_read`.
-    unsafe {
+    let message_length = unsafe {
         write_joined_text(
-            target_cell,
+            choose_result_cell(target_cell, &mut late_cell),
             &text_items[..joined_parts.len()],
             joined_length,
             is_target_read,
         )
-    }
+    };
+    give_late_cell(target_cell, late_cell);
+    message_length
 }
 
 /// What [`nphp_compare_parts`] gives when it can't tell with no join:

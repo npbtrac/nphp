@@ -233,7 +233,7 @@ impl ScriptInterpreter<'_> {
                 }
             },
         };
-        self.give_call_result(target_slot, found_value)
+        self.give_slot_value(target_slot, found_value)
     }
 
     /// `$name = ...` of a variable used with `&`.

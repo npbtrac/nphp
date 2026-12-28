@@ -222,6 +222,7 @@ memcpy
 nphp_print_warning
 # native_runtime: script-epic-17.php
 _RNvCs5uwzM9AipuF_14native_runtime15write_character
+_RNvCs5uwzM9AipuF_14native_runtime20read_plain_character
 _RNvNtCs5uwzM9AipuF_14native_runtime9text_heap12resize_block
 _RNvNtCs5uwzM9AipuF_14native_runtime9text_heap9grow_text
 nphp_read_offset

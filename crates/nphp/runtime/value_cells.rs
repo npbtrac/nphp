@@ -7,7 +7,7 @@ use crate::array_blocks::{ArrayValue, ArrayView};
 use crate::array_items::ItemValue;
 use crate::native_layout::{
     ARRAY_TAG, CLOSURE_TAG, FALSE_TAG, FLOAT_TAG, HEAP_STATE_ADDRESS, INTEGER_TAG, MESSAGE_ADDRESS, MESSAGE_SIZE, REFERENCE_TAG,
-    PENDING_ADDRESS, PENDING_SIZE, TEXT_TAG, TRUE_TAG,
+    PENDING_ADDRESS, PENDING_SIZE, TEXT_TAG, TRUE_TAG, UNSET_TAG,
 };
 use crate::php_messages::{NoticeList, ThrownClass, write_call_frame};
 use crate::closure_blocks::{ClosureValue, ClosureView};
@@ -68,6 +68,15 @@ pub const STOP_PLACE_MARK: u8 = 4;
 pub struct ValueCell {
     pub cell_payload: u64,
     pub cell_tag: u64,
+}
+
+impl ValueCell {
+    /// A cell with no value.
+    #[allow(dead_code)]
+    pub const UNSET_CELL: ValueCell = ValueCell {
+        cell_payload: 0,
+        cell_tag: UNSET_TAG as u64,
+    };
 }
 
 /// The program's string heap.
@@ -676,6 +685,45 @@ pub fn keep_message_bytes(error_level: i64, message_bytes: &[u8]) {
             message_length,
         );
         *(pending_bytes as *mut u64) = (used_length - 16 + entry_length) as u64;
+    }
+}
+
+/// Whether messages wait ([`keep_message`]).
+#[allow(dead_code)]
+#[inline(always)]
+pub fn has_messages() -> bool {
+    // Safety: the field is in the program's memory, null when none wait.
+    unsafe { *(PENDING_ADDRESS as *const u64) != 0 }
+}
+
+/// Keeps what an operation that warns gives, to be put in its cell once
+/// the warnings are shown: an error handler still finds what the cell held.
+#[allow(dead_code)]
+#[cold]
+#[inline(never)]
+pub fn keep_late_value(target_cell: *mut ValueCell, late_cell: ValueCell) {
+    let late_words = [target_cell as u64, late_cell.cell_payload, late_cell.cell_tag];
+    // Safety: the bytes of three words.
+    let late_bytes = unsafe { core::slice::from_raw_parts(late_words.as_ptr().cast::<u8>(), 24) };
+    keep_message_bytes(crate::error_handlers::LATE_VALUE_FLAG, late_bytes);
+}
+
+/// The cell an operation writes what it gives in: the target, or, when
+/// PHP's warnings for it wait, `late_cell`, which has no value yet
+/// ([`give_late_cell`]).
+#[allow(dead_code)]
+#[inline(always)]
+pub fn choose_result_cell(target_cell: *mut ValueCell, late_cell: &mut ValueCell) -> *mut ValueCell {
+    if has_messages() { late_cell } else { target_cell }
+}
+
+/// After [`choose_result_cell`] and the operation: keeps the value in
+/// `late_cell`, if it has one, for the target.
+#[allow(dead_code)]
+#[inline(always)]
+pub fn give_late_cell(target_cell: *mut ValueCell, late_cell: ValueCell) {
+    if late_cell.cell_tag != u64::from(UNSET_TAG) {
+        keep_late_value(target_cell, late_cell);
     }
 }
 

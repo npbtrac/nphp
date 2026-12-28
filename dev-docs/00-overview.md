@@ -90,10 +90,12 @@ what it printed. `error_reporting()` chooses what is reported, `@`
 silences an expression, and `trigger_error()` gives a script's own. The
 settings are `php -n`'s unless the script or its owner change them
 ([settings](#settings)).
-A function set by `set_error_handler()` takes the warnings first, and
-the functions given to `register_shutdown_function()` run when the
-script ends (story 3): after its last line, after `exit` (epic 17, story
-7) or after an error ends it. `exit` in one of them skips the others.
+A function set by `set_error_handler()` takes the warnings first (while
+it runs, a variable still has the value it had before the expression that
+warns is assigned to it), and the functions given to
+`register_shutdown_function()` run when the script ends (story 3): after
+its last line, after `exit` (epic 17, story 7) or after an error ends it.
+`exit` in one of them skips the others.
 
 nphp's own limits stop a script with nphp's message on the error output
 (`nphp: error: ...`), naming the file and the line, and exit code 255:
