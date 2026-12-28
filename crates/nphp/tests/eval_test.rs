@@ -511,7 +511,10 @@ echo eval('RETURN $v+$v;');",
 fn hold_no_references_for_eval() {
     for (check_name, code_text) in [
         ("left-references", "static $s = [1]; $s[] = 2;"),
-        ("left-closures", "(fn($x) => $x + $i)(1); $f = fn() => 1; $f();"),
+        (
+            "left-closures",
+            "(fn($x) => $x + $i)(1); $f = fn() => 1; $f();",
+        ),
     ] {
         check_answer(
             check_name,
