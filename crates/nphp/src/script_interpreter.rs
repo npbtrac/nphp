@@ -111,13 +111,13 @@ use crate::value_rules::{
     compare_number_text, compare_values, compute_arithmetic, compute_number_pair,
     compute_plain_numbers, convert_error_level, convert_exit_argument, convert_time_limit,
     convert_to_integer_argument, convert_to_text_argument, count_items, find_array_key,
-    find_given_name, find_log_target, find_named_constant, find_named_function, find_own_default,
-    find_own_name, find_own_place, find_rest_failure, find_text_offset, find_usage_value,
-    find_user_level, format_float, format_integer, format_value, increment_text,
-    is_number_function, is_text_operation, measure_text_operation, raise_whole_number,
-    read_digit_text, read_plain_number, refuse_call_values, refuse_own_argument, step_value,
-    test_condition, warn_other_container, warn_other_source, write_missing_argument,
-    write_walk_warning,
+    find_dynamic_refusal, find_given_name, find_log_target, find_named_constant,
+    find_named_function, find_own_default, find_own_name, find_own_place, find_rest_failure,
+    find_text_offset, find_usage_value, find_user_level, format_float, format_integer,
+    format_value, increment_text, is_number_function, is_text_operation, measure_text_operation,
+    raise_whole_number, read_digit_text, read_plain_number, refuse_call_values,
+    refuse_own_argument, step_value, test_condition, warn_other_container, warn_other_source,
+    write_missing_argument, write_walk_warning,
 };
 use crate::value_types::{
     CallPlace, CallRule, PlainConversion, RefusedValue, StrictRule, TypeOutcome, TypeSet,
@@ -14303,11 +14303,10 @@ impl<'run> ScriptInterpreter<'run> {
         find_kind: FindKind,
     ) -> Result<i64, InstructionFailure> {
         let found_number = self.find_any_function(name_view, find_kind)?;
-        if find_kind == FindKind::VariableCall
-            && let Some(pointer_use) = found_number.and_then(PointerUse::find_use)
-            && pointer_use.is_moving()
+        if let Some(function_failure) =
+            found_number.and_then(|found_number| find_dynamic_refusal(found_number, find_kind))
         {
-            return Err(describe_function_failure(pointer_use.refuse_dynamic_call()));
+            return Err(describe_function_failure(function_failure));
         }
         Ok(found_number.expect("a call finds a function, or fails"))
     }
@@ -20302,13 +20301,13 @@ fn give_number_value(
     .map_err(|function_failure| {
         let mut shown_values = argument_cells.to_vec();
         let mut value_buffer = ValueBuffer::default();
-        if let Some(shown_view) = convert_shown_value(
+        if let Some((shown_index, shown_view)) = convert_shown_value(
             number_call.function_number,
             &function_failure,
-            || view_argument(&argument_cells[0]),
+            |argument_index| view_argument(&argument_cells[argument_index as usize]),
             &mut value_buffer,
         ) {
-            shown_values[0] = create_view_value(shown_view);
+            shown_values[shown_index as usize] = create_view_value(shown_view);
         }
         fail_function_call(
             function_failure,
@@ -20340,6 +20339,28 @@ fn give_number_value(
         },
         GivenNumber::NumberDigits(digit_number, base_number) => {
             given_text(create_digit_text(digit_number, base_number))?
+        }
+        GivenNumber::ArgumentArray(argument_index) => {
+            match argument_cells[argument_index as usize].take_value() {
+                array_value @ ScriptValue::ArrayItems(_) => array_value,
+                other_value => ScriptValue::ArrayItems(
+                    create_item(other_value)
+                        .and_then(cast_to_array)
+                        .ok_or_else(create_text_failure)?,
+                ),
+            }
+        }
+        GivenNumber::NamedText(named_text) => {
+            given_text(TextValue::copy_bytes(named_text.as_bytes()))?
+        }
+        GivenNumber::NumberText(number_value) => {
+            let mut value_buffer = ValueBuffer::default();
+            let number_text = format_value(
+                number_value.into(),
+                &mut value_buffer,
+                &NoticeList::default(),
+            );
+            given_text(TextValue::copy_bytes(number_text))?
         }
         GivenNumber::SecureBytes(byte_count) => given_text(create_secure_text(byte_count))?,
     };
@@ -20516,6 +20537,9 @@ fn write_known_number(
         GivenNumber::NullValue
         | GivenNumber::ArgumentValue(_)
         | GivenNumber::ElementValue(_)
+        | GivenNumber::ArgumentArray(_)
+        | GivenNumber::NamedText(_)
+        | GivenNumber::NumberText(_)
         | GivenNumber::SecureBytes(_) => {
             return false;
         }

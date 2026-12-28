@@ -37,8 +37,8 @@ use crate::extension_registry::{FunctionIndex, find_lower_function};
 use crate::key_texts::{is_packed_word, pack_key_bytes};
 use crate::native_layout::{
     ARRAY_TAG, BUILT_IN_MEMORY_LIMIT, CALL_RULE_FIELD, CALL_TRACE_SIZE, CALLED_CLOSURE_FIELD,
-    CELL_SIZE, CELL_TAG_OFFSET, CODE_ADDRESS, CODE_END_ADDRESS, DATA_ADDRESS, ERROR_LEVEL_FIELD,
-    EVAL_LINKS_FIELD, EVAL_LINKS_SIZE, EVAL_RUNTIME_ADDRESS, EXIT_STATUS_FIELD,
+    CELL_SIZE, CELL_TAG_OFFSET, CLOSURE_TAG, CODE_ADDRESS, CODE_END_ADDRESS, DATA_ADDRESS,
+    ERROR_LEVEL_FIELD, EVAL_LINKS_FIELD, EVAL_LINKS_SIZE, EVAL_RUNTIME_ADDRESS, EXIT_STATUS_FIELD,
     EXTENSION_NAME_INDEX, EXTENSION_RECORD_LINE, EXTENSION_TABLE_FIELD, FAILED_CALL_TAG, FALSE_TAG,
     FLOAT_TAG, FUNCTION_ENTRIES_START, FUNCTION_ENTRY_SIZE, FUNCTION_FILTER_SIZE, GIVEN_COUNT_SLOT,
     GLOBAL_BASE_FIELD, GLOBAL_TABLE_FIELD, GLOBAL_USE_FIELD, HANDLER_CALL_FIELD, HEAP_STATE_FIELD,
@@ -80,12 +80,13 @@ use crate::value_rules::{
     ERROR_REPORTING_FUNCTION, EXPONENTIAL_FUNCTION, FindKind, FunctionFailure,
     GET_HANDLER_FUNCTION, GIVEN_VALUE, GREATEST_FUNCTION, GREATEST_PAIR_FUNCTION,
     HYPOTENUSE_FUNCTION, INCLUDED_FILES_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION,
-    INI_SET_FUNCTION, IS_FINITE_FUNCTION, IS_INFINITE_FUNCTION, IS_NAN_FUNCTION, LEAST_FUNCTION,
-    LEAST_PAIR_FUNCTION, LIST_ARGUMENTS_FUNCTION, MERSENNE_RAND_FUNCTION, MERSENNE_SEED_FUNCTION,
-    NAME_TABLE_ENTRY_SIZE, NAME_TABLE_HEADER_SIZE, NATURAL_LOG_FUNCTION, NameFailure, NameFilter,
-    NumberValue, OffsetReadKind, PARSE_QUANTITY_FUNCTION, PointerUse, RAISE_FLOAT_FUNCTION,
-    RAISE_FUNCTION, RAND_FUNCTION, READ_ARGUMENT_FUNCTION, READ_BINARY_FUNCTION, READ_HEX_FUNCTION,
-    READ_OCTAL_FUNCTION, REGISTER_SHUTDOWN_FUNCTION, REMAINDER_FUNCTION, REQUIRED_FILES_FUNCTION,
+    INI_SET_FUNCTION, INTEGER_VALUE_FUNCTION, IS_FINITE_FUNCTION, IS_INFINITE_FUNCTION,
+    IS_NAN_FUNCTION, LEAST_FUNCTION, LEAST_PAIR_FUNCTION, LIST_ARGUMENTS_FUNCTION,
+    MERSENNE_RAND_FUNCTION, MERSENNE_SEED_FUNCTION, NAME_TABLE_ENTRY_SIZE, NAME_TABLE_HEADER_SIZE,
+    NATURAL_LOG_FUNCTION, NameFailure, NameFilter, NumberValue, OffsetReadKind,
+    PARSE_QUANTITY_FUNCTION, PointerUse, RAISE_FLOAT_FUNCTION, RAISE_FUNCTION, RAND_FUNCTION,
+    READ_ARGUMENT_FUNCTION, READ_BINARY_FUNCTION, READ_HEX_FUNCTION, READ_OCTAL_FUNCTION,
+    REGISTER_SHUTDOWN_FUNCTION, REMAINDER_FUNCTION, REQUIRED_FILES_FUNCTION,
     RESTORE_HANDLER_FUNCTION, ROUND_DOWN_FUNCTION, ROUND_FUNCTION, ROUND_UP_FUNCTION,
     SEED_FUNCTION, SET_HANDLER_FUNCTION, SPECIAL_NAME_FLAG, SPREAD_ARRAY_CALL, SPREAD_CALL,
     SQUARE_ROOT_FUNCTION, ScopeUse, StepDirection, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION,
@@ -139,7 +140,7 @@ use native_runtime_symbols::{
     NPHP_CALL_LEAST_ADDRESS, NPHP_CALL_LEAST_LIST_ADDRESS, NPHP_CALL_LIMIT_TIME_ADDRESS,
     NPHP_CALL_LIST_FILES_ADDRESS, NPHP_CALL_NUMBER_ADDRESS, NPHP_CALL_PARSE_QUANTITY_ADDRESS,
     NPHP_CALL_RAISE_ADDRESS, NPHP_CALL_READ_BINARY_ADDRESS, NPHP_CALL_READ_HEX_ADDRESS,
-    NPHP_CALL_READ_OCTAL_ADDRESS, NPHP_CALL_RESTORE_HANDLER_ADDRESS,
+    NPHP_CALL_READ_OCTAL_ADDRESS, NPHP_CALL_READ_WHOLE_ADDRESS, NPHP_CALL_RESTORE_HANDLER_ADDRESS,
     NPHP_CALL_RESTORE_SETTING_ADDRESS, NPHP_CALL_ROUND_ADDRESS, NPHP_CALL_SET_HANDLER_ADDRESS,
     NPHP_CALL_SET_SETTING_ADDRESS, NPHP_CALL_TRIGGER_ERROR_ADDRESS, NPHP_CALL_WRITE_BINARY_ADDRESS,
     NPHP_CALL_WRITE_HEX_ADDRESS, NPHP_CALL_WRITE_OCTAL_ADDRESS, NPHP_CAST_VALUE_ADDRESS,
@@ -7651,6 +7652,7 @@ impl NativeCompiler<'_> {
             READ_OCTAL_FUNCTION => NPHP_CALL_READ_OCTAL_ADDRESS,
             WRITE_OCTAL_FUNCTION => NPHP_CALL_WRITE_OCTAL_ADDRESS,
             CONVERT_BASE_FUNCTION => NPHP_CALL_CONVERT_BASE_ADDRESS,
+            INTEGER_VALUE_FUNCTION if argument_count == 2 => NPHP_CALL_READ_WHOLE_ADDRESS,
             _ => NPHP_CALL_NUMBER_ADDRESS,
         };
         let holds_no_text = self.holds_no_text(target_slot);
@@ -11395,6 +11397,49 @@ impl NativeCompiler<'_> {
             }
             self.code_assembler.emit_jump(done_label);
             self.code_assembler.place_label(general_label);
+        }
+        if let (CastKind::TypeNumber, ValueOperand::SlotValue(source_slot)) =
+            (cast_kind, source_operand)
+        {
+            self.emit_value_check(source_slot, block_index, read_line);
+            self.code_assembler
+                .emit_load_byte(RAX_REGISTER, find_tag_field(self.slot_base, source_slot));
+            self.emit_store_slot(target_slot, RAX_REGISTER);
+            return;
+        }
+        if let ValueOperand::SlotValue(source_slot) = source_operand
+            && cast_kind.is_type_test()
+        {
+            self.emit_value_check(source_slot, block_index, read_line);
+            let source_field = find_tag_field(self.slot_base, source_slot);
+            if cast_kind == CastKind::NumericTest {
+                // Only a string has to be read.
+                let general_label = self.code_assembler.create_label();
+                let assembler = &mut self.code_assembler;
+                assembler.emit_load_byte(RCX_REGISTER, source_field);
+                assembler.emit_bytes(&[0x83, 0xF9, TEXT_TAG]); // cmp ecx, imm8
+                assembler.emit_jump_if(EQUAL_CONDITION, general_label);
+                assembler.emit_bytes(&[0x83, 0xE9, INTEGER_TAG]); // sub ecx, imm8
+                assembler.emit_bytes(&[0x83, 0xF9, FLOAT_TAG - INTEGER_TAG]); // cmp ecx, imm8
+                assembler.emit_set_if(BELOW_EQUAL_CONDITION);
+                self.emit_store_boolean(target_slot);
+                self.code_assembler.emit_jump(done_label);
+                self.code_assembler.place_label(general_label);
+            }
+            if let Some((first_tag, last_tag)) = find_tested_tags(cast_kind) {
+                let assembler = &mut self.code_assembler;
+                if first_tag == last_tag {
+                    assembler.emit_compare_byte(source_field, first_tag);
+                    assembler.emit_set_if(EQUAL_CONDITION);
+                } else {
+                    assembler.emit_load_byte(RCX_REGISTER, source_field);
+                    assembler.emit_bytes(&[0x83, 0xE9, first_tag]); // sub ecx, imm8
+                    assembler.emit_bytes(&[0x83, 0xF9, last_tag - first_tag]); // cmp ecx, imm8
+                    assembler.emit_set_if(BELOW_EQUAL_CONDITION);
+                }
+                self.emit_store_boolean(target_slot);
+                return;
+            }
         }
         // `(array)` of a whole number, a float or a boolean where the
         // target holds a list of one such value that nothing else uses,
@@ -15895,6 +15940,32 @@ const HELD_VALUE_PLACE: u8 = crate::reference_blocks::HELD_VALUE_OFFSET as u8;
 /// Where the type of the next element is, from an element.
 const NEXT_TAG_PLACE: u8 = (CELL_SIZE + CELL_TAG_OFFSET) as u8;
 const HELD_TAG_PLACE: u8 = HELD_VALUE_PLACE + CELL_TAG_OFFSET as u8;
+
+/// The tags, from the first to the last, of the values a test of a type
+/// finds; `None` when the tag alone doesn't say it.
+fn find_tested_tags(cast_kind: CastKind) -> Option<(u8, u8)> {
+    const _: () = assert!(
+        TRUE_TAG == FALSE_TAG + 1
+            && INTEGER_TAG == FALSE_TAG + 2
+            && FLOAT_TAG == FALSE_TAG + 3
+            && TEXT_TAG == FALSE_TAG + 4
+    );
+    /// No value has it.
+    const NO_TAG: u8 = u8::MAX;
+    Some(match cast_kind {
+        CastKind::NullTest => (NULL_TAG, NULL_TAG),
+        CastKind::BooleanTest => (FALSE_TAG, TRUE_TAG),
+        CastKind::IntegerTest => (INTEGER_TAG, INTEGER_TAG),
+        CastKind::FloatTest => (FLOAT_TAG, FLOAT_TAG),
+        CastKind::TextTest => (TEXT_TAG, TEXT_TAG),
+        CastKind::ArrayTest | CastKind::CountableTest => (ARRAY_TAG, ARRAY_TAG),
+        CastKind::ObjectTest => (CLOSURE_TAG, CLOSURE_TAG),
+        CastKind::ScalarTest => (FALSE_TAG, TEXT_TAG),
+        CastKind::AnyTest => (0, NO_TAG),
+        CastKind::ResourceTest => (NO_TAG, NO_TAG),
+        _ => return None,
+    })
+}
 
 /// Where a slot's type byte is.
 fn find_tag_field(slot_base: u32, slot_index: u32) -> u32 {

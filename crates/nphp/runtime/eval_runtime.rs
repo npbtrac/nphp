@@ -83,6 +83,8 @@ mod seeded_source;
 mod float_functions;
 #[path = "../src/number_functions.rs"]
 mod number_functions;
+#[path = "../src/type_functions.rs"]
+mod type_functions;
 #[path = "../src/script_interpreter.rs"]
 #[allow(dead_code)]
 mod script_interpreter;

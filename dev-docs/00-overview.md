@@ -62,6 +62,7 @@ the file, the line and what is not supported.
 | Memory | the memory limit, `memory_limit` (`128M` when nothing sets it, `-1` for none): a script that passes it ends with PHP's `Allowed memory size of N bytes exhausted` error and runs its functions for the end; `memory_get_usage(real)`, `memory_get_peak_usage(real)`, `memory_reset_peak_usage()` ([below](#the-memory-limit)) | epic 16 (#126), story 5 |
 | Functions for a warning and for the end | `set_error_handler(name, levels)` with a function's name (or `null`) and the levels it takes, `restore_error_handler()`, `get_error_handler()`, and `register_shutdown_function(name, values...)`, as PHP runs them: the handler gets the level, the message, the file and the line, runs with no handler set, and PHP prints the warning too when it gives `false`; `E_USER_ERROR` ends the script unless a handler takes it; functions for the end run after the script ends, also after an error ends it, in the order they were given, and one can give another; a function the script declares, code from `eval` declares, or one of nphp's own | epic 16 (#126), story 3 |
 | Functions on numbers | `abs`, `ceil`, `floor`, `round(num, precision, mode)` (the mode as a number, `PHP_ROUND_HALF_UP` and the others; `RoundingMode` comes with enums), `sqrt`, `pow`, `fpow`, `intdiv`, `fmod`, `fdiv`, `exp`, `log(num, base)`, `log10`, `pi`, `hypot`, `deg2rad`, `rad2deg`, `min` and `max` of several values or of a list, `is_finite`, `is_infinite`, `is_nan`; `bindec`, `decbin`, `hexdec`, `dechex`, `octdec`, `decoct`, `base_convert`; `mt_rand`, `rand`, `mt_srand`, `srand`, `random_int`, `random_bytes`, `getrandmax`, `mt_getrandmax`, `lcg_value`; the constants `M_PI`, `M_E` and the other `M_` ones ([below](#functions-on-numbers)) | epic 20 (#130), story 6 |
+| Types of values | `is_array`, `is_bool`, `is_int`, `is_integer`, `is_long`, `is_float`, `is_double`, `is_string`, `is_null`, `is_object`, `is_resource`, `is_numeric`, `is_scalar`, `is_countable`, `is_iterable`; `gettype`, `get_debug_type`; `intval(value, base)`, `floatval`, `doubleval`, `boolval`, `strval`; `settype` of a variable or an element of one, to every type but `"object"` ([below](#types-of-values)) | epic 20 (#130), story 1 |
 | Extensions | `get_loaded_extensions(zend_extensions)`, `extension_loaded(name)` and `get_extension_funcs(name)`, which say what nphp has: `Core`, `ctype`, `standard` and `random` ([the rule](10-extensions.md#names-php-knows-and-nphp-doesnt)). Every extension to come is added [in one way](10-extensions.md) | epic 34 (#155), story 1 |
 | `ctype` | `ctype_alnum`, `ctype_alpha`, `ctype_cntrl`, `ctype_digit`, `ctype_lower`, `ctype_graph`, `ctype_print`, `ctype_punct`, `ctype_space`, `ctype_upper` and `ctype_xdigit`, each with `$text`: whether a string has bytes and all are of that kind, as in the C locale; a value that is no string gives PHP's deprecation, a whole number from -128 to 255 being the code of a character | epic 34 (#155), story 3 |
 | Comments | `// ...` and `# ...` (to the end of the line or `?>`), `/* ... */` | epic 13 |
@@ -417,6 +418,29 @@ second copy (`nphp_call_eval_number`).
   and `log1p` are refused with `not supported`: each needs its own port
   of glibc's steps to give PHP's last bit.
 
+### Types of values
+
+The functions that say what a value is, or make it another type (epic 20,
+#130, story 1), are in `crates/nphp/src/type_functions.rs`, for both
+modes.
+
+- **No call where PHP makes none.** `is_int($value)` and the others with
+  one value are a cast (`CastKind`), as `(int)` is: `intval`, `floatval`,
+  `boolval` and `strval` are the casts themselves, and a test of a type
+  looks at the value's tag. The interpreter's loop of numbers joins a test
+  and the `if` on it into one step (`JumpType`).
+- **Names of types.** `gettype` and `get_debug_type` number the value's
+  type, then read the name in a list written in the program: no string is
+  made.
+- **`settype`** is an assignment of what a cast gives, when the type is
+  written in the script; else the runtime finds the type. Under a name in
+  a variable, `call_user_func`, `...` or with its values given by name in
+  another order nphp says it can't yet, and so for `$$name`, an element of
+  `$GLOBALS` and the type `"object"`.
+- **Not there yet.** `is_resource` is always `false`, as nphp makes no
+  resource. The functions that find a function by a name in a variable
+  call these too, by the ways of the functions on numbers.
+
 ## The two modes
 
 ```bash
@@ -690,7 +714,7 @@ long loop: the loop would show only how fast a file is the second time.
 | `script-epic-17.php` | everything epic 17 built, in many cases: numbers in hex, binary, octal and with `_`, the operators on bits, `**`, every way to give a value, `? :`, `?:`, `??`, `<=>`, `xor`, strings with variables in them, heredoc, one character of a string read and changed, casts, `isset`, `empty`, `unset`, `switch`, `match`, `do ... while`, `break 2`, `continue 2`, `goto`, the forms with a colon, `print`, `<?=`, `const` and `__FUNCTION__` |
 | `script-epic-18.php` | what epic 18 has built, in many cases: arrays written with `[...]` and `array(...)`, a small array of labels written and read by its key, a list that grows, arrays in arrays made on the way, `isset`, `empty`, `??` and `unset` of a key, elements in a string, `count`, `sizeof`, an array as a condition, `(array)`, an array in a constant, an array given to a function that gives back a changed copy, `foreach` over the keys and values of a small array, `next`, `end` and `key`, and two values a function returns, taken apart, swapped and given to a function with `...$rest`, `compact` and `extract` once in each pass, and a total kept in `$GLOBALS`. Its 1,000,000 turns are 10,000 passes of a `foreach` over a list of 100 values from `rand()`, made anew for each pass. Its time and its memory meet the limits ([08-benchmarks.md](08-benchmarks.md)) |
 | `script-epic-19.php` | what epic 19 has built: a function with a default value, called with and without it, arguments given by name, out of order and with one left out, names given to a function found by its name, to `call_user_func` and to `count`, default values worked out at the call (a constant, and an array the function changes), a function declared inside `if (!function_exists(...))`, functions with a body in each branch, most with types of parameters and of the returned value, a loop by reference over a list, functions that change a list and a number they are given by reference, a counter in a `static` variable, a total of the script's own that a function adds into with `global`, and two totals whose names are worked out, reached with `global $$name` and given by reference |
-| `script-epic-20.php` | what epic 20 built so far, the functions on numbers (story 6), in many cases: whole division, rounding, the least and the greatest value, functions on floats, numbers in other bases, and a row of numbers made twice from one seed |
+| `script-epic-20.php` | what epic 20 built so far, the functions on types (story 1): tests of a value's type and `intval` in each turn, and the functions on numbers (story 6), in many cases: whole division, rounding, the least and the greatest value, functions on floats, numbers in other bases, and a row of numbers made twice from one seed |
 | `script-epic-34.php` | what epic 34 has built: the 11 functions of `ctype`, each on a string of its own put together from two random pieces (digits, letters, both, spaces, punctuation, control characters, or nothing) |
 | `script-overall.php` | some of what each epic built, together; each epic adds its lines |
 | `parts-epic-N/*.php` | each part of `script-epic-N.php` alone (epics 12 to 20, and 34), in its loop, with the values the other parts give it; measured by hand with `compare_parts.py` (not by the test); the numbers are in [08-benchmarks.md](08-benchmarks.md) |
@@ -1848,6 +1872,7 @@ Epic 20 (#130) brings PHP's built-in functions for strings, numbers and
 values. Its story 6 needs no arrays and came first, before epics 18 and
 19.
 
+1. **Types of values.** *(done: [types of values](#types-of-values))*
 6. **Numbers.** *(partly done: [functions on
    numbers](#functions-on-numbers); 15 functions, the trigonometric ones
    with `expm1` and `log1p`, are left)*
@@ -1917,6 +1942,8 @@ for values given by name, `conditional_numbers.php` for functions
 declared only in some runs, `strict_numbers.php` for calls under
 `strict_types`, and `number_global_writes.php` for variables that
 functions and an error handler write through `$GLOBALS` meanwhile),
+types of values (epic 20, story 1: `type_functions.php` and
+`changed_types.php`),
 references of variables found by their names (epic 19, story 4:
 `found_references.php`, `found_globals.php`, `found_plain_names.php`,
 `found_shared_values.php`, `global_elements.php`, `link_orders.php`; in
@@ -2137,6 +2164,8 @@ crates/nphp/               the nphp program
   src/seeded_source.rs     both modes: the row of numbers a seed gives,
                            and the system's random bytes
   src/number_functions.rs  both modes: PHP's functions on numbers
+  src/type_functions.rs    both modes: is_int, gettype, intval, settype
+                           and the others on types
   src/float_functions.rs   both modes: exp, log, fmod and others, as the
                            C library works them out
   tests/                   tests that run the built program;

@@ -31,6 +31,8 @@ mod value_types;
 mod float_functions;
 #[path = "../src/number_functions.rs"]
 mod number_functions;
+#[path = "../src/type_functions.rs"]
+mod type_functions;
 #[path = "../src/seeded_source.rs"]
 mod seeded_source;
 #[path = "../src/random_source.rs"]
@@ -175,6 +177,7 @@ create_cell_entries! {
     extern "C" fn nphp_call_read_binary(READ_BINARY_FUNCTION);
     extern "C" fn nphp_call_read_hex(READ_HEX_FUNCTION);
     extern "C" fn nphp_call_read_octal(READ_OCTAL_FUNCTION);
+    extern "C" fn nphp_call_read_whole(INTEGER_VALUE_FUNCTION);
 }
 
 /// An entry of its own for each function that writes a number in a base. A

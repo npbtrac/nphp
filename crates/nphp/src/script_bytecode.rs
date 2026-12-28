@@ -32,17 +32,18 @@ use crate::script_program::{
 use crate::shared_variables::{
     SharedScope, SharedSlotMap, list_given_slots, list_shared_variables, mark_shared_variables,
 };
+use crate::type_functions::find_type_names;
 use crate::value_rules::{
     ARRAY_CALL_FUNCTION, ArithmeticOperator, COUNT_ARGUMENTS_FUNCTION, COUNT_FUNCTION, CastKind,
     ComparisonOperator, FindKind, INI_ALTER_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION,
     KeyUse, LIST_ARGUMENTS_FUNCTION, MERSENNE_RAND_FUNCTION, NumberValue, OWN_FUNCTION_ITEMS,
     OffsetReadKind, ParameterPlace, PointerUse, READ_ARGUMENT_FUNCTION, REGISTER_SHUTDOWN_FUNCTION,
-    SET_HANDLER_FUNCTION, SIZE_FUNCTION, SPREAD_ARRAY_CALL, SPREAD_CALL, ScopeUse, StepDirection,
-    TIME_LIMIT_FUNCTION, USER_CALL_FUNCTION, ValueBuffer, ValueView, cast_value, check_own_count,
-    combine_text_bytes, compare_values, compute_arithmetic, find_array_key, find_given_name,
-    find_named_number, find_own_default, find_own_name, find_own_place, format_value,
-    is_integer_range, is_listed_name, is_number_function, is_text_operation,
-    measure_text_operation, reads_values_late, test_condition,
+    SET_HANDLER_FUNCTION, SET_TYPE_FUNCTION, SIZE_FUNCTION, SPREAD_ARRAY_CALL, SPREAD_CALL,
+    ScopeUse, StepDirection, TIME_LIMIT_FUNCTION, USER_CALL_FUNCTION, ValueBuffer, ValueView,
+    cast_value, check_own_count, combine_text_bytes, compare_values, compute_arithmetic,
+    find_array_key, find_given_name, find_named_number, find_own_default, find_own_name,
+    find_own_place, format_value, is_integer_range, is_listed_name, is_number_function,
+    is_text_operation, measure_text_operation, reads_values_late, test_condition,
 };
 pub use crate::value_rules::{CallFailure, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH};
 use crate::value_types::{StrictRule, TypeSet};
@@ -14628,6 +14629,24 @@ impl BlockCompiler {
                 line_number,
                 find_kind,
                 ..
+            } if let [named_value] = &argument_items[..]
+                && *find_kind == FindKind::VariableCall
+                && !matches!(named_value, ScriptExpression::ShareElement { .. })
+                && let Some(type_names) = find_own_number(name_value).and_then(find_type_names) =>
+            {
+                let named_compiled = self.compile_value(named_value);
+                let name_read = self.emit_type_name(type_names, named_compiled, *line_number);
+                self.emit_instruction(
+                    name_read.create_instruction(target_slot),
+                    create_place(*line_number, [0, 0]),
+                );
+            }
+            ScriptExpression::CallByName {
+                name_value,
+                argument_items,
+                line_number,
+                find_kind,
+                ..
             } if let [pointed_value] = &argument_items[..]
                 && *find_kind == FindKind::VariableCall
                 && let Some(pointer_use) =
@@ -14676,6 +14695,12 @@ impl BlockCompiler {
                 // The function is found first, then the values are worked
                 // out, one after the other, as PHP does.
                 self.note_own_call(own_number, argument_items, false);
+                if own_number == Some(SET_TYPE_FUNCTION)
+                    && let [changed_value, type_value] = &argument_items[..]
+                {
+                    self.compile_type_change(changed_value, type_value, *line_number, target_slot);
+                    return;
+                }
                 // A function on numbers is written right before the call,
                 // after its values: one step can then do all of it.
                 let argument_count = argument_items.len() as u32;
@@ -16855,6 +16880,104 @@ impl BlockCompiler {
         }
     }
 
+    /// `gettype(<value>)`: the number of the value's type, then the read of
+    /// its name.
+    pub(crate) fn emit_type_name(
+        &mut self,
+        type_names: &[&str],
+        named_compiled: CompiledValue,
+        line_number: u32,
+    ) -> TypeNameRead {
+        let type_slot = self.allocate_temporary();
+        self.emit_instruction(
+            CodeInstruction::CastValue {
+                cast_kind: CastKind::TypeNumber,
+                target_slot: type_slot,
+                source_operand: named_compiled.value_operand,
+            },
+            create_place(line_number, [named_compiled.read_line, 0]),
+        );
+        TypeNameRead {
+            container_operand: self.add_text_list(type_names),
+            type_slot,
+        }
+    }
+
+    /// The constant list of these strings.
+    fn add_text_list(&mut self, text_items: &[&str]) -> ValueOperand {
+        let mut array_value =
+            ArrayValue::create_with_room(false, text_items.len()).expect("room for a few names");
+        for text_item in text_items {
+            let element_item =
+                create_constant_item(&ScriptConstant::TextBytes(text_item.as_bytes().to_vec()))
+                    .expect("room for a few names");
+            array_value.append_item(element_item).expect("a new list");
+        }
+        self.add_constant(ScriptConstant::ArrayItems(array_value))
+    }
+
+    /// `settype(<value>, <type>)`: what the value becomes, written in the
+    /// element it is, when it is one's reference.
+    #[cold]
+    #[inline(never)]
+    fn compile_type_change(
+        &mut self,
+        changed_value: &ScriptExpression,
+        type_value: &ScriptExpression,
+        line_number: u32,
+        target_slot: u32,
+    ) {
+        let callee_slot = self.allocate_temporary();
+        let value_slot = self.allocate_temporary();
+        let type_slot = self.allocate_temporary();
+        let mut element_slot = None;
+        if let ScriptExpression::ShareElement { .. } = changed_value {
+            let shared_slot = self.allocate_temporary();
+            self.compile_into(changed_value, shared_slot);
+            element_slot = Some(shared_slot);
+        }
+        // PHP gives the function the variable itself: its value is read
+        // once the type is worked out.
+        self.compile_into(type_value, type_slot);
+        match element_slot {
+            Some(shared_slot) => {
+                self.emit_instruction(
+                    CodeInstruction::ReadShared {
+                        target_slot: value_slot,
+                        variable_slot: shared_slot,
+                        frame_index: 0,
+                        is_quiet: true,
+                        is_taken: false,
+                    },
+                    InstructionPlace::default(),
+                );
+            }
+            None => self.compile_into(changed_value, value_slot),
+        }
+        self.emit_own_number(SET_TYPE_FUNCTION, callee_slot);
+        let result_slot = self.allocate_temporary();
+        self.emit_instruction(
+            CodeInstruction::CallFound {
+                target_slot: result_slot,
+                callee_slot,
+                argument_slot: value_slot,
+                argument_count: 2,
+            },
+            create_place(line_number, [0, 0]),
+        );
+        if let Some(shared_slot) = element_slot {
+            self.emit_instruction(
+                CodeInstruction::WriteShared {
+                    variable_slot: shared_slot,
+                    source_operand: ValueOperand::SlotValue(result_slot),
+                },
+                InstructionPlace::default(),
+            );
+            self.release_temporary(shared_slot);
+        }
+        self.give_result(target_slot, result_slot);
+    }
+
     /// A value of a call of the function found in `callee_slot`.
     fn compile_found_value(
         &mut self,
@@ -18193,6 +18316,24 @@ fn add_constant_element(
     array_value
         .set_item(array_key, create_text, element_item)
         .ok()
+}
+
+/// The read of a type's name out of the constant list of them.
+pub(crate) struct TypeNameRead {
+    container_operand: ValueOperand,
+    type_slot: u32,
+}
+
+impl TypeNameRead {
+    pub(crate) fn create_instruction(&self, target_slot: u32) -> CodeInstruction {
+        CodeInstruction::ReadOffset {
+            target_slot,
+            container_operand: self.container_operand,
+            key_operand: ValueOperand::SlotValue(self.type_slot),
+            read_kind: OffsetReadKind::PlainRead,
+            is_compared: false,
+        }
+    }
 }
 
 /// The most variables of a function `get_defined_vars()` lists from an

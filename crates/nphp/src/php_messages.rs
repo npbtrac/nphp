@@ -203,6 +203,10 @@ pub enum ValueNotice {
     NonNumericValue,
     /// NAN made a string.
     NotNumberText,
+    /// `settype` of `NAN` to an array.
+    NotNumberArray,
+    /// `settype` of `NAN` to `null`.
+    NotNumberNull,
     /// NAN used as a condition.
     NotNumberCondition,
     /// A float with a fraction made a whole number.
@@ -283,6 +287,12 @@ impl ValueNotice {
             }
             ValueNotice::NotNumberText => {
                 message_writer.write_str("unexpected NAN value was coerced to string")
+            }
+            ValueNotice::NotNumberArray => {
+                message_writer.write_str("unexpected NAN value was coerced to array")
+            }
+            ValueNotice::NotNumberNull => {
+                message_writer.write_str("unexpected NAN value was coerced to null")
             }
             ValueNotice::NotNumberCondition => {
                 message_writer.write_str("unexpected NAN value was coerced to bool")

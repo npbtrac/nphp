@@ -923,6 +923,9 @@ fn find_given_fact(
             cast_kind: CastKind::BooleanValue,
             ..
         } => SlotFact::create_fact(SlotKinds::BOOLEAN_VALUE),
+        CodeInstruction::CastValue { cast_kind, .. } if cast_kind.is_type_test() => {
+            SlotFact::create_fact(SlotKinds::BOOLEAN_VALUE)
+        }
         CodeInstruction::CastValue {
             cast_kind,
             source_operand,
@@ -931,7 +934,9 @@ fn find_given_fact(
             let source_fact = read_fact(source_operand);
             match cast_kind {
                 CastKind::IntegerNumber if source_fact.is_whole() => source_fact,
-                CastKind::IntegerNumber => SlotFact::create_fact(SlotKinds::WHOLE_NUMBER),
+                CastKind::IntegerNumber | CastKind::TypeNumber => {
+                    SlotFact::create_fact(SlotKinds::WHOLE_NUMBER)
+                }
                 CastKind::FloatNumber => SlotFact::create_fact(SlotKinds::FLOAT_NUMBER),
                 _ => SlotFact::create_fact(SlotKinds::COUNTED_VALUE),
             }

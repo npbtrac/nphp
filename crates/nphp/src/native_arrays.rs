@@ -526,8 +526,19 @@ impl NativeCompiler<'_> {
         key_operands: &[Option<ValueOperand>],
         read_kind: OffsetReadKind,
     ) -> Option<CodeLabel> {
-        let ValueOperand::SlotValue(container_slot) = container_operand else {
-            return None;
+        // An array written in the script, whose place is known.
+        let written_cell = match container_operand {
+            ValueOperand::SlotValue(_) => None,
+            ValueOperand::ConstantItem(constant_index) => match bytecode_program
+                .constant_items
+                .get(constant_index as usize)?
+            {
+                array_constant @ ScriptConstant::ArrayItems(_) => {
+                    Some(self.find_constant_cell(array_constant))
+                }
+                _ => return None,
+            },
+            ValueOperand::ConstantValue(_) => return None,
         };
         let item_keys = self.find_item_keys(bytecode_program, key_operands)?;
         let general_label = self.code_assembler.create_label();
@@ -536,7 +547,17 @@ impl NativeCompiler<'_> {
         } else {
             general_label
         };
-        self.emit_array_load(container_slot, general_label);
+        match (container_operand, written_cell) {
+            (ValueOperand::SlotValue(container_slot), _) => {
+                self.emit_array_load(container_slot, general_label);
+            }
+            (_, Some(cell_offset)) => {
+                let assembler = &mut self.code_assembler;
+                assembler.emit_load_address(RAX_REGISTER, cell_offset);
+                assembler.emit_base_operation(LOAD_WORD, RAX_REGISTER, RAX_REGISTER, 0);
+            }
+            _ => return None,
+        }
         for (key_index, &item_key) in item_keys.iter().enumerate() {
             if key_index > 0 {
                 let assembler = &mut self.code_assembler;

@@ -748,6 +748,30 @@ enum NumberStep {
         target_slot: u16,
         source_slot: u16,
     },
+    /// `target = is_int($source)` and the other tests of a type
+    /// ([`list_accepted_types`]).
+    TestType {
+        cast_kind: CastKind,
+        accepted_types: u16,
+        target_slot: u16,
+        source_slot: u16,
+    },
+    /// `target = <array written in the script>[$key]`.
+    ReadWrittenItem {
+        target_slot: u16,
+        key_slot: u16,
+        constant_index: u32,
+    },
+    /// [`NumberStep::TestType`] and the jump on what it gives, which is the
+    /// next step: to `true_index` or `false_index`.
+    JumpType {
+        cast_kind: CastKind,
+        accepted_types: u16,
+        target_slot: u16,
+        source_slot: u16,
+        true_index: u32,
+        false_index: u32,
+    },
     /// `unset($name)`.
     UnsetSlot {
         keeps_room: bool,
@@ -2156,6 +2180,21 @@ fn find_number_step(
                     cast_kind: CastKind::IntegerNumber,
                     target_slot,
                     source_slot,
+                });
+            }
+            if let Some(&RunInstruction::ItemStep(CodeInstruction::ReadOffset {
+                target_slot,
+                container_operand: ValueOperand::ConstantItem(constant_index),
+                key_operand: ValueOperand::SlotValue(key_slot),
+                read_kind: OffsetReadKind::PlainRead,
+                ..
+            })) = step_items.get(step_index)
+                && let Some([target_slot, key_slot]) = find_slots([target_slot, key_slot])
+            {
+                return Some(NumberStep::ReadWrittenItem {
+                    target_slot,
+                    key_slot,
+                    constant_index,
                 });
             }
             match step_items.get(step_index) {
@@ -3567,6 +3606,9 @@ fn is_wide_step(number_step: &NumberStep) -> bool {
             | NumberStep::ComputeTurned { .. }
             | NumberStep::OrderSlots { .. }
             | NumberStep::CastSlot { .. }
+            | NumberStep::TestType { .. }
+            | NumberStep::ReadWrittenItem { .. }
+            | NumberStep::JumpType { .. }
             | NumberStep::UnsetSlot { .. }
             | NumberStep::JumpPresent { .. }
             | NumberStep::JumpTrue { .. }
@@ -5169,6 +5211,29 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
                 target_slot,
                 source_slot,
             },
+            _ if cast_kind.is_type_test() => {
+                let accepted_types = list_accepted_types(cast_kind);
+                match number_steps.get(next_index) {
+                    Some(&NumberStep::JumpTrue {
+                        condition_slot,
+                        true_index,
+                        false_index,
+                    }) if condition_slot == target_slot => NumberStep::JumpType {
+                        cast_kind,
+                        accepted_types,
+                        target_slot,
+                        source_slot,
+                        true_index,
+                        false_index,
+                    },
+                    _ => NumberStep::TestType {
+                        cast_kind,
+                        accepted_types,
+                        target_slot,
+                        source_slot,
+                    },
+                }
+            }
             _ => return None,
         },
         // `$text = 'a'; $text .= $b; $text .= 'c';` is `$text = 'a' . $b .
@@ -7032,6 +7097,39 @@ fn copy_other_value(
     Some(())
 }
 
+/// In what [`list_accepted_types`] gives: a string has to be read.
+const READS_TEXT_BIT: u16 = 1 << 15;
+
+/// The types a test of one finds, each the bit
+/// [`ScriptValue::find_type_bit`] gives.
+fn list_accepted_types(cast_kind: CastKind) -> u16 {
+    use crate::script_value::type_bits::*;
+    match cast_kind {
+        CastKind::NullTest => NULL_BIT,
+        CastKind::BooleanTest => BOOLEAN_BIT,
+        CastKind::IntegerTest => INTEGER_BIT,
+        CastKind::FloatTest => FLOAT_BIT,
+        CastKind::TextTest => TEXT_BIT,
+        CastKind::ArrayTest | CastKind::CountableTest => ARRAY_BIT,
+        CastKind::ObjectTest => CLOSURE_BIT,
+        CastKind::ScalarTest => BOOLEAN_BIT | INTEGER_BIT | FLOAT_BIT | TEXT_BIT,
+        CastKind::NumericTest => INTEGER_BIT | FLOAT_BIT | READS_TEXT_BIT,
+        CastKind::AnyTest => !(MISSING_BIT | SHARED_BIT | READS_TEXT_BIT),
+        _ => 0,
+    }
+}
+
+/// Whether a value is of one of the types; `None` when its type alone
+/// doesn't say it.
+#[inline(always)]
+fn test_accepted_type(source_value: &ScriptValue, accepted_types: u16) -> Option<bool> {
+    use crate::script_value::type_bits::*;
+    const _: () = assert!(READS_TEXT_BIT >> 10 == TEXT_BIT);
+    let type_bit = source_value.find_type_bit();
+    let unknown_types = MISSING_BIT | SHARED_BIT | (accepted_types & READS_TEXT_BIT) >> 10;
+    (type_bit & unknown_types == 0).then_some(type_bit & accepted_types != 0)
+}
+
 /// `target = (<type>) $source`, for the values a cast says nothing about;
 /// `None`, with nothing done, for the others and past a memory limit.
 #[inline(never)]
@@ -7086,6 +7184,18 @@ fn cast_slot_value(
             source_value.clone()
         }
         (CastKind::JoinedPart, _) => return None,
+        // A variable with no value warns.
+        (_, ScriptValue::NoValue) if cast_kind.is_type_test() => return None,
+        (_, tested_value) if cast_kind.is_type_test() => {
+            match cast_value(cast_kind, tested_value.view_value(), &NoticeList::default())? {
+                ValueView::BooleanValue(is_true) => ScriptValue::BooleanValue(is_true),
+                _ => return None,
+            }
+        }
+        (CastKind::TypeNumber, ScriptValue::NoValue) => return None,
+        (CastKind::TypeNumber, named_value) => {
+            ScriptValue::IntegerNumber(named_value.view_value().find_type_number())
+        }
         (_, other_value) => {
             let whole_number = match other_value {
                 ScriptValue::NullValue => 0,
@@ -9915,6 +10025,67 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
                     source_slot
                 )),
             },
+            NumberStep::ReadWrittenItem {
+                target_slot,
+                key_slot,
+                constant_index,
+            } if IS_WIDE => {
+                if !super::item_steps::read_written_item(
+                    slot_cells,
+                    aside_source.constant_values.get(constant_index as usize),
+                    [target_slot, key_slot],
+                ) {
+                    run_item!()
+                }
+            }
+            NumberStep::TestType {
+                cast_kind,
+                accepted_types,
+                target_slot,
+                source_slot,
+            } if IS_WIDE => match slot_cells
+                .get(usize::from(source_slot))
+                .and_then(|source_value| test_accepted_type(source_value, accepted_types))
+            {
+                Some(is_accepted) => write_truth!(target_slot, is_accepted),
+                None => unwrap_number!(cast_slot_value(
+                    slot_cells,
+                    cast_kind,
+                    target_slot,
+                    source_slot
+                )),
+            },
+            NumberStep::JumpType {
+                cast_kind,
+                accepted_types,
+                target_slot,
+                source_slot,
+                true_index,
+                false_index,
+            } if IS_WIDE => {
+                let is_accepted = match slot_cells
+                    .get(usize::from(source_slot))
+                    .and_then(|source_value| test_accepted_type(source_value, accepted_types))
+                {
+                    Some(is_accepted) => {
+                        write_truth!(target_slot, is_accepted);
+                        is_accepted
+                    }
+                    None => {
+                        unwrap_number!(cast_slot_value(
+                            slot_cells,
+                            cast_kind,
+                            target_slot,
+                            source_slot
+                        ));
+                        matches!(
+                            slot_cells.get(usize::from(target_slot)),
+                            Some(ScriptValue::BooleanValue(true))
+                        )
+                    }
+                };
+                go_to_either!(is_accepted, true_index, false_index)
+            }
             #[cfg(not(nphp_runtime))]
             NumberStep::WalkShared {
                 list_slot,

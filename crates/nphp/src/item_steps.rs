@@ -1543,6 +1543,28 @@ pub(super) fn check_number_item(
     )
 }
 
+/// `target = <array written in the script>[$key]`, for a whole number in a
+/// list; `false`, with nothing done, for any other.
+#[inline(never)]
+pub(super) fn read_written_item(
+    slot_cells: &mut [ScriptValue],
+    container_value: Option<&ScriptValue>,
+    [target_slot, key_slot]: [u16; 2],
+) -> bool {
+    if let Some(ScriptValue::ArrayItems(array_value)) = container_value
+        && let Some(&ScriptValue::IntegerNumber(key_number)) = slot_cells.get(usize::from(key_slot))
+        && let Some(list_items) = array_value.find_view().read_list_items()
+        // A key below 0 is past every place.
+        && let Some(list_item) = list_items.get(key_number as usize)
+        && let Some(found_value) = read_item(list_item)
+        && let Some(target_cell) = slot_cells.get_mut(usize::from(target_slot))
+    {
+        *target_cell = found_value;
+        return true;
+    }
+    false
+}
+
 /// `target = $container[$key]`, as [`read_known_item`]. A whole number or a
 /// string of a list, read at a whole number, takes no call: such a read
 /// has nothing to keep aside, and its slots come in registers.

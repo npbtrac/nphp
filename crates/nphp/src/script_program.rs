@@ -2074,6 +2074,7 @@ impl ScriptExpression {
             | ScriptExpression::IncludePath { .. }
             | ScriptExpression::EvalCode { .. } => true,
             ScriptExpression::PipeValue { piped_call, .. } => piped_call.is_call_result(),
+            ScriptExpression::CastValue { cast_kind, .. } => cast_kind.is_call(),
             ScriptExpression::CallByName {
                 name_value,
                 argument_items,
@@ -2084,7 +2085,7 @@ impl ScriptExpression {
             {
                 !matches!(
                     (name_bytes.as_slice(), argument_items.as_slice()),
-                    (b"count" | b"sizeof" | b"dechex", [_])
+                    (b"count" | b"sizeof" | b"dechex" | b"gettype", [_])
                         | (b"min" | b"max", [_, _])
                         | (b"defined", [ScriptExpression::ConstantValue(_)])
                 )

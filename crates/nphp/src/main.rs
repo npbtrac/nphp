@@ -66,6 +66,7 @@ mod script_memory;
 mod script_program;
 mod script_reader;
 mod script_server;
+mod type_functions;
 // Strings, floats and the other types come with the next stories.
 mod script_allocator;
 #[allow(dead_code)]

@@ -30,11 +30,12 @@ use crate::script_reader::{
     create_extension_constant, find_folder_path, is_php_constant, is_php_function,
 };
 use crate::source_words::{MarkKind, WordKind, mark, word};
+use crate::type_functions::{find_type_cast, find_type_names};
 use crate::value_rules::{
     ArithmeticOperator, CastKind, ComparisonOperator, FindKind, GREATEST_PAIR_FUNCTION,
     LEAST_PAIR_FUNCTION, OWN_FUNCTION_ITEMS, OffsetReadKind, StepDirection, ValueView,
-    WRITE_HEX_FUNCTION, find_named_number, find_number_constant, is_number_function,
-    reads_values_late,
+    WRITE_HEX_FUNCTION, find_named_number, find_number_constant, find_own_number,
+    is_number_function, reads_values_late,
 };
 use alloc::boxed::Box;
 use alloc::rc::Rc;
@@ -2059,6 +2060,16 @@ impl DirectReader<'_, '_> {
             _ => CastKind::TextBytes,
         };
         let inner_compiled = self.finish_value(inner_value)?;
+        self.create_cast(cast_kind, inner_compiled, line_number)
+    }
+
+    /// `(int)` and the other casts of a value that is read.
+    fn create_cast(
+        &mut self,
+        cast_kind: CastKind,
+        inner_compiled: CompiledValue,
+        line_number: u32,
+    ) -> Option<PendingValue> {
         if let Some(script_constant) = self
             .block_compiler
             .find_constant(inner_compiled.value_operand)
@@ -2641,6 +2652,7 @@ impl DirectReader<'_, '_> {
             || word_kind == word!("prev")
             || word_kind == word!("reset")
             || word_kind == word!("end")
+            || word_kind == word!("settype")
         {
             return None;
         }
@@ -2658,6 +2670,39 @@ impl DirectReader<'_, '_> {
                         is_moved: counted_compiled.is_moved(),
                     },
                     create_place(line_number, [counted_compiled.read_line, 0]),
+                ),
+                line_number,
+            ));
+        }
+        if argument_count == 1
+            && let Some(cast_kind) = find_word_number(word_kind).and_then(find_type_cast)
+        {
+            let cast_source = self.read_expression(None)?;
+            let source_compiled = self.finish_value(cast_source)?;
+            if self.is_mark_next(mark!(",")) {
+                self.skip_token();
+            }
+            self.expect_mark(mark!(")"))?;
+            let mut cast_value = self.create_cast(cast_kind, source_compiled, line_number)?;
+            cast_value.is_call_result = cast_kind.is_call();
+            return Some(cast_value);
+        }
+        if argument_count == 1
+            && let Some(type_names) = find_word_number(word_kind).and_then(find_type_names)
+        {
+            let named_value = self.read_expression(None)?;
+            let named_compiled = self.finish_value(named_value)?;
+            if self.is_mark_next(mark!(",")) {
+                self.skip_token();
+            }
+            self.expect_mark(mark!(")"))?;
+            let name_read =
+                self.block_compiler
+                    .emit_type_name(type_names, named_compiled, line_number);
+            return Some(PendingValue::create_pending(
+                PendingKind::LastInstruction(
+                    name_read.create_instruction(0),
+                    create_place(line_number, [0, 0]),
                 ),
                 line_number,
             ));
@@ -3120,11 +3165,7 @@ impl DirectReader<'_, '_> {
 
 /// The number of one of nphp's own functions, by its word.
 fn find_word_number(word_kind: WordKind) -> Option<i64> {
-    let function_name = word_kind.find_text();
-    OWN_FUNCTION_ITEMS
-        .iter()
-        .find(|(own_name, _)| *own_name == function_name)
-        .map(|(_, own_number)| *own_number)
+    find_own_number(word_kind.find_text())
 }
 
 /// Whether one of nphp's own functions has this name, in any case.

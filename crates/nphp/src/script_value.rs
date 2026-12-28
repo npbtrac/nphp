@@ -51,6 +51,38 @@ pub enum ScriptValue {
     ClosureItem(ClosureValue) = 8,
 }
 
+/// A bit for each type a [`ScriptValue`] has.
+pub mod type_bits {
+    pub const MISSING_BIT: u16 = 1 << 0;
+    pub const NULL_BIT: u16 = 1 << 1;
+    pub const BOOLEAN_BIT: u16 = 1 << 2;
+    pub const INTEGER_BIT: u16 = 1 << 3;
+    pub const FLOAT_BIT: u16 = 1 << 4;
+    pub const TEXT_BIT: u16 = 1 << 5;
+    pub const ARRAY_BIT: u16 = 1 << 6;
+    pub const SHARED_BIT: u16 = 1 << 7;
+    pub const CLOSURE_BIT: u16 = 1 << 8;
+}
+
+impl ScriptValue {
+    /// The bit of its type in a set of them ([`type_bits`]).
+    #[inline(always)]
+    pub fn find_type_bit(&self) -> u16 {
+        // The numbers of the types: this is a load of the first byte.
+        1 << match self {
+            ScriptValue::NoValue => 0,
+            ScriptValue::NullValue => 1,
+            ScriptValue::BooleanValue(_) => 2,
+            ScriptValue::IntegerNumber(_) => 3,
+            ScriptValue::FloatNumber(_) => 4,
+            ScriptValue::TextString(_) => 5,
+            ScriptValue::ArrayItems(_) => 6,
+            ScriptValue::SharedValue(_) => 7,
+            ScriptValue::ClosureItem(_) => 8,
+        }
+    }
+}
+
 impl Clone for ScriptValue {
     /// The value's two halves, each loaded alone. Put together again of
     /// its type and what it holds, a value was often written to the stack
