@@ -384,17 +384,29 @@ impl ItemValue {
     #[inline(always)]
     pub fn copy_item(&self) -> ItemValue {
         if self.is_reference() {
-            self.copy_reference()
+            self.copy_reference(0)
         } else {
             self.clone()
         }
     }
 
+    /// [`Self::copy_item`] of a reference in the array at `array_address`
+    /// (0 for a copy of the element alone), which is being copied whole: one
+    /// that only this element uses stays a reference when its value is that
+    /// array, as in PHP, so that the array and its copy have one element.
     #[cold]
     #[inline(never)]
-    fn copy_reference(&self) -> ItemValue {
+    pub fn copy_reference(&self, array_address: u64) -> ItemValue {
         match self.view_reference() {
-            Some(shared_value) if shared_value.is_used_once() => shared_value.find_value().clone(),
+            Some(shared_value)
+                if shared_value.is_used_once()
+                    && shared_value
+                        .find_value()
+                        .view_array()
+                        .is_none_or(|held_view| held_view.find_address() != array_address) =>
+            {
+                shared_value.find_value().clone()
+            }
             _ => self.clone(),
         }
     }

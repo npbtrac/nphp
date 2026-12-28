@@ -4227,7 +4227,9 @@ impl ArrayValue {
         }
         let own_header = self.find_view().find_header();
         let is_new = own_header.used_count == 0 && own_header.next_key == NO_NEXT_KEY;
-        if is_new && other_view.is_renumbered() {
+        // Not one with references: a copy made of it later would keep the one
+        // to the array itself (`copy_reference`), as `...` does not.
+        if is_new && other_view.is_renumbered() && !other_view.has_references() {
             return self.take_spread(other_view, later_count);
         }
         let used_count = own_header.used_count;
@@ -5474,7 +5476,8 @@ impl ArrayValue {
                     let item_address = new_view.find_items().add(place_index);
                     if (*item_address).is_block() {
                         if (*item_address).is_reference() {
-                            item_address.write((*item_address).copy_item());
+                            item_address
+                                .write((*item_address).copy_reference(old_view.find_address()));
                             has_reference |= (*item_address).is_reference();
                         } else {
                             (*item_address).count_use();
@@ -5518,7 +5521,7 @@ impl ArrayValue {
                 let item_address = item_start.add(place_index);
                 if (*item_address).is_block() {
                     if (*item_address).is_reference() {
-                        item_address.write((*item_address).copy_item());
+                        item_address.write((*item_address).copy_reference(old_view.find_address()));
                         has_reference |= (*item_address).is_reference();
                     } else {
                         (*item_address).count_use();
@@ -5630,7 +5633,11 @@ impl ArrayValue {
                 new_view
                     .find_items()
                     .add(new_place)
-                    .write(item_value.copy_item());
+                    .write(if item_value.is_reference() {
+                        item_value.copy_reference(old_view.find_address())
+                    } else {
+                        item_value.clone()
+                    });
                 if is_table {
                     let array_key = old_view.find_place_key(place_index);
                     *new_view.find_hashes().add(new_place) = hash_array_key(hash_seed, array_key);
