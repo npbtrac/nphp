@@ -894,15 +894,15 @@ enum NumberStep {
     TestType {
         cast_kind: CastKind,
         accepted_types: u16,
-        target_slot: u16,
-        source_slot: u16,
+        target_slot: StepSlot,
+        source_slot: StepSlot,
     },
     /// The number of a value's type, then its name in a list written in the
     /// program: `gettype($source)`. On after both.
     #[cfg(not(nphp_runtime))]
     NameType {
-        target_slot: u16,
-        source_slot: u16,
+        target_slot: StepSlot,
+        source_slot: StepSlot,
         constant_index: u32,
     },
     /// [`NumberStep::TestType`] and the jump on what it gives, which is the
@@ -910,8 +910,8 @@ enum NumberStep {
     JumpType {
         cast_kind: CastKind,
         accepted_types: u16,
-        target_slot: u16,
-        source_slot: u16,
+        target_slot: StepSlot,
+        source_slot: StepSlot,
         true_index: u32,
         false_index: u32,
         /// How many steps further on to go for a value of each type, by the
@@ -928,10 +928,10 @@ enum NumberStep {
         true_number: i8,
         false_number: i8,
         accepted_types: u16,
-        source_slot: u16,
-        first_target: u16,
-        second_target: u16,
-        second_left: u16,
+        source_slot: StepSlot,
+        first_target: StepSlot,
+        second_target: StepSlot,
+        second_left: StepSlot,
         add_index: u32,
     },
     /// `unset($name)`.
@@ -1553,6 +1553,11 @@ fn find_jumps(number_step: &mut NumberStep) -> [Option<&mut u32>; 3] {
             false_index,
             ..
         }
+        | NumberStep::JumpType {
+            true_index,
+            false_index,
+            ..
+        }
         | NumberStep::JumpTrue {
             true_index,
             false_index,
@@ -1626,6 +1631,8 @@ fn find_jumps(number_step: &mut NumberStep) -> [Option<&mut u32>; 3] {
         NumberStep::CopyThenAdd { add_index, .. }
         | NumberStep::CopyNumberThenAdd { add_index, .. }
         | NumberStep::ChooseThenAdd { add_index, .. } => [Some(add_index), None, None],
+        #[cfg(not(nphp_runtime))]
+        NumberStep::ChooseTypeThenAdd { add_index, .. } => [Some(add_index), None, None],
         NumberStep::JumpEqualTwice {
             first_index,
             second_index,
@@ -4519,6 +4526,11 @@ fn join_type_tests(number_steps: &mut [NumberStep], is_lone_test: impl Fn(usize)
                 && further_index > next_index
             {
                 next_index = further_index;
+            }
+            // Past the steps there is nothing to go to: the test itself then
+            // leaves the loop, by its jump.
+            if next_index >= number_steps.len() {
+                return 0;
             }
             next_index
                 .checked_sub(step_index)
@@ -10039,7 +10051,7 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
                     // Its warning is the first step's.
                     break 'step_loop;
                 }
-                step_index += 1;
+                step_place = pass_steps!(1);
             }
             #[cfg(not(nphp_runtime))]
             NumberStep::CompareNumberThenCount {
@@ -11780,7 +11792,7 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
                 target_slot,
                 source_slot,
             } if IS_WIDE => match slot_cells
-                .get(usize::from(source_slot))
+                .get(source_slot)
                 .and_then(|source_value| test_accepted_type(source_value, accepted_types))
             {
                 Some(is_accepted) => write_truth!(target_slot, is_accepted),
@@ -11803,19 +11815,20 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
                 #[cfg(not(nphp_runtime))]
                 {
                     let type_offset = slot_cells
-                        .get(usize::from(source_slot))
+                        .get(source_slot)
                         .and_then(|source_value| type_offsets.get(source_value.find_type_index()))
                         .copied()
                         .unwrap_or(0);
                     if type_offset != 0 {
-                        step_index += usize::from(type_offset);
+                        // One of the steps ([`join_type_tests`]).
+                        step_place = pass_steps!(usize::from(type_offset));
                         go_on!();
                     }
                 }
                 #[cfg(nphp_runtime)]
                 let _ = type_offsets;
                 let is_accepted = match slot_cells
-                    .get(usize::from(source_slot))
+                    .get(source_slot)
                     .and_then(|source_value| test_accepted_type(source_value, accepted_types))
                 {
                     Some(is_accepted) => {
@@ -11830,7 +11843,7 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
                             source_slot
                         ));
                         matches!(
-                            slot_cells.get(usize::from(target_slot)),
+                            slot_cells.get(target_slot),
                             Some(ScriptValue::BooleanValue(true))
                         )
                     }
@@ -11849,7 +11862,7 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
                 second_left,
                 add_index,
             } if IS_WIDE => {
-                let source_value = unwrap_number!(slot_cells.get(usize::from(source_slot)));
+                let source_value = unwrap_number!(slot_cells.get(source_slot));
                 let is_accepted = match test_accepted_type(source_value, accepted_types) {
                     Some(is_accepted) => is_accepted,
                     None => unwrap_number!(test_any_type(source_value, cast_kind)),
@@ -11860,7 +11873,12 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
                     false_number,
                 ));
                 write_whole!(first_target, chosen_number);
-                add_then!(chosen_number, second_target, second_left, add_index)
+                add_then!(
+                    chosen_number,
+                    second_target,
+                    second_left,
+                    find_jump!(add_index)
+                )
             }
             #[cfg(not(nphp_runtime))]
             NumberStep::WalkShared {
