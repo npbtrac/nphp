@@ -3476,14 +3476,6 @@ impl CallFailure {
                 message_writer.write_str(self.find_count_words())?;
                 write!(message_writer, "{parameter_count} expected")
             }
-            CallFailure::CallsTooDeep => {
-                write!(
-                    message_writer,
-                    "calls nested deeper than {MAX_CALL_DEPTH} levels, in "
-                )?;
-                write_lossy_text(function_name, message_writer)?;
-                message_writer.write_str("()")
-            }
             CallFailure::FunctionRedeclared => {
                 message_writer.write_str("Cannot redeclare function ")?;
                 write_lossy_text(function_name, message_writer)?;
@@ -3495,16 +3487,33 @@ impl CallFailure {
                 }
                 Ok(())
             }
-            CallFailure::FramesTooLarge => {
-                write!(
-                    message_writer,
-                    "calls nested so deep that their variables take more than {} MiB, in ",
-                    FRAME_MEMORY_SIZE / (1024 * 1024)
-                )?;
-                write_lossy_text(function_name, message_writer)?;
-                message_writer.write_str("()")
+            CallFailure::CallsTooDeep | CallFailure::FramesTooLarge => {
+                self.write_limit(function_name, message_writer)
             }
         }
+    }
+
+    /// The message of a limit of nphp's own, the only ones the code of a
+    /// function that starts can come to.
+    pub fn write_limit(
+        self,
+        function_name: &[u8],
+        message_writer: &mut impl Write,
+    ) -> core::fmt::Result {
+        if self == CallFailure::FramesTooLarge {
+            write!(
+                message_writer,
+                "calls nested so deep that their variables take more than {} MiB, in ",
+                FRAME_MEMORY_SIZE / (1024 * 1024)
+            )?;
+        } else {
+            write!(
+                message_writer,
+                "calls nested deeper than {MAX_CALL_DEPTH} levels, in "
+            )?;
+        }
+        write_lossy_text(function_name, message_writer)?;
+        message_writer.write_str("()")
     }
 }
 
@@ -3662,7 +3671,12 @@ pub const UNSET_SEARCH_FUNCTION: i64 = -147;
 /// [`NAMED_KEY_FUNCTION`] when the variable given as the key has no value:
 /// PHP warns of that, and not that the key is `null` too.
 pub const UNSET_KEY_FUNCTION: i64 = -148;
+#[cfg(not(nphp_lacks_numbers))]
 const LAST_NAMED_FUNCTION: i64 = UNSET_KEY_FUNCTION;
+/// The runtime every program carries calls no function on numbers, nor one
+/// after those: their pieces have their names.
+#[cfg(nphp_lacks_numbers)]
+const LAST_NAMED_FUNCTION: i64 = FIRST_NUMBER_FUNCTION + 1;
 /// The looks (`array_looks.rs`): what the script asks of an array a
 /// function would make is worked out from what the function was given, and
 /// the array is not made. Each gives `null` when it can't tell; the
@@ -4698,7 +4712,8 @@ const fn find_listed_name(function_number: i64) -> &'static str {
     while item_index > 0 {
         item_index -= 1;
         let (own_name, own_number) = OWN_FUNCTION_ITEMS[item_index];
-        assert!(own_number < 0 && own_number > -(OWN_START_COUNT as i64) + 1);
+        assert!(own_number < 0);
+        assert!(cfg!(nphp_lacks_numbers) || own_number >= LAST_NAMED_FUNCTION);
         if own_number == function_number {
             return own_name;
         }

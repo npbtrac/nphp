@@ -1787,7 +1787,6 @@ enum StubKind {
         call_failure: CallFailure,
         name_offset: u32,
         name_length: u32,
-        parameter_count: u32,
         place_offset: u32,
     },
     /// The head of a loop found the stack limit above the stack (epic
@@ -10385,7 +10384,6 @@ impl NativeCompiler<'_> {
             self.emit_switch_check(bytecode_program, block_index, function_index, call_line);
         }
         let large_label = self.add_frames_stub(
-            bytecode_program,
             block_index,
             (CallFailure::FramesTooLarge, function_index),
             call_line,
@@ -10584,7 +10582,6 @@ impl NativeCompiler<'_> {
         }
         let call_place = self.add_place_record(block_index, call_line);
         let deep_label = self.add_frames_stub(
-            bytecode_program,
             block_index,
             (CallFailure::CallsTooDeep, function_index),
             call_line,
@@ -10887,7 +10884,6 @@ impl NativeCompiler<'_> {
     /// the stack too low (`call_failure`) stops ([`StubKind::FramesStop`]).
     fn add_frames_stub(
         &mut self,
-        bytecode_program: &BytecodeProgram,
         block_index: usize,
         (call_failure, function_index): (CallFailure, u32),
         call_line: u32,
@@ -10901,8 +10897,6 @@ impl NativeCompiler<'_> {
             call_failure,
             name_offset,
             name_length: function_name.len() as u32,
-            parameter_count: bytecode_program
-                .find_parameter_count(self.script_program, function_index),
             place_offset,
         })
     }
@@ -14881,7 +14875,6 @@ impl NativeCompiler<'_> {
                     call_failure,
                     name_offset,
                     name_length,
-                    parameter_count,
                     place_offset,
                 } => {
                     // On a stack aligned for the call: the script stops.
@@ -14889,7 +14882,6 @@ impl NativeCompiler<'_> {
                     assembler.emit_load_constant(RDI_REGISTER, call_failure as i64);
                     assembler.emit_load_address(RSI_REGISTER, name_offset);
                     assembler.emit_load_constant(RDX_REGISTER, i64::from(name_length));
-                    assembler.emit_load_constant(RCX_REGISTER, i64::from(parameter_count));
                     assembler.emit_call_address(NPHP_WRITE_FRAMES_STOP_ADDRESS);
                     emit_placed_stop(assembler, place_offset, shared_labels.placed_stop);
                 }

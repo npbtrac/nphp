@@ -241,7 +241,9 @@ pub unsafe extern "C" fn nphp_report_stop(
     let write_report = |output_writer: &mut OutputWriter, report_head: ReportHead| {
         let _ = report_head.write_head("Fatal error", output_writer);
         if let Some(thrown_class) = thrown_class {
-            let _ = write!(output_writer, "Uncaught {}: ", thrown_class.find_class_name());
+            let _ = output_writer.write_str("Uncaught ");
+            let _ = output_writer.write_str(thrown_class.find_class_name());
+            let _ = output_writer.write_str(": ");
         }
         if message_flags & MARKED_MESSAGE != 0 {
             write_marked_text(output_writer, message_text);
@@ -363,8 +365,7 @@ pub unsafe extern "C" fn nphp_write_unmatched(subject_cell: *const ValueCell) ->
 }
 
 /// Writes the message of calls of `function_name` (`name_length`
-/// bytes, `parameter_count` parameters) that nest too deep or would take
-/// the stack too low (`failure_number`, a [`CallFailure`]): PHP's fatal
+/// bytes) that nest too deep or would take the stack too low (`failure_number`, a [`CallFailure`]): PHP's fatal
 /// error when the memory limit stops them first (epic 16, story 5),
 /// nphp's own when not. Gives its length.
 ///
@@ -375,7 +376,6 @@ pub unsafe extern "C" fn nphp_write_frames_stop(
     failure_number: u64,
     name_bytes: *const u8,
     name_length: u64,
-    parameter_count: u64,
 ) -> u64 {
     // A script that passed its time limit stops at its next call (the
     // timer's signal moved the stack limit): PHP's error for the time.
@@ -392,7 +392,7 @@ pub unsafe extern "C" fn nphp_write_frames_stop(
     // length.
     let function_name = unsafe { core::slice::from_raw_parts(name_bytes, name_length as usize) };
     crate::value_cells::write_stop(crate::value_cells::OWN_LIMIT_KIND, |message_writer| {
-        call_failure.write_message(function_name, (0, parameter_count as u32), None, message_writer)
+        call_failure.write_limit(function_name, message_writer)
     })
 }
 

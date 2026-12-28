@@ -36,6 +36,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(nphp_takes_spares)");
     println!("cargo::rustc-check-cfg=cfg(nphp_shares_writers)");
     println!("cargo::rustc-check-cfg=cfg(nphp_lacks_arrays)");
+    println!("cargo::rustc-check-cfg=cfg(nphp_lacks_numbers)");
     println!("cargo::rerun-if-changed=used_runtime_functions.txt");
     order_hot_functions();
     let output_folder = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
@@ -140,7 +141,9 @@ fn build_runtime_piece(
                 "nphp_shares_writers",
             ][..],
             "arrays_runtime" => &["--cfg", "nphp_takes_spares"],
-            // The other pieces have none of PHP's functions on arrays.
+            // The other pieces have none of PHP's functions on arrays, and
+            // this one has none on numbers either.
+            "native_runtime" => &["--cfg", "nphp_lacks_arrays", "--cfg", "nphp_lacks_numbers"],
             _ => &["--cfg", "nphp_lacks_arrays"],
         })
         .arg(format!("runtime/{source_name}.rs"))
