@@ -3438,6 +3438,29 @@ before and this one, for the scripts and parts of epics 12 to 20
 `reference-loops.php` (3.0% more) and `eval-code.php` (1.3% more). Compiled,
 eleven parts with references, arrays and closures run the same number.
 
+**With epic 21's functions merged in**, the two size tests failed again with
+all of story 4 in: `script-epic-12-include.php` mapped 1,929,476 bytes to run
+(limit 1,835,008), and the smallest program with `eval` 1,704,196 (limit
+1,689,600). They take 1,808,809 and 1,653,161 since:
+
+- letting go of a variable's old value was 78 bytes at each of 715 places:
+  now 13, and one routine for each two registers a place keeps;
+- a read of a variable that may have none, in code that runs once, passes
+  one record (the warning, the place) to one routine: 22 bytes, not 66;
+- the shorter ways for what loops do (joined strings, compared characters)
+  are written only where code may run many times;
+- the piece for `eval` copies fewer functions into their callers
+  (`-inline-threshold=100`), and more of it is built small.
+
+`script-epic-12-include.php` compiled holds 1,504 KiB here, 6.2% of PHP's.
+What it costs, by 9 rounds with each build, in turn, twice (compiled):
+`eval-code.php` 471 to 486 ms before and 491 to 502 ms after (32.0 to 32.7%
+of PHP's time, then 33.4 to 34.1%), `links-in-eval.php` 85 to 89 and 94 to
+95 ms (29.2 to 30.6%, then 32.3 to 34.5%): both are over 30%, and left to
+epic 33. Both run fewer or about as many instructions as before; it is the
+calls between them that take longer. Interpreted, `eval-code.php` went from
+376 to 381 ms to 263 to 313 ms.
+
 #### Epic 19, story 3: lists read and changed through `&` in turns
 
 `$list[$j + 1] = $list[$j]` of a `&` parameter, or of any variable used with
