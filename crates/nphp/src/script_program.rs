@@ -547,6 +547,16 @@ pub struct ScriptProgram {
     /// The script's own variables that share a reference with one of a
     /// function, by slot: `global` made it.
     pub linked_global_slots: Vec<u32>,
+    /// Whether a variable found by its name is given a reference
+    /// (`global $$name`, `&$$name`, `&$GLOBALS['name']`).
+    pub shares_names: bool,
+    /// The scopes any of whose variables may have a reference, as one is
+    /// given to a variable whose name is worked out there: by function,
+    /// `None` for the script's own (`shared_names.rs`).
+    pub sharing_scopes: Vec<Option<u32>>,
+    /// Whether functions find the script's own variables by worked-out
+    /// names only in `global $$name`, and all those names are known.
+    pub links_known_names: bool,
     /// How many slots after the script's variables its `static` variables
     /// have.
     pub static_count: usize,
@@ -1160,6 +1170,20 @@ pub enum ScriptStatement {
         label_index: usize,
         line_number: u32,
     },
+    /// Goes on at the label when one of the variables is a reference
+    /// (`plain_loops.rs`).
+    #[cfg(not(nphp_runtime))]
+    LeavePlain {
+        slot_items: Box<[u32]>,
+        /// Also when a handler of errors is set.
+        looks_for_handler: bool,
+        label_index: usize,
+    },
+    /// The `foreach` after it has the same temporary values as the other
+    /// with this number, as a jump goes from the one's body to the
+    /// other's.
+    #[cfg(not(nphp_runtime))]
+    ShareWalk(usize),
     /// `return <value>;` or `return;`: ends the call, which gives the
     /// value (`null` when there is none); at the top level of code
     /// `eval` runs, ends that code, and `eval` gives the value.
@@ -1269,6 +1293,8 @@ impl ScriptStatement {
             | ScriptStatement::JumpToLabel { .. }
             | ScriptStatement::ReturnValue { .. }
             | ScriptStatement::LinkVariable(_) => Vec::new(),
+            #[cfg(not(nphp_runtime))]
+            ScriptStatement::LeavePlain { .. } | ScriptStatement::ShareWalk(_) => Vec::new(),
         }
     }
 }
@@ -1462,6 +1488,27 @@ pub enum ScriptExpression {
         name_value: Box<ScriptExpression>,
         global_index: Option<usize>,
     },
+    /// `global $$name;`: the variable of the scope that has the name the
+    /// value gives, and the script's own of that name, share a reference.
+    LinkNames {
+        name_value: Box<ScriptExpression>,
+        line_number: u32,
+    },
+    /// Whether the name is a string and that of no variable of the scope;
+    /// then the variable in `linked_slot` has the reference of the
+    /// script's own of that name (`plain_names.rs`).
+    LinkPlainName {
+        name_value: Box<ScriptExpression>,
+        linked_slot: usize,
+        line_number: u32,
+    },
+    /// Whether none of these variables is a reference (`plain_loops.rs`).
+    #[cfg(not(nphp_runtime))]
+    ArePlain {
+        slot_items: Box<[u32]>,
+        /// And no handler of errors is set.
+        looks_for_handler: bool,
+    },
     /// `$GLOBALS`: a copy of the script's own variables, as an array by
     /// their names.
     ListGlobals {
@@ -1608,9 +1655,11 @@ pub enum ScriptExpression {
     /// The name of a variable of the scope that is used with `&`, by its
     /// slot: only as the name of a [`ScriptExpression::VariableByName`] or
     /// an [`AssignTarget::NamedVariable`], which every use of such a
-    /// variable becomes (`shared_variables.rs`).
+    /// variable becomes (`shared_variables.rs`). `is_global`: written as
+    /// `$GLOBALS['name']`, which PHP's warning says.
     SharedName {
         variable_slot: usize,
+        is_global: bool,
     },
     /// `&$list[...]` in an array, as what a list with `&` or a `foreach` by
     /// reference takes apart, or given to a parameter `&$name`: the

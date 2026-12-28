@@ -6,8 +6,9 @@
 // in each branch, most with types of parameters and of the returned value,
 // a function that adds into a total it gets by reference, in every
 // hundredth turn a foreach by reference over a list of 100 values, a
-// counter in a static variable, a total reached with global, a closure
-// that uses a variable from outside and an arrow function.
+// counter in a static variable, a total reached with global, totals whose
+// names are worked out, reached with global and given by reference, a
+// closure that uses a variable from outside and an arrow function.
 // Every value comes from rand(), so no turn can use what another worked
 // out. Totals that must be the same are counted in two ways and printed in
 // pairs.
@@ -46,6 +47,9 @@ $changed_list = [];
 $counted_calls = 0;
 $global_total = 0;
 $global_check = 0;
+$north_total = 0;
+$south_total = 0;
+$side_check = 0;
 $closure_total = 0;
 $closure_check = 0;
 $add_chosen = function (int $given_number) use ($chosen_step): int {
@@ -117,6 +121,12 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     add_global($shared_number);
     $global_check += $shared_number;
 
+    // Two of the script's totals by names worked out here.
+    $side_name = rand(0, 1) ? 'north_total' : 'south_total';
+    add_named($side_name, $shared_number);
+    add_into($$side_name, $added_number = rand(1, 9));
+    $side_check += $shared_number + $added_number;
+
     // A closure and an arrow function, with a variable from outside.
     $closure_total += $add_chosen($shared_number) + $scale_chosen($given_number);
     $closure_check += $shared_number + $chosen_step + $given_number * $chosen_step;
@@ -146,6 +156,10 @@ function add_global($added_number) {
     global $global_total;
     $global_total += $added_number;
 }
+function add_named($total_name, $added_number) {
+    global $$total_name;
+    $$total_name += $added_number;
+}
 echo "\ntotals\n";
 echo $default_total, ' ', $default_check, "\n";
 echo $named_total, ' ', $named_check, "\n";
@@ -157,5 +171,6 @@ echo $shared_total, ' ', $shared_check, "\n";
 echo $changed_total, ' ', $changed_check, "\n";
 echo $counted_calls, ' ', $turn_index, "\n";
 echo $global_total, ' ', $global_check, "\n";
+echo $north_total + $south_total, ' ', $side_check, "\n";
 echo $closure_total, ' ', $closure_check, "\n";
 echo $turn_count, ' ', $turn_index, "\n";

@@ -495,7 +495,7 @@ fn count_uses(tree_part: TreePart<'_>, use_items: &mut Vec<u32>, is_known: &mut 
                 | ScriptExpression::AssignVariable { variable_slot, .. }
                 | ScriptExpression::ShareVariable { variable_slot }
                 | ScriptExpression::WalkVariable { variable_slot }
-                | ScriptExpression::SharedName { variable_slot } => note_slot(*variable_slot),
+                | ScriptExpression::SharedName { variable_slot, .. } => note_slot(*variable_slot),
                 ScriptExpression::CompactNames { name_items, .. } => name_items
                     .iter()
                     .for_each(|(_, variable_slot)| note_slot(*variable_slot)),

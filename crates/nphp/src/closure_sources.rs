@@ -414,7 +414,7 @@ impl ClosureSources {
                 called_value => self.find_inner(scope_function, called_value, depth_left),
             },
             ScriptExpression::VariableRead { variable_slot, .. }
-            | ScriptExpression::SharedName { variable_slot }
+            | ScriptExpression::SharedName { variable_slot, .. }
             | ScriptExpression::ShareVariable { variable_slot } => {
                 find_held(ValueHolder::ScopeVariable(scope_function, *variable_slot))
             }

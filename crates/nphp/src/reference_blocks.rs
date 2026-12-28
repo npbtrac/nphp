@@ -80,6 +80,26 @@ impl<'text> SpreadSharing<'text> {
     }
 }
 
+#[cfg(not(nphp_runtime))]
+std::thread_local! {
+    /// How many references this thread's scripts made, and how many a
+    /// variable got that something else had: the interpreter looks for a
+    /// new one among a loop's variables only when there are more.
+    static LINK_COUNT: core::cell::Cell<i64> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+pub fn count_links() -> i64 {
+    LINK_COUNT.with(core::cell::Cell::get)
+}
+
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+pub fn note_link() {
+    LINK_COUNT.with(|link_count| link_count.set(link_count.get().wrapping_add(1)));
+}
+
 const REFERENCE_SIZE: usize = size_of::<ReferenceBlock>();
 const _: () = assert!(REFERENCE_SIZE == 24);
 // Compiled code counts a reference's uses there.
@@ -93,6 +113,8 @@ impl ReferenceValue {
     /// A reference used once, with a value; `None` past a memory limit.
     pub fn create_reference(held_value: ItemValue) -> Option<ReferenceValue> {
         let block_address = NonNull::new(allocate_bytes(REFERENCE_SIZE) as *mut ReferenceBlock)?;
+        #[cfg(not(nphp_runtime))]
+        note_link();
         // Safety: the block was just given, for this.
         unsafe {
             block_address.write(ReferenceBlock {
@@ -120,7 +142,7 @@ impl ReferenceValue {
 
     /// One use more of it, counted where this is written: for the steps
     /// that share little else.
-    #[cfg(not(nphp_runtime))]
+    #[cfg_attr(nphp_runtime, allow(dead_code))]
     #[inline(always)]
     pub fn share_quickly(&self) -> ReferenceValue {
         // Safety: the block is live, and what is given is the use counted;
@@ -129,8 +151,16 @@ impl ReferenceValue {
         ReferenceValue(self.0)
     }
 
+    /// Whether this use is the only one.
+    #[cfg(nphp_runtime)]
+    #[inline(always)]
+    pub fn is_last(&self) -> bool {
+        // Safety: the block is live.
+        unsafe { (*self.0.as_ptr()).use_count == 1 }
+    }
+
     /// Ends this use, where this is written when there are others.
-    #[cfg(not(nphp_runtime))]
+    #[cfg_attr(nphp_runtime, allow(dead_code))]
     #[inline(always)]
     pub fn end_quickly(self) {
         // Safety: the block is live; the use that isn't dropped is counted

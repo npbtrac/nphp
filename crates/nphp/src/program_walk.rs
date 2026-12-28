@@ -62,6 +62,8 @@ pub fn visit_expression_parts(
 ) {
     use ScriptExpression as Expression;
     match script_expression {
+        #[cfg(not(nphp_runtime))]
+        Expression::ArePlain { .. } => {}
         Expression::ConstantValue(_)
         | Expression::PlacePath { .. }
         | Expression::VariableRead { .. }
@@ -108,6 +110,14 @@ pub fn visit_expression_parts(
             ..
         }
         | Expression::GlobalName {
+            name_value: inner_value,
+            ..
+        }
+        | Expression::LinkNames {
+            name_value: inner_value,
+            ..
+        }
+        | Expression::LinkPlainName {
             name_value: inner_value,
             ..
         }
@@ -295,6 +305,8 @@ pub fn visit_statement_parts(
     use ScriptStatement as Statement;
     for script_statement in statement_list {
         match script_statement {
+            #[cfg(not(nphp_runtime))]
+            Statement::LeavePlain { .. } | Statement::ShareWalk(_) => {}
             Statement::PrintText(_)
             | Statement::LeaveLoop { .. }
             | Statement::ContinueLoop { .. }

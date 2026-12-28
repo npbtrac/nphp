@@ -43,6 +43,19 @@ impl ScriptInterpreter<'_> {
                 self.slot_cells[target_slot as usize] = shared_value;
                 Ok(())
             }
+            #[cfg(not(nphp_runtime))]
+            CodeInstruction::LinkByName {
+                linked_slot,
+                name_operand,
+                frame_index,
+                is_stored,
+                checked_slot,
+                own_frame,
+            } => self.link_by_name(
+                (linked_slot, is_stored),
+                (name_operand, frame_index),
+                [checked_slot, own_frame],
+            ),
             CodeInstruction::ShareSpread {
                 array_slot,
                 source_slot,
@@ -161,14 +174,20 @@ impl ScriptInterpreter<'_> {
                 Some(found_value) => found_value,
                 None => {
                     if !is_quiet {
+                        // `$GLOBALS['name']`, of the script's own.
+                        let is_global = frame_index == GLOBAL_FRAME;
+                        let named_frame = if is_global { 0 } else { frame_index as usize };
                         let variable_name = self
                             .bytecode_program
-                            .find_variable_names(self.script_program, frame_index as usize)
+                            .find_variable_names(self.script_program, named_frame)
                             .find_name(variable_slot as usize)
                             .unwrap_or_default();
+                        let name_failure = match is_global {
+                            true => NameFailure::UnsetGlobal(variable_name.as_bytes()),
+                            false => NameFailure::UnsetName(variable_name.as_bytes()),
+                        };
                         let mut error_message = String::new();
-                        let _ = NameFailure::UnsetName(variable_name.as_bytes())
-                            .write_message(&mut error_message);
+                        let _ = name_failure.write_message(&mut error_message);
                         self.add_message(E_WARNING, error_message);
                     }
                     ScriptValue::NullValue

@@ -505,6 +505,26 @@ echo eval('RETURN $v+$v;');",
     );
 }
 
+/// The closures that code from `eval` leaves in values of its own (epic 19)
+/// are given back when it ends, as strings and arrays are.
+#[test]
+fn hold_no_closures_for_eval() {
+    check_answer(
+        "left-closures",
+        "<?php
+function run_code($turn_count) {
+    for ($i = 0; $i < $turn_count; $i++) {
+        eval('(fn($x) => $x + $i)(1); $f = fn() => 1; $f();');
+    }
+}
+run_code(1000);
+$first_memory = memory_get_usage();
+run_code(20000);
+echo memory_get_usage() - $first_memory < 65536;",
+        (0, "1", ""),
+    );
+}
+
 /// Code of 60 MiB, as the ticket asks. Each mode gives the result, or
 /// stops with an error that names the file and the line of the `eval`
 /// and keeps what was printed before it (PHP's for its memory limit, as

@@ -65,3 +65,7 @@ echo $fourth_name($counted_number), $counted_number, "\n", choose_inside(), "\n"
 $closure_items = [fn($given_number) => $given_number];
 choose_count($closure_items[0]);
 echo $closure_items[0]($counted_number), $counted_number, "\n";
+$sixth_name = 'keep_number';
+$name_of_name = 'sixth_name';
+choose_count($$name_of_name);
+echo $sixth_name($counted_number), $counted_number, "\n";

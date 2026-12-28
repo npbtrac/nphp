@@ -97,8 +97,18 @@ fn refuse_unbuilt_links() {
     for (test_name, script_line, refusal_text) in [
         (
             "worked-name",
-            "function f($n) { global $$n; }",
-            "global with a name that is worked out",
+            "function f($n) { global $$n; } eval('$a = 2;');",
+            BESIDE_TEXT,
+        ),
+        (
+            "global-element",
+            "function f() { $a = &$GLOBALS['b']; } eval('$b = 2;');",
+            BESIDE_TEXT,
+        ),
+        (
+            "worked-element",
+            "function f($n) { $GLOBALS[$n] = &$a; } $p = 'none.php'; include $p;",
+            BESIDE_TEXT,
         ),
         (
             "globals-kept",

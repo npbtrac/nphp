@@ -5,6 +5,8 @@
 //! size of a [`RunInstruction`], with every choice that is known before
 //! they run already made.
 
+#[cfg(not(nphp_runtime))]
+use super::choose_text;
 use super::direct_calls::{MOST_OPERANDS, NumberPlace, NumberRoutine, PackedOperand};
 use super::{
     ArithmeticOperator, CharacterKey, CodeInstruction, CompareTest, ComparedValue, ComparedWalk,
@@ -2298,6 +2300,10 @@ fn find_item_end(run_instruction: &RunInstruction, step_index: usize) -> usize {
 
 /// Whether [`run_aside_step`] knows a step.
 fn is_aside_step(run_instruction: &RunInstruction) -> bool {
+    #[cfg(not(nphp_runtime))]
+    if let RunInstruction::ChooseText { .. } = run_instruction {
+        return true;
+    }
     #[cfg(not(nphp_runtime))]
     if let RunInstruction::CallArray { function_place, .. } = *run_instruction {
         return find_array_number(function_place) != PICK_KEYS_FUNCTION;
@@ -6369,6 +6375,11 @@ fn starts_with_numbers(
             number_count += 1;
         }
         // On past the steps it is before, which it leaves aside.
+        #[cfg(not(nphp_runtime))]
+        if let Some(&RunInstruction::ChooseText { after_index, .. }) = step_items.get(step_index) {
+            step_index = after_index as usize;
+            continue;
+        }
         if let Some(&RunInstruction::AddGlobalJoined { after_index, .. }) =
             step_items.get(step_index)
         {
@@ -6705,6 +6716,24 @@ fn run_aside_step(
         } => {
             copy_constant_into(slot_cells, constant_values, target_slot, constant_index);
             return Some(step_index + 1);
+        }
+        #[cfg(not(nphp_runtime))]
+        RunInstruction::ChooseText {
+            condition_slot,
+            target_slot,
+            true_constant,
+            false_constant,
+            after_index,
+        } => {
+            if !choose_text(
+                slot_cells,
+                constant_values,
+                (condition_slot, target_slot),
+                [false_constant, true_constant],
+            ) {
+                return None;
+            }
+            return (after_index as usize).checked_sub(aside_source.first_index);
         }
         RunInstruction::CopyConstantTo {
             target_slot,

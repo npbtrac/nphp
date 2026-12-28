@@ -9,6 +9,7 @@ Zend/tests/bug32428.phpt
 Zend/tests/bug33558.phpt
 Zend/tests/bug34137.phpt
 Zend/tests/bug34786.phpt
+Zend/tests/bug35470.phpt
 Zend/tests/bug36568.phpt
 Zend/tests/bug38211.phpt
 Zend/tests/bug39018.phpt
@@ -263,6 +264,7 @@ tests/lang/027.phpt
 tests/lang/033.phpt
 tests/lang/040.phpt
 tests/lang/bison1.phpt
+tests/lang/bug24396.phpt
 tests/lang/bug25922.phpt
 tests/lang/bug29566.phpt
 tests/lang/bug35382.phpt
