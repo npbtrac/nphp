@@ -833,16 +833,14 @@ pub fn create_text_item(text_bytes: &[u8]) -> Option<ItemValue> {
 pub fn list_functions(
     add_own_names: impl FnOnce(&mut ArrayValue) -> Result<(), ArrayFailure>,
 ) -> Result<ArrayValue, ArrayFailure> {
-    // One a line, each with its line's end.
+    // Each line is a name, the last one too. As bytes: the lines of a `str`
+    // are found by code that knows every character.
     let internal_names = name_lists::view_function_names();
-    let is_line_end = |name_byte: &u8| *name_byte == b'\n';
-    let name_count = internal_names.split(is_line_end).count();
-    let mut internal_list =
-        ArrayValue::create_with_room(false, name_count).ok_or(ArrayFailure::MemoryShortage)?;
-    for function_name in internal_names.split(is_line_end) {
-        if !function_name.is_empty() {
-            add_listed_text(&mut internal_list, function_name)?;
-        }
+    let name_items = || internal_names.split_inclusive(|&name_byte| name_byte == b'\n');
+    let mut internal_list = ArrayValue::create_with_room(false, name_items().count())
+        .ok_or(ArrayFailure::MemoryShortage)?;
+    for name_line in name_items() {
+        add_listed_text(&mut internal_list, name_line.trim_ascii_end())?;
     }
     let mut own_list = ArrayValue::create_empty();
     add_own_names(&mut own_list)?;
