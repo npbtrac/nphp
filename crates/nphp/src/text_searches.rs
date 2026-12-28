@@ -336,6 +336,38 @@ pub(crate) fn count_places(text_bytes: &[u8], searched_bytes: &[u8]) -> usize {
     found_count
 }
 
+/// A string of at most 16 bytes, to ask where a byte is.
+pub(crate) struct ShortBlock {
+    text_block: __m128i,
+    used_places: u32,
+}
+
+impl ShortBlock {
+    /// `None` for a longer string, or for one with no bytes.
+    #[inline(always)]
+    pub(crate) fn create_block(text_bytes: &[u8]) -> Option<ShortBlock> {
+        (1..=BLOCK_SIZE)
+            .contains(&text_bytes.len())
+            .then(|| ShortBlock {
+                text_block: read_block(text_bytes, 0),
+                used_places: u32::MAX >> (32 - text_bytes.len()),
+            })
+    }
+
+    /// A bit for each place that has the byte.
+    #[inline(always)]
+    pub(crate) fn find_byte_places(&self, text_byte: u8) -> u32 {
+        // Safety: every x86-64 processor has these.
+        let same_places = unsafe {
+            _mm_movemask_epi8(_mm_cmpeq_epi8(
+                self.text_block,
+                _mm_set1_epi8(text_byte as i8),
+            )) as u32
+        };
+        same_places & self.used_places
+    }
+}
+
 /// Gives `visit_place` each place of `searched_bytes`, not empty, in a
 /// string, none of them over another, from the first on, until it gives
 /// `false`.

@@ -7257,6 +7257,61 @@ pub fn read_file_bytes(file_path: &str) -> Result<Vec<u8>, String> {
     crate::source_files::read_file_bytes(file_path)
 }
 
+/// The call of one of nphp's own functions that no name finds.
+fn create_numbered_call(
+    function_number: i64,
+    argument_items: Vec<ScriptExpression>,
+    line_number: u32,
+) -> ScriptExpression {
+    ScriptExpression::CallByName {
+        name_value: Box::new(ScriptExpression::ConstantValue(
+            ScriptConstant::IntegerNumber(function_number),
+        )),
+        argument_items,
+        argument_lines: Box::default(),
+        find_kind: FindKind::VariableCall,
+        is_named: true,
+        line_number,
+    }
+}
+
+/// A variable's value, `null` when it has none.
+fn create_quiet_read(read_value: ScriptExpression) -> ScriptExpression {
+    ScriptExpression::FallbackValue {
+        checked_value: Box::new(read_value),
+        other_value: Box::new(ScriptExpression::ConstantValue(ScriptConstant::NullValue)),
+    }
+}
+
+/// The first element of the array a call gives, once the others were given
+/// to the variables.
+fn take_results_apart(
+    source_call: ScriptExpression,
+    assign_targets: Vec<AssignTarget>,
+    line_number: u32,
+) -> ScriptExpression {
+    let pattern_items = core::iter::once(None)
+        .chain(assign_targets.into_iter().map(|assign_target| {
+            Some(PatternElement {
+                key_value: None,
+                element_target: assign_target,
+                line_number,
+            })
+        }))
+        .collect();
+    ScriptExpression::ReadOffset {
+        container_value: Box::new(ScriptExpression::TakeApart {
+            pattern_items,
+            source_value: Box::new(source_call),
+            line_number,
+        }),
+        key_value: Box::new(ScriptExpression::ConstantValue(
+            ScriptConstant::IntegerNumber(0),
+        )),
+        line_number,
+    }
+}
+
 #[cfg(test)]
 mod script_reader_tests {
     use super::{is_php_constant, is_php_function, read_script_source};
@@ -7330,60 +7385,5 @@ mod script_reader_tests {
             }
             let _ = read_script_source(source_text.as_bytes(), "/nonexistent-nphp-folder/t.php");
         }
-    }
-}
-
-/// The call of one of nphp's own functions that no name finds.
-fn create_numbered_call(
-    function_number: i64,
-    argument_items: Vec<ScriptExpression>,
-    line_number: u32,
-) -> ScriptExpression {
-    ScriptExpression::CallByName {
-        name_value: Box::new(ScriptExpression::ConstantValue(
-            ScriptConstant::IntegerNumber(function_number),
-        )),
-        argument_items,
-        argument_lines: Box::default(),
-        find_kind: FindKind::VariableCall,
-        is_named: true,
-        line_number,
-    }
-}
-
-/// A variable's value, `null` when it has none.
-fn create_quiet_read(read_value: ScriptExpression) -> ScriptExpression {
-    ScriptExpression::FallbackValue {
-        checked_value: Box::new(read_value),
-        other_value: Box::new(ScriptExpression::ConstantValue(ScriptConstant::NullValue)),
-    }
-}
-
-/// The first element of the array a call gives, once the others were given
-/// to the variables.
-fn take_results_apart(
-    source_call: ScriptExpression,
-    assign_targets: Vec<AssignTarget>,
-    line_number: u32,
-) -> ScriptExpression {
-    let pattern_items = core::iter::once(None)
-        .chain(assign_targets.into_iter().map(|assign_target| {
-            Some(PatternElement {
-                key_value: None,
-                element_target: assign_target,
-                line_number,
-            })
-        }))
-        .collect();
-    ScriptExpression::ReadOffset {
-        container_value: Box::new(ScriptExpression::TakeApart {
-            pattern_items,
-            source_value: Box::new(source_call),
-            line_number,
-        }),
-        key_value: Box::new(ScriptExpression::ConstantValue(
-            ScriptConstant::IntegerNumber(0),
-        )),
-        line_number,
     }
 }

@@ -128,16 +128,35 @@ pub(crate) fn measure_distance(
 /// with a bit where one is 1 more than the one above it, or 1 less (Myers,
 /// "A fast bit-vector algorithm for approximate string matching", 1999).
 fn measure_short(first_bytes: &[u8], second_bytes: &[u8]) -> i64 {
+    // Up to 16 bytes are compared at once, with no table to clear.
+    if let Some(short_block) = ShortBlock::create_block(second_bytes) {
+        return count_changes(first_bytes, second_bytes.len(), |first_byte| {
+            u64::from(short_block.find_byte_places(first_byte))
+        });
+    }
     // Where each byte is in the second string.
     let mut byte_places = [0u64; 256];
     for (byte_index, &second_byte) in second_bytes.iter().enumerate() {
         byte_places[usize::from(second_byte)] |= 1 << byte_index;
     }
-    let last_bit = second_bytes.len() - 1;
+    count_changes(first_bytes, second_bytes.len(), |first_byte| {
+        byte_places[usize::from(first_byte)]
+    })
+}
+
+/// The loop of [`measure_short`]: `find_places` gives a bit for each place
+/// of the second string that has a byte.
+#[inline(always)]
+fn count_changes(
+    first_bytes: &[u8],
+    second_length: usize,
+    find_places: impl Fn(u8) -> u64,
+) -> i64 {
+    let last_bit = second_length - 1;
     let (mut upper_places, mut lower_places) = (u64::MAX, 0u64);
-    let mut whole_cost = second_bytes.len() as i64;
+    let mut whole_cost = second_length as i64;
     for &first_byte in first_bytes {
-        let same_places = byte_places[usize::from(first_byte)];
+        let same_places = find_places(first_byte);
         let vertical_places = same_places | lower_places;
         let cross_places =
             ((same_places & upper_places).wrapping_add(upper_places) ^ upper_places) | same_places;
@@ -247,11 +266,8 @@ pub(crate) fn spell_phones(text_bytes: &[u8], most_count: usize) -> GivenItem {
         let letter_index = byte_index;
         byte_index += 1;
         let current_letter = read_letter(letter_index);
-        let look_back = |back_count: usize| {
-            letter_index
-                .checked_sub(back_count)
-                .map_or(0, |earlier_index| read_letter(earlier_index))
-        };
+        let look_back =
+            |back_count: usize| letter_index.checked_sub(back_count).map_or(0, read_letter);
         let last_letter = look_back(1);
         if !current_letter.is_ascii_uppercase()
             || (current_letter == last_letter && current_letter != b'C')
