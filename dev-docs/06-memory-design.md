@@ -318,21 +318,22 @@ ends or the loop starts again.
 `current`, `key`, `next` and the others use a place in the array's header
 (`pointer_place`). Moving it is a write: a shared array is copied first,
 and, as in PHP, a copy of an array whose pointer is past the end starts
-again. In 160 scripts of 60 random moves, writes and copies each, nphp
-printed what PHP 8.5.14 printed but in one case that shows how PHP keeps
-an array inside, which nphp doesn't copy: a pointer past the end, or on
-an element that was taken out, of an array with numbers for keys that
-has gaps (`[1 => 5, 7 => 6]`), or that a copy of closes up. PHP may then
-find another element, or none, than nphp, which finds the next one there
-is. And a temporary value that is a variable's own array, outside of a
-call (`(array) $list === $other`, `($is_first ? $list : $other)[0]`),
-holds it until the same place runs again: the next write to `$list`
-copies it all, where PHP copies nothing, and `next($list)` with the
-pointer past the end starts again. What a call is given goes when the
-call ends, also where its body is copied, in every scope that changes an
-array or a string in place (`UnsetScope::changes_in_place`). (The key `$list[] = ...` takes after the last elements of a list
-were taken out and a smaller key was written was a second one: it is
-PHP's since story 3.)
+again. When the places of the elements taken out are closed up, a pointer
+past the end stays at its number, as PHP's does: elements added later come
+before it, until one is at it (`ArrayView::find_end_pointer`). Of 18,000
+arrays with random writes, moves, copies and elements taken out, 37 still
+gave another key than PHP 8.5.13 (828 before that): tables with elements
+taken out and the pointer past the end. nphp has less room for a table than
+PHP and closes its places up sooner, and doesn't keep how many PHP would
+have used by then. And a temporary value that is a variable's own array,
+outside of a call (`(array) $list === $other`, `($is_first ? $list :
+$other)[0]`), holds it until the same place runs again: the next write to
+`$list` copies it all, where PHP copies nothing, and `next($list)` with the
+pointer past the end starts again. What a call is given goes when the call
+ends, also where its body is copied, in every scope that changes an array or
+a string in place (`UnsetScope::changes_in_place`). (The key `$list[] = ...`
+takes after the last elements of a list were taken out and a smaller key was
+written was a second one: it is PHP's since story 3.)
 
 ### Keys
 

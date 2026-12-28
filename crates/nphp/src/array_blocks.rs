@@ -1098,6 +1098,22 @@ impl<'array> ArrayView<'array> {
         self.find_header().pointer_place as usize
     }
 
+    /// Where the array's own pointer goes, when it is past the end and the
+    /// places of the elements taken out are closed up. PHP leaves it at its
+    /// number then, further past the new end: elements added later come
+    /// before it, until one is at it. PHP closes them up when a list
+    /// becomes a table, and when a table's room is full, 8 places or a
+    /// larger power of two. nphp has less room for a table, and closes
+    /// them up sooner: the pointer stays as far past the end as it was.
+    fn find_end_pointer(self) -> usize {
+        let old_pointer = self.find_pointer_place();
+        let used_count = self.count_places();
+        if self.is_list() || (used_count as u64 >= FIRST_PHP_ROOM && used_count.is_power_of_two()) {
+            return old_pointer;
+        }
+        self.count_elements() + old_pointer.saturating_sub(used_count)
+    }
+
     /// The place of the element the array's own pointer is at: the next one
     /// there is, when its own was taken out.
     #[inline(always)]
@@ -3967,8 +3983,9 @@ impl ArrayValue {
             PointerUse::MoveLast => find_last_place(used_count),
             PointerUse::ReadValue | PointerUse::ReadPosition | PointerUse::ReadKey => return Ok(()),
         };
-        let new_place = found_place.unwrap_or(used_count);
-        if new_place != old_place {
+        // A pointer past the end stays where it is.
+        let new_place = found_place.unwrap_or(used_count.max(start_place));
+        if new_place != old_place || start_place != old_place {
             self.make_own()?;
             // Safety: the header of the caller's own array.
             unsafe { (*self.header_address.as_ptr()).pointer_place = new_place as u32 };
@@ -4847,6 +4864,10 @@ impl ArrayValue {
     /// `unset($list[<key>])`: nothing happens when it isn't there.
     pub fn remove_item(&mut self, array_key: ArrayKey<'_>) -> Result<(), ArrayFailure> {
         let Some(place_index) = self.find_view().find_key_place(array_key) else {
+            // PHP has copied a shared array by now, found or not.
+            if !self.is_unshared() {
+                self.leave_end()?;
+            }
             return self.renew_old_empty();
         };
         self.make_own()?;
@@ -5336,6 +5357,7 @@ impl ArrayValue {
                 array_view.count_elements_before(walked_place)
             });
             let old_pointer = (*array_header).pointer_place as usize;
+            let end_pointer = array_view.find_end_pointer();
             let mut new_pointer = None;
             let mut new_place = 0;
             for place_index in 0..(*array_header).used_count as usize {
@@ -5363,7 +5385,7 @@ impl ArrayValue {
                 item_start.add(place_index).write(ItemValue::NO_VALUE);
             }
             (*array_header).used_count = new_place as u32;
-            (*array_header).pointer_place = new_pointer.unwrap_or(new_place) as u32;
+            (*array_header).pointer_place = new_pointer.unwrap_or(end_pointer) as u32;
             self.clear_index();
             self.fill_index(new_place);
         }
@@ -5645,13 +5667,14 @@ impl ArrayValue {
             }
             (*new_header).used_count = new_place as u32;
             (*new_header).element_count = new_place as u32;
-            // Past the end, PHP's copy of a shared array starts again.
+            // Past the end, PHP's copy of a shared array starts again, and
+            // the pointer of any other goes on past the new end.
             let end_pointer = if old_view.find_header().use_count != 1
                 && old_pointer >= old_view.count_places()
             {
                 0
             } else {
-                new_place
+                old_view.find_end_pointer()
             };
             (*new_header).pointer_place = new_pointer.unwrap_or(end_pointer) as u32;
             (*new_header).next_key = old_view.find_header().next_key;
