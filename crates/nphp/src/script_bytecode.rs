@@ -12048,13 +12048,17 @@ impl BlockCompiler {
                         read_line: 0,
                     },
                 };
-                let compiled_value = if return_value
-                    .as_ref()
-                    .is_some_and(ScriptExpression::is_shared_element)
-                {
-                    self.check_given_reference(compiled_value, *line_number)
-                } else {
-                    self.check_returned(compiled_value, *line_number)
+                let compiled_value = match return_value {
+                    // Checked already ([`Self::compile_shared_call`]).
+                    Some(ScriptExpression::SharedCall(shared_call))
+                        if shared_call.shared_use == SharedUse::GivenReference =>
+                    {
+                        compiled_value
+                    }
+                    Some(return_value) if return_value.is_shared_element() => {
+                        self.check_given_reference(compiled_value, *line_number)
+                    }
+                    _ => self.check_returned(compiled_value, *line_number),
                 };
                 let return_operand = compiled_value.value_operand;
                 // A function's frame ends with it, and a file's goes on.
@@ -12142,6 +12146,17 @@ impl BlockCompiler {
     fn compile_shared_call(&mut self, shared_call: &SharedCall, target_slot: u32) {
         let result_slot = self.allocate_temporary();
         self.compile_into(&shared_call.call_expression, result_slot);
+        // PHP looks at the type of what a function returns before it looks
+        // for a reference.
+        if shared_call.shared_use == SharedUse::GivenReference {
+            self.check_given_reference(
+                CompiledValue {
+                    value_operand: ValueOperand::SlotValue(result_slot),
+                    read_line: 0,
+                },
+                shared_call.line_number,
+            );
+        }
         let notice_text = shared_call.shared_use.find_notice();
         if notice_text.is_some() {
             self.bind_result(

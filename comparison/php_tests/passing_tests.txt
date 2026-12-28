@@ -75,6 +75,8 @@ Zend/tests/bug63206_1.phpt
 Zend/tests/bug64578.phpt
 Zend/tests/bug67111.phpt
 Zend/tests/bug67985.phpt
+Zend/tests/bug69376.phpt
+Zend/tests/bug69376_2.phpt
 Zend/tests/bug69755.phpt
 Zend/tests/bug69756.phpt
 Zend/tests/bug69788.phpt
@@ -218,6 +220,7 @@ Zend/tests/gh11171.phpt
 Zend/tests/gh11244-001.phpt
 Zend/tests/gh11244-002.phpt
 Zend/tests/gh11244-003.phpt
+Zend/tests/gh11244-005.phpt
 Zend/tests/gh12826.phpt
 Zend/tests/gh13142.phpt
 Zend/tests/gh13178_1.phpt
@@ -367,11 +370,13 @@ Zend/tests/replace_pred_pi_node.phpt
 Zend/tests/restrict_globals/globals_in_globals.phpt
 Zend/tests/restrict_globals/key_canonicalization.phpt
 Zend/tests/restrict_globals/valid.phpt
+Zend/tests/return_by_ref_from_void_function.phpt
 Zend/tests/return_ref_none.phpt
 Zend/tests/return_types/001.phpt
 Zend/tests/return_types/002.phpt
 Zend/tests/return_types/003.phpt
 Zend/tests/return_types/004.phpt
+Zend/tests/return_types/010.phpt
 Zend/tests/return_types/022.phpt
 Zend/tests/return_types/030.phpt
 Zend/tests/return_types/bug71092.phpt

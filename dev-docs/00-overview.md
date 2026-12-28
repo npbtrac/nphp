@@ -360,7 +360,21 @@ What differs from PHP, in both modes:
   shows the handler's call with the two values the script's handler
   takes, where PHP shows `[internal function]` and all four;
 - a script whose handlers or functions for the end pass the memory
-  limit: the bytes it asked for are nphp's own numbers.
+  limit: the bytes it asked for are nphp's own numbers;
+- an error handler that changes the very variable the expression that
+  warned is reading or writing at a key (`$list[$missing] = 1`,
+  `isset($list[1.5])`, and the handler gives `$list` another value).
+  nphp does the whole operation and then shows its messages; PHP shows
+  them in the middle, with one more use of the array held, and when the
+  handler took the array away it writes nothing and reads `null`. nphp
+  writes, and reads what was there. Five of PHP's own tests show it
+  (`Zend/tests/offsets/array_offset_002.phpt`, `str_offset_005.phpt`,
+  `str_offset_006.phpt`, `falsetoarray_002.phpt` and
+  `type_coercion/float_to_int/non-rep-float-as-int-extra3.phpt`), which look
+  for memory PHP would read after it is freed, which nphp's order avoids. To
+  match, each read and write of an element would stop at every message
+  and go on after it, in interpreter mode, in compiled code and in the
+  runtime every compiled program carries.
 
 ### Float power
 
@@ -2103,7 +2117,11 @@ references of variables found by their names (epic 19, story 4:
 `found_shared_values.php`, `global_elements.php`, `link_orders.php`; in
 loops and copied calls: `links_in_loops.php`, `links_in_copied_calls.php`,
 `linking_handlers.php`, `settled_references.php`; functions chosen by
-such variables: `linked_functions.php`), references in functions that
+such variables: `linked_functions.php`), references where PHP's own tests
+found a difference (`walked_copies.php` for a `foreach` by reference over
+an array that is copied meanwhile, `self_held_arrays.php` for arrays that
+hold themselves, `checked_reference_results.php` and
+`void_references.php` for what a function gives by reference), references in functions that
 `eval` declares (`references_in_eval.php`, `loops_in_eval.php`),
 references, `global` and `static` in `eval`, in files whose names are
 worked out, and beside them (`eval_sharing.php`, `eval_shared_calls.php`, `eval_sharing_names.php`,

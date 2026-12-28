@@ -144,7 +144,10 @@ skips and one that never ends.
 
 ## The counts
 
-After epic 20, story 1 (2026-12-28), which made 7 more pass: 3 in
+After the fixes of older differences that `var_dump` and `print_r` brought
+to light (2026-12-28), which made 5 more of `Zend/tests` pass; five others
+are [left as they are](00-overview.md) (an error handler that changes what
+the expression is reading or writing). Epic 20, story 1 had made 7 more pass: 3 in
 `ext/random/tests`, 2 in `tests/lang`, and one each in `Zend/tests` and
 `ext/standard/tests`. Epic 21, story 1 had made 2 more pass. One of `Zend/tests` now runs and counts as different
 (`bug66218.phpt`): it looks for `dl`, a function nphp doesn't have yet.
@@ -154,7 +157,7 @@ have yet: their messages are PHP's.
 
 | Folder | Tests | PHP passes | nphp passes | Differs | Refused | Left out |
 |---|---:|---:|---:|---:|---:|---:|
-| `Zend/tests` | 5427 | 5287 | 474 | 246 | 4567 | 140 |
+| `Zend/tests` | 5427 | 5287 | 479 | 241 | 4567 | 140 |
 | `tests` | 895 | 757 | 164 | 15 | 578 | 138 |
 | `ext/standard/tests` | 3900 | 3208 | 357 | 23 | 2828 | 692 |
 | `ext/spl/tests` | 801 | 796 | 0 | 0 | 796 | 5 |
@@ -167,7 +170,7 @@ have yet: their messages are PHP's.
 | `ext/uri/tests` | 335 | 329 | 0 | 0 | 329 | 6 |
 | `ext/opcache/tests` | 998 | 952 | 49 | 5 | 898 | 46 |
 | `ext/ctype/tests` | 49 | 48 | 1 | 0 | 47 | 1 |
-| **All** | 14078 | 13015 | 1054 | 291 | 11670 | 1063 |
+| **All** | 14078 | 13015 | 1059 | 286 | 11670 | 1063 |
 
 With `var_dump` and `print_r` swapped for a function of the script's own,
 89 of PHP's tests that call one of epic 21's functions of story 1 print in
