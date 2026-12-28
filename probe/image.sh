@@ -4,7 +4,7 @@ cpu=$(grep -m1 "model name" /proc/cpuinfo | sed 's/.*: //'); echo "CPU $cpu"
 case "$cpu" in *9V45*) ;; *) echo "not one to look at"; exit 0;; esac
 R=$PWD; P=$R/probe
 for b in main plain; do
-  ref=$([ $b = main ] && echo origin/main || echo 4ee4a7f109212e3313528f3da28cc1663f11f8b5)
+  ref=$([ $b = main ] && echo origin/main || echo 2bf79c5a84af580b4f1a25ccc1bf074f25d11389)
   git worktree add -f $R/w-$b $ref > /dev/null 2>&1; cd $R/w-$b
   python3 - <<'P'
 p='crates/nphp/tests/php_comparison_test.rs'; t=open(p).read()
