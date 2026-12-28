@@ -157,8 +157,21 @@ impl SearchedStart {
         }
     }
 
-    /// Whether the bytes at a place are those looked for. There are as many
-    /// at least.
+    /// [`Self::find_likely_places`] of a whole string of at most 16 bytes:
+    /// one read is enough.
+    #[inline(always)]
+    fn find_short_places<const IGNORED: bool>(&self, text_bytes: &[u8]) -> u32 {
+        debug_assert!(text_bytes.len() <= BLOCK_SIZE && self.last_offset < BLOCK_SIZE);
+        let text_block = read_compared::<IGNORED>(text_bytes, 0);
+        // Safety: every x86-64 processor has these.
+        let find_places = |searched_block: __m128i| unsafe {
+            _mm_movemask_epi8(_mm_cmpeq_epi8(text_block, searched_block)) as u32
+        };
+        find_places(self.first_block) & (find_places(self.last_block) >> self.last_offset)
+    }
+
+    /// Whether the bytes at a likely place are those looked for. There are
+    /// as many at least.
     #[inline(always)]
     fn is_found_at<const IGNORED: bool>(
         &self,
@@ -166,6 +179,10 @@ impl SearchedStart {
         place_offset: usize,
         searched_bytes: &[u8],
     ) -> bool {
+        // The first and the last byte were compared already.
+        if searched_bytes.len() <= 2 {
+            return true;
+        }
         // Safety: every x86-64 processor has these.
         let same_places = unsafe {
             _mm_movemask_epi8(_mm_cmpeq_epi8(
@@ -206,8 +223,12 @@ fn scan_places<const IGNORED: bool, Found>(
         if place_count == 0 {
             return None;
         }
-        let likely_places = searched_start.find_likely_places::<IGNORED, false>(text_bytes, 0)
-            & (u32::MAX >> (32 - place_count));
+        let found_places = if text_bytes.len() <= BLOCK_SIZE {
+            searched_start.find_short_places::<IGNORED>(text_bytes)
+        } else {
+            searched_start.find_likely_places::<IGNORED, false>(text_bytes, 0)
+        };
+        let likely_places = found_places & (u32::MAX >> (32 - place_count));
         return (likely_places != 0)
             .then(|| test_places(0, likely_places))
             .flatten();
