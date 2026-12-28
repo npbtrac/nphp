@@ -154,9 +154,9 @@ have yet: their messages are PHP's.
 
 | Folder | Tests | PHP passes | nphp passes | Differs | Refused | Left out |
 |---|---:|---:|---:|---:|---:|---:|
-| `Zend/tests` | 5427 | 5287 | 474 | 246 | 4567 | 140 |
-| `tests` | 895 | 757 | 164 | 15 | 578 | 138 |
-| `ext/standard/tests` | 3900 | 3208 | 357 | 23 | 2828 | 692 |
+| `Zend/tests` | 5427 | 5287 | 491 | 245 | 4551 | 140 |
+| `tests` | 895 | 757 | 166 | 15 | 576 | 138 |
+| `ext/standard/tests` | 3900 | 3208 | 475 | 25 | 2708 | 692 |
 | `ext/spl/tests` | 801 | 796 | 0 | 0 | 796 | 5 |
 | `ext/reflection/tests` | 540 | 534 | 0 | 0 | 534 | 6 |
 | `ext/pcre/tests` | 174 | 166 | 0 | 0 | 166 | 8 |
@@ -165,9 +165,9 @@ have yet: their messages are PHP's.
 | `ext/hash/tests` | 85 | 82 | 0 | 0 | 82 | 3 |
 | `ext/random/tests` | 70 | 69 | 9 | 0 | 60 | 1 |
 | `ext/uri/tests` | 335 | 329 | 0 | 0 | 329 | 6 |
-| `ext/opcache/tests` | 998 | 952 | 49 | 5 | 898 | 46 |
-| `ext/ctype/tests` | 49 | 48 | 1 | 0 | 47 | 1 |
-| **All** | 14078 | 13015 | 1054 | 291 | 11670 | 1063 |
+| `ext/opcache/tests` | 998 | 952 | 54 | 5 | 893 | 46 |
+| `ext/ctype/tests` | 49 | 48 | 2 | 0 | 46 | 1 |
+| **All** | 14078 | 13015 | 1197 | 292 | 11526 | 1063 |
 
 With `var_dump` and `print_r` swapped for a function of the script's own,
 89 of PHP's tests that call one of epic 21's functions of story 1 print in
@@ -177,9 +177,9 @@ taken at random, 1 has its `declare` out of place then, and nphp refuses
 
 `ext/ctype/tests` (epic 34, story 3): 49 tests,
 PHP passes 48, 1 left out (it needs a German locale). nphp has all of
-`ctype`. One passes since `var_dump` came (epic 20, story 2); nphp still
-refuses 47, each for something of PHP's core it has not yet: `setlocale`
-with its constants (46) and `chr`. They go on the list of passing tests when those come. Until then they were
+`ctype`. One passes since `var_dump` came (epic 20, story 2) and one since
+`chr` did (its story 3); nphp still refuses 46, each for something of PHP's
+core it has not yet: `setlocale` with its constants. They go on the list of passing tests when those come. Until then they were
 run by hand with these swapped for functions of the script's own, and
 without the lines that make an object or open a file: all 48 print in both
 modes what PHP prints for the same files.

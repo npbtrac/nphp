@@ -298,11 +298,11 @@ fn stop_where_php_stops() {
         ),
         (
             "not-supported",
-            "<?php\necho 'a';\neval('echo 1, strlen(2);');",
+            "<?php\necho 'a';\neval('echo 1, serialize(2);');",
             (
                 FAILURE_EXIT_CODE,
                 "a",
-                "nphp: not supported: the function \"strlen()\" (only rand() and the functions the script declares are) in main.php(3) : eval()'d code on line 1\n",
+                "nphp: not supported: the function \"serialize()\" (only rand() and the functions the script declares are) in main.php(3) : eval()'d code on line 1\n",
             ),
         ),
         (

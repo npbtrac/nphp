@@ -31,7 +31,7 @@ use crate::value_rules::{
     MAX_NAMED_VARIABLES, NameFailure, OperationFailure, ValueBuffer, check_special_name,
     NAME_TABLE_ENTRY_SIZE, NAME_TABLE_HEADER_SIZE, SPECIAL_NAME_FLAG, find_index_place,
     format_value,
-    hash_name_bytes, is_same_name,
+    compare_name_bytes, hash_name_bytes, is_same_name,
 };
 
 /// The bytes before a name table's entries: how many, the hidden
@@ -439,7 +439,7 @@ unsafe fn read_by_name_slowly(
             let store_cell = unsafe { frame_base.add(read_table_number(name_table, 4) as usize) };
             // Safety: the hidden cell is unset or points at the frame's
             // hash table (only this piece gives it [`STORE_TAG`]).
-            unsafe { find_hashed_cell(store_cell, name_bytes, name_hash) }
+            unsafe { find_hashed_cell::<false>(store_cell, name_bytes, name_hash) }
                 .unwrap_or(core::ptr::null_mut())
         }
     };
@@ -654,7 +654,7 @@ unsafe fn find_joined_cell(
             // Safety: as in [`nphp_read_by_name`].
             let store_cell = unsafe { frame_base.add(read_table_number(name_table, 4) as usize) };
             // Safety: as in [`nphp_read_by_name`].
-            unsafe { find_hashed_cell(store_cell, name_bytes, name_hash) }
+            unsafe { find_hashed_cell::<false>(store_cell, name_bytes, name_hash) }
                 .unwrap_or(core::ptr::null_mut())
         }
     };
@@ -1353,7 +1353,7 @@ pub(crate) unsafe fn find_stored_cell(
     name_bytes: &[u8],
 ) -> Option<*mut ValueCell> {
     // Safety: as the caller promises.
-    unsafe { find_hashed_cell(store_cell, name_bytes, hash_name(name_bytes)) }
+    unsafe { find_hashed_cell::<false>(store_cell, name_bytes, hash_name(name_bytes)) }
 }
 
 /// [`find_stored_cell`], written into its caller, for the hottest one.
@@ -1366,15 +1366,16 @@ pub(crate) unsafe fn find_stored_inline(
     name_bytes: &[u8],
 ) -> Option<*mut ValueCell> {
     // Safety: as the caller promises.
-    unsafe { find_hashed_cell(store_cell, name_bytes, hash_name(name_bytes)) }
+    unsafe { find_hashed_cell::<true>(store_cell, name_bytes, hash_name(name_bytes)) }
 }
 
-/// [`find_stored_cell`], with the name's hash.
+/// [`find_stored_cell`], with the name's hash. When it `IS_HOT`, the
+/// comparison of the names is in the caller's own code.
 ///
 /// # Safety
 /// `store_cell` is unset or points at a table.
 #[inline(always)]
-unsafe fn find_hashed_cell(
+unsafe fn find_hashed_cell<const IS_HOT: bool>(
     store_cell: *mut ValueCell,
     name_bytes: &[u8],
     name_hash: u64,
@@ -1385,7 +1386,7 @@ unsafe fn find_hashed_cell(
     // Safety: the tag says the payload is a table this piece made.
     let name_store = unsafe { (*store_cell).cell_payload as *mut NameStore };
     // Safety: a table is never full (at most half).
-    let (entry_index, is_found) = unsafe { find_stored_entry(name_store, name_hash, name_bytes) };
+    let (entry_index, is_found) = unsafe { find_stored_entry::<IS_HOT>(name_store, name_hash, name_bytes) };
     // Safety: the index found is below the table's capacity.
     is_found.then(|| unsafe { &raw mut (*find_entry(name_store, entry_index)).value_cell })
 }
@@ -1435,7 +1436,7 @@ unsafe fn make_hashed_cell(
     let mut name_store = unsafe { (*store_cell).cell_payload as *mut NameStore };
     // Safety: a table is never full (at most half).
     let (mut entry_index, is_found) =
-        unsafe { find_stored_entry(name_store, name_hash, name_bytes) };
+        unsafe { find_stored_entry::<false>(name_store, name_hash, name_bytes) };
     if !is_found {
         // Safety: the table's header.
         let used_count = unsafe { (*name_store).used_count };
@@ -1454,7 +1455,7 @@ unsafe fn make_hashed_cell(
             // the cell points at the new one from now on.
             unsafe { (*store_cell).cell_payload = name_store as u64 };
             // Safety: the grown table is at most half full.
-            entry_index = unsafe { find_stored_entry(name_store, name_hash, name_bytes).0 };
+            entry_index = unsafe { find_stored_entry::<false>(name_store, name_hash, name_bytes).0 };
         }
         let name_block = allocate_uncounted(name_bytes.len() as u64);
         if name_block.is_null() {
@@ -1601,12 +1602,12 @@ unsafe fn find_entry(name_store: *mut NameStore, entry_index: u64) -> *mut Store
 }
 
 /// Where a name is in a hash table: (its place, true), or (the free place
-/// it would take, false).
+/// it would take, false). `IS_HOT` as in [`find_hashed_cell`].
 ///
 /// # Safety
 /// `name_store` is a table, never full.
 #[inline(always)]
-unsafe fn find_stored_entry(
+unsafe fn find_stored_entry<const IS_HOT: bool>(
     name_store: *mut NameStore,
     name_hash: u64,
     name_bytes: &[u8],
@@ -1635,7 +1636,12 @@ unsafe fn find_stored_entry(
                     (*name_block).text_length as usize,
                 )
             };
-            if is_same_name(stored_name, name_bytes) {
+            let is_same = if IS_HOT {
+                compare_name_bytes(stored_name, name_bytes)
+            } else {
+                is_same_name(stored_name, name_bytes)
+            };
+            if is_same {
                 return (entry_index, true);
             }
         }
@@ -1700,7 +1706,7 @@ unsafe fn grow_store(name_store: *mut NameStore) -> *mut NameStore {
                 (*name_block).text_length as usize,
             );
             let (grown_index, _) =
-                find_stored_entry(grown_store, (*stored_variable).name_hash, stored_name);
+                find_stored_entry::<false>(grown_store, (*stored_variable).name_hash, stored_name);
             core::ptr::copy_nonoverlapping(stored_variable, find_entry(grown_store, grown_index), 1);
         }
         (*grown_store).used_count = (*name_store).used_count;
