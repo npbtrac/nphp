@@ -181,6 +181,8 @@ mod number_steps;
 mod quick_shared;
 #[path = "shared_steps.rs"]
 mod shared_steps;
+#[path = "step_slots.rs"]
+mod step_slots;
 use direct_calls::{MOST_OPERANDS, NumberPlace, NumberRoutine, PackedOperand};
 use number_steps::{NumberProgramList, WholeCastPlace, mark_number_loops, run_number_steps};
 #[cfg(not(nphp_runtime))]
@@ -191,6 +193,7 @@ use quick_shared::{
 };
 #[cfg(nphp_runtime)]
 use shared_steps::{read_shared_number, write_shared_number};
+use step_slots::StepSlot;
 
 /// Why a run stopped early.
 #[derive(Debug)]
@@ -20986,7 +20989,7 @@ fn call_packed_operands(
     else {
         return false;
     };
-    let Ok(target_slot) = u16::try_from(target_slot) else {
+    let Some(target_slot) = StepSlot::create_slot(target_slot) else {
         return false;
     };
     let mut operand_items = [PackedOperand::default(); MOST_OPERANDS];
@@ -21189,7 +21192,7 @@ fn compare_joined_parts(
     slot_cells: &[ScriptValue],
     constant_values: &[ScriptValue],
     part_items: &[PartOperand],
-    compared_slot: u16,
+    compared_slot: StepSlot,
 ) -> Option<bool> {
     let ScriptValue::TextString(compared_text) = slot_cells.get(usize::from(compared_slot))? else {
         return None;

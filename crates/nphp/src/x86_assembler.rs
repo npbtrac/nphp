@@ -98,10 +98,46 @@ pub struct CodeAssembler {
     /// The last `jmp` written in the code and in the cold code, if
     /// nothing came after it there: where it ends, and its label.
     last_jump_items: [Option<(usize, CodeLabel)>; 2],
+    /// The words the last instructions wrote, with the register each is in,
+    /// and where those instructions end in `code_bytes`: what reads one of
+    /// them next takes it from the register ([`Self::find_stored_register`]).
+    stored_items: Vec<(StoredPlace, RegisterCode)>,
+    stored_end: usize,
     /// In the code of a block of the script or of a function: how many
     /// bytes lower the stack is than where the block starts, where it is
     /// 8 bytes from being aligned to 16 ([`CodeAssembler::begin_body`]).
     body_depth: Option<i64>,
+}
+
+/// Where a word was stored: from a register, or a field's memory offset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StoredPlace {
+    BaseOffset(RegisterCode, u8),
+    FieldOffset(u32),
+}
+
+impl StoredPlace {
+    /// Whether two places are surely apart: from one register, a word or
+    /// more. Those reached in two ways may be the same.
+    fn is_apart(self, other_place: StoredPlace) -> bool {
+        match (self, other_place) {
+            (
+                StoredPlace::BaseOffset(base_register, base_offset),
+                StoredPlace::BaseOffset(other_register, other_offset),
+            ) => {
+                base_register == other_register
+                    && (base_offset as i8).abs_diff(other_offset as i8) >= 8
+            }
+            (
+                StoredPlace::FieldOffset(memory_offset),
+                StoredPlace::FieldOffset(other_memory_offset),
+            ) => {
+                (memory_offset ^ other_memory_offset) & FRAME_OFFSET_FLAG == 0
+                    && memory_offset.abs_diff(other_memory_offset) >= 8
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The processor keeps the code it has decoded by lines of this many
@@ -109,6 +145,9 @@ pub struct CodeAssembler {
 /// them, or ends where one does, again each time it runs, which made the
 /// same loop 15 % slower when what came before it grew.
 const CODE_LINE_SIZE: usize = 32;
+/// The longest loop, in bytes of code, whose jumps are kept in such lines:
+/// about what those processors have room for, 1,536 of their operations.
+const LONGEST_LINED_LOOP: usize = 4096;
 /// The sizes of `jcc rel32`, of `jmp rel32`, and of both with one byte of
 /// offset.
 const CONDITIONAL_JUMP_SIZE: usize = 6;
@@ -237,8 +276,10 @@ impl CodeAssembler {
         }
         self.last_jump_items[stream_index] = None;
         self.label_offsets[code_label.0] = Some(self.find_position());
-        // A jump to here skips the instruction before: it can't move.
+        // A jump to here skips the instruction before: it can't move, and
+        // what it stored may be in no register.
         self.joined_range = (0, 0);
+        self.stored_items.clear();
     }
 
     /// Places a label right after a call, where the call returns to:
@@ -263,6 +304,7 @@ impl CodeAssembler {
         std::mem::swap(&mut self.code_bytes, &mut self.cold_bytes);
         self.is_cold = true;
         self.joined_range = (0, 0);
+        self.stored_items.clear();
     }
 
     pub fn end_cold_code(&mut self) {
@@ -274,6 +316,7 @@ impl CodeAssembler {
         std::mem::swap(&mut self.code_bytes, &mut self.cold_bytes);
         self.is_cold = false;
         self.joined_range = (0, 0);
+        self.stored_items.clear();
     }
 
     /// The size of all the code, cold code included.
@@ -292,11 +335,11 @@ impl CodeAssembler {
     }
 
     /// From here, the code of a block of the script or of a function: the
-    /// stack is 8 bytes from being aligned to 16 there, as the `call` of
-    /// an aligned caller leaves it. The script's own block is called from
-    /// the top of its stack, a function's frame and what a call keeps are
-    /// multiples of 16 bytes, and what else moves the stack does so for a
-    /// few instructions, which are counted.
+    /// stack is aligned to 16 bytes there, so its calls of the runtime move
+    /// nothing. The script's own block is called 8 bytes below the top of its
+    /// stack, a function's frame and what a call keeps are multiples of 16
+    /// bytes, and what else moves the stack does so for a few instructions,
+    /// which are counted.
     pub fn begin_body(&mut self) {
         self.body_depth = Some(0);
     }
@@ -320,6 +363,18 @@ impl CodeAssembler {
     /// without it.
     pub fn drop_push(&mut self) {
         self.move_body_depth(-8);
+    }
+
+    /// An operation of the group `81 /n` with a constant, by the byte that
+    /// names it and its register: `83 /n`, 3 bytes shorter, for a small one.
+    fn emit_constant_operation(&mut self, operand_byte: u8, constant_value: i32) {
+        match i8::try_from(constant_value) {
+            Ok(small_value) => self.emit_bytes(&[0x48, 0x83, operand_byte, small_value as u8]),
+            Err(_) => {
+                self.emit_bytes(&[0x48, 0x81, operand_byte]);
+                self.emit_bytes(&constant_value.to_le_bytes());
+            }
+        }
     }
 
     fn move_body_depth(&mut self, byte_count: i64) {
@@ -362,14 +417,68 @@ impl CodeAssembler {
         }
     }
 
-    /// `mov reg, [rbx + disp]`.
+    /// `mov reg, [rbx + disp]`; from the register that word was just
+    /// stored from, when it was.
     pub fn emit_load_memory(&mut self, register_code: RegisterCode, memory_offset: u32) {
-        self.emit_memory_operation(0x8B, register_code, memory_offset);
+        let stored_place = StoredPlace::FieldOffset(memory_offset);
+        if !self.take_stored_word(register_code, stored_place) {
+            self.emit_memory_operation(0x8B, register_code, memory_offset);
+        }
     }
 
     /// `mov [rbx + disp], reg`.
     pub fn emit_store_memory(&mut self, memory_offset: u32, register_code: RegisterCode) {
+        self.check_stored_end();
         self.emit_memory_operation(0x89, register_code, memory_offset);
+        let stored_place = StoredPlace::FieldOffset(memory_offset);
+        self.note_stored_word(stored_place, Some(register_code));
+    }
+
+    /// The register that has the word at a place, when the last
+    /// instructions stored it from there and none came after them.
+    fn find_stored_register(&self, stored_place: StoredPlace) -> Option<RegisterCode> {
+        if self.stored_end != self.code_bytes.len() {
+            return None;
+        }
+        self.stored_items
+            .iter()
+            .find(|&&(item_place, _)| item_place == stored_place)
+            .map(|&(_, stored_register)| stored_register)
+    }
+
+    /// `reg` = the word at a place when a register has it: no instruction
+    /// at all when it is that one.
+    fn take_stored_word(&mut self, register_code: RegisterCode, stored_place: StoredPlace) -> bool {
+        let Some(stored_register) = self.find_stored_register(stored_place) else {
+            return false;
+        };
+        if stored_register != register_code {
+            self.emit_register_operation(MOV_OPCODE, register_code, stored_register);
+        }
+        true
+    }
+
+    /// Before a store: forgets the words stored before an instruction that
+    /// was no store, which may have changed them or their registers.
+    fn check_stored_end(&mut self) {
+        if self.stored_end != self.code_bytes.len() {
+            self.stored_items.clear();
+        }
+    }
+
+    /// After a store of a register (`None`: of a constant): what else was
+    /// stored just before is still known if it is surely apart.
+    fn note_stored_word(
+        &mut self,
+        stored_place: StoredPlace,
+        stored_register: Option<RegisterCode>,
+    ) {
+        self.stored_items
+            .retain(|&(item_place, _)| item_place.is_apart(stored_place));
+        if let Some(stored_register) = stored_register {
+            self.stored_items.push((stored_place, stored_register));
+        }
+        self.stored_end = self.code_bytes.len();
     }
 
     /// `lea reg, [rbx + disp]`.
@@ -419,8 +528,10 @@ impl CodeAssembler {
 
     /// `mov qword [rbx + disp], simm32`.
     pub fn emit_store_constant(&mut self, memory_offset: u32, constant_value: i32) {
+        self.check_stored_end();
         self.emit_field_operation((&[], 0x48), &[0xC7], 0, memory_offset);
         self.emit_bytes(&constant_value.to_le_bytes());
+        self.note_stored_word(StoredPlace::FieldOffset(memory_offset), None);
     }
 
     /// `op reg, [rsp + disp]` with a 64-bit operand (`mov` 0x8B, 0x89,
@@ -479,6 +590,13 @@ impl CodeAssembler {
 
     /// `cmp byte [rbx + offset], value`.
     pub fn emit_compare_byte(&mut self, memory_offset: u32, byte_value: u8) {
+        // The registers whose low byte takes no byte more: rax to rbx.
+        if let Some(stored_register @ ..=RBX_REGISTER) =
+            self.find_stored_register(StoredPlace::FieldOffset(memory_offset))
+        {
+            self.emit_bytes(&[0x80, 0xF8 | stored_register, byte_value]); // cmp reg8, imm8
+            return;
+        }
         self.emit_field_operation((&[], 0), &[0x80], 7, memory_offset);
         self.emit_bytes(&[byte_value]);
     }
@@ -532,8 +650,7 @@ impl CodeAssembler {
     ) {
         let start_position = self.code_bytes.len();
         let operation_code = if is_subtracting { 0xE8 } else { 0xC0 };
-        self.emit_bytes(&[0x48, 0x81, operation_code | register_code]);
-        self.emit_bytes(&constant_value.to_le_bytes());
+        self.emit_constant_operation(operation_code | register_code, constant_value);
         self.joined_range = (start_position, self.code_bytes.len());
     }
 
@@ -545,9 +662,19 @@ impl CodeAssembler {
     /// `cmp reg, simm32`.
     pub fn emit_compare_constant(&mut self, register_code: RegisterCode, constant_value: i32) {
         let start_position = self.code_bytes.len();
-        self.emit_bytes(&[0x48, 0x81, 0xF8 | register_code]);
-        self.emit_bytes(&constant_value.to_le_bytes());
+        self.emit_constant_operation(0xF8 | register_code, constant_value);
         self.joined_range = (start_position, self.code_bytes.len());
+    }
+
+    /// `imul rax, rax, simm32`: the overflow flag as `imul rax, reg` sets it.
+    pub fn emit_multiply_constant(&mut self, constant_value: i32) {
+        match i8::try_from(constant_value) {
+            Ok(small_value) => self.emit_bytes(&[0x48, 0x6B, 0xC0, small_value as u8]),
+            Err(_) => {
+                self.emit_bytes(&[0x48, 0x69, 0xC0]);
+                self.emit_bytes(&constant_value.to_le_bytes());
+            }
+        }
     }
 
     /// `mul reg`: rdx:rax = rax * reg, unsigned.
@@ -612,6 +739,13 @@ impl CodeAssembler {
         base_register: RegisterCode,
         base_offset: u8,
     ) {
+        let stored_place = StoredPlace::BaseOffset(base_register, base_offset);
+        // `mov reg, [base]` and `mov [base], reg`.
+        if operation_bytes == [0x48, 0x8B] && self.take_stored_word(register_code, stored_place) {
+            return;
+        }
+        let is_store = operation_bytes == [0x48, 0x89];
+        self.check_stored_end();
         self.emit_bytes(operation_bytes);
         let register_bits = (register_code << 3) | base_register;
         // rbp has no form without an offset.
@@ -620,10 +754,20 @@ impl CodeAssembler {
         } else {
             self.emit_bytes(&[0x40 | register_bits, base_offset]);
         }
+        if is_store {
+            self.note_stored_word(stored_place, Some(register_code));
+        }
     }
 
     /// `movzx reg32, byte [rbx + disp]`.
     pub fn emit_load_byte(&mut self, register_code: RegisterCode, memory_offset: u32) {
+        if let Some(stored_register @ ..=RBX_REGISTER) =
+            self.find_stored_register(StoredPlace::FieldOffset(memory_offset))
+        {
+            // movzx reg32, reg8
+            self.emit_bytes(&[0x0F, 0xB6, 0xC0 | (register_code << 3) | stored_register]);
+            return;
+        }
         self.emit_field_operation((&[], 0), &[0x0F, 0xB6], register_code, memory_offset);
     }
 
@@ -803,20 +947,24 @@ impl CodeAssembler {
     /// `call` to an absolute address (a routine of the runtime), with the
     /// stack aligned to 16 bytes as the System V convention wants:
     /// `push rbp; mov rbp, rsp; and rsp, -16; call; mov rsp, rbp; pop rbp`,
-    /// or `push rbp; call; pop rbp` where the 8 bytes of the push are what
-    /// it takes ([`CodeAssembler::begin_body`]).
+    /// only `call` in a block, where it is aligned
+    /// ([`CodeAssembler::begin_body`]), and `push rbp; call; pop rbp` where 8
+    /// more bytes are on the stack.
     /// rax, rcx, rdx, rsi, rdi and r8 to r11 may change; rbx does not.
     pub fn emit_call_address(&mut self, target_address: u64) {
-        if self
-            .body_depth
-            .is_some_and(|body_depth| body_depth.rem_euclid(16) == 0)
-        {
-            self.emit_bytes(&[0x55]); // push rbp
+        if let Some(body_depth) = self.body_depth {
+            let is_aligned = body_depth.rem_euclid(16) == 0;
+            if !is_aligned {
+                debug_assert_eq!(body_depth.rem_euclid(16), 8);
+                self.emit_bytes(&[0x55]); // push rbp
+            }
             self.emit_bytes(&[0xE8]);
             self.runtime_fixups
                 .push((self.find_position(), target_address));
             self.emit_bytes(&[0; 4]);
-            self.emit_bytes(&[0x5D]); // pop rbp
+            if !is_aligned {
+                self.emit_bytes(&[0x5D]); // pop rbp
+            }
             return;
         }
         self.emit_bytes(&[0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xE4, 0xF0, 0xE8]);
@@ -886,8 +1034,8 @@ impl CodeAssembler {
     }
 
     /// Puts the cold code after the rest: every position is one of
-    /// `code_bytes` then.
-    fn join_cold_code(&mut self) {
+    /// `code_bytes` then. Gives where it starts.
+    fn join_cold_code(&mut self) -> usize {
         assert!(!self.is_cold, "cold code was ended");
         let hot_size = self.code_bytes.len();
         let cold_bytes = std::mem::take(&mut self.cold_bytes);
@@ -910,6 +1058,7 @@ impl CodeAssembler {
         for (fixup_offset, _) in &mut self.runtime_fixups {
             place_position(fixup_offset);
         }
+        hot_size
     }
 
     fn find_label_offset(&self, code_label: CodeLabel) -> usize {
@@ -946,10 +1095,11 @@ impl CodeAssembler {
     /// in 2 bytes, not in 5 or 6, and puts bytes that do nothing before a
     /// conditional jump that would cross two lines of [`CODE_LINE_SIZE`]
     /// in the code that is not cold, before the instruction it runs as one
-    /// with. The code starts a line. Called once, when all of it is
+    /// with, but not in a long loop ([`free_long_loops`]). The code starts
+    /// a line. Called once, when all of it is
     /// written.
     pub fn shorten_jumps(&mut self) {
-        self.join_cold_code();
+        let hot_size = self.join_cold_code();
         let mut jump_fixups = self.follow_jumps();
         jump_fixups.sort_unstable_by_key(|&(fixup_offset, _)| fixup_offset);
         let mut line_jumps = std::mem::take(&mut self.line_jump_items)
@@ -987,6 +1137,7 @@ impl CodeAssembler {
             });
         }
         assert!(line_jumps.next().is_none(), "every jump has its place");
+        free_long_loops(&mut jump_items, hot_size);
         // Each is short until it turns out not to reach its label; one
         // made long moves what comes after it, so all are looked at again.
         let mut moved_places = MovedPlaces::default();
@@ -1163,6 +1314,51 @@ impl CodeAssembler {
     fn emit_label_offset(&mut self, code_label: CodeLabel) {
         self.jump_fixups.push((self.find_position(), code_label));
         self.emit_bytes(&[0; 4]);
+    }
+}
+
+/// Takes the bytes before a jump that keep it in one line from the loops
+/// whose code is longer than [`LONGEST_LINED_LOOP`], except from the
+/// shorter ones in them. A line's jumps matter where the processors that
+/// ask for it (Intel's of 2015 to 2019) run the loop's decoded
+/// instructions again, and they have no room for those of a longer loop.
+/// There the bytes only cost, most on AMD's, which count one instruction
+/// for them in a cache the loop has to fit. The code before `hot_size` is
+/// what runs most: a jump back from after it is no loop's.
+fn free_long_loops(jump_items: &mut [JumpItem], hot_size: usize) {
+    // Each loop from the label a jump goes back to, to that jump.
+    let mut loop_ranges: Vec<(usize, usize)> = jump_items
+        .iter()
+        .filter(|jump_item| {
+            jump_item.start_position < hot_size
+                && jump_item.target_position <= jump_item.start_position
+        })
+        .map(|jump_item| (jump_item.target_position, jump_item.end_position))
+        .collect();
+    loop_ranges.sort_unstable();
+    let (short_ranges, long_ranges): (Vec<_>, Vec<_>) = loop_ranges
+        .into_iter()
+        .partition(|(loop_start, loop_end)| loop_end - loop_start <= LONGEST_LINED_LOOP);
+    // Whether a jump, in the order of the code, is in one of the ranges.
+    let create_check = |code_ranges: Vec<(usize, usize)>| {
+        let mut later_ranges = code_ranges.into_iter().peekable();
+        let mut covered_end = 0;
+        move |jump_position: usize| {
+            while let Some((_, loop_end)) =
+                later_ranges.next_if(|(loop_start, _)| *loop_start <= jump_position)
+            {
+                covered_end = covered_end.max(loop_end);
+            }
+            jump_position < covered_end
+        }
+    };
+    let mut is_in_short = create_check(short_ranges);
+    let mut is_in_long = create_check(long_ranges);
+    for jump_item in jump_items {
+        let start_position = jump_item.start_position;
+        if is_in_long(start_position) && !is_in_short(start_position) {
+            jump_item.line_start = None;
+        }
     }
 }
 
@@ -1413,7 +1609,7 @@ mod x86_assembler_tests {
             let mut code_assembler = CodeAssembler::default();
             let end_label = code_assembler.create_label();
             code_assembler.emit_bytes(&[0x90; 23]);
-            code_assembler.emit_compare_constant(RAX_REGISTER, 5);
+            code_assembler.emit_compare_constant(RAX_REGISTER, 500);
             if is_label_between {
                 let between_label = code_assembler.create_label();
                 code_assembler.place_label(between_label);
@@ -1423,12 +1619,171 @@ mod x86_assembler_tests {
             code_assembler.emit_return();
             code_assembler.shorten_jumps();
             let code_bytes = code_assembler.finish_code(0, 0);
-            let compare_bytes = [0x48, 0x81, 0xF8, 5, 0, 0, 0];
+            let compare_bytes = [0x48, 0x81, 0xF8, 0xF4, 0x01, 0, 0];
             let compare_position = if is_label_between { 23 } else { 32 };
             let jump_position = if is_label_between { 32 } else { 39 };
             assert_eq!(code_bytes[compare_position..][..7], compare_bytes);
             assert_eq!(code_bytes[jump_position..], [0x7C, 0, 0xC3]);
         }
+    }
+
+    /// A jump that would cross a line is left where it is in a loop longer
+    /// than the processors that ask for lines have room for, and moved in
+    /// a short loop there.
+    #[test]
+    fn frees_long_loops() {
+        for (long_size, short_size) in [(200, 0), (6000, 0), (6000, 200)] {
+            let mut code_assembler = CodeAssembler::default();
+            let [end_label, long_label, short_label] =
+                [(); 3].map(|()| code_assembler.create_label());
+            code_assembler.place_label(long_label);
+            code_assembler.emit_bytes(&vec![0x90; long_size]);
+            code_assembler.place_label(short_label);
+            code_assembler.emit_bytes(&vec![0x90; short_size]);
+            // To one byte before a line's end.
+            let line_filling = (2 * CODE_LINE_SIZE - 1) - (long_size + short_size) % CODE_LINE_SIZE;
+            code_assembler.emit_bytes(&vec![0x90; line_filling]);
+            let jump_position = long_size + short_size + line_filling;
+            code_assembler.emit_jump_if(LESS_CONDITION, end_label);
+            if short_size != 0 {
+                code_assembler.emit_jump_if(LESS_CONDITION, short_label);
+            }
+            code_assembler.emit_jump(long_label);
+            code_assembler.place_label(end_label);
+            code_assembler.emit_return();
+            code_assembler.shorten_jumps();
+            let code_bytes = code_assembler.finish_code(0, 0);
+            let is_moved = code_bytes[jump_position] == 0x90;
+            assert_eq!(is_moved, long_size < 4096 || short_size != 0);
+            assert_eq!(code_bytes[jump_position + usize::from(is_moved)], 0x7C);
+        }
+    }
+
+    #[test]
+    fn calls_with_an_aligned_stack() {
+        let write_call = |byte_count: Option<u32>| {
+            let mut code_assembler = CodeAssembler::default();
+            if let Some(byte_count) = byte_count {
+                code_assembler.begin_body();
+                code_assembler.emit_move_stack(byte_count, false);
+            }
+            let moved_size = code_assembler.code_bytes.len();
+            code_assembler.emit_call_address(0x40_0000);
+            code_assembler.code_bytes[moved_size..].to_vec()
+        };
+        // In a block the stack is aligned, and 8 more bytes take 8 others.
+        assert_eq!(write_call(Some(0)), [0xE8, 0, 0, 0, 0]);
+        assert_eq!(write_call(Some(32)), [0xE8, 0, 0, 0, 0]);
+        assert_eq!(write_call(Some(24)), [0x55, 0xE8, 0, 0, 0, 0, 0x5D]);
+        // Elsewhere nothing is known.
+        assert_eq!(
+            write_call(None),
+            [
+                0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xE4, 0xF0, 0xE8, 0, 0, 0, 0, 0xC9
+            ]
+        );
+    }
+
+    #[test]
+    fn writes_small_constants_in_a_byte() {
+        let mut code_assembler = CodeAssembler::default();
+        code_assembler.emit_add_constant(RAX_REGISTER, 127, false);
+        code_assembler.emit_add_constant(RAX_REGISTER, 128, true);
+        code_assembler.emit_compare_constant(RCX_REGISTER, -128);
+        code_assembler.emit_multiply_constant(-3);
+        code_assembler.emit_multiply_constant(1000);
+        assert_eq!(
+            code_assembler.code_bytes,
+            [
+                0x48, 0x83, 0xC0, 0x7F, // add rax, 127
+                0x48, 0x81, 0xE8, 0x80, 0, 0, 0, // sub rax, 128
+                0x48, 0x83, 0xF9, 0x80, // cmp rcx, -128
+                0x48, 0x6B, 0xC0, 0xFD, // imul rax, rax, -3
+                0x48, 0x69, 0xC0, 0xE8, 0x03, 0, 0, // imul rax, rax, 1000
+            ]
+        );
+    }
+
+    /// What follows a store reads the word from its register, as long as
+    /// nothing but stores to other places came between, and no jump lands
+    /// there.
+    #[test]
+    fn reads_stored_words_from_registers() {
+        let write_code = |write_items: &dyn Fn(&mut CodeAssembler)| {
+            let mut code_assembler = CodeAssembler::default();
+            code_assembler.emit_store_memory(0x1000, RAX_REGISTER);
+            code_assembler.emit_store_memory(0x1008, RCX_REGISTER);
+            let stored_size = code_assembler.code_bytes.len();
+            write_items(&mut code_assembler);
+            code_assembler.code_bytes[stored_size..].to_vec()
+        };
+        let load_bytes = [0x48, 0x8B, 0x83, 0x00, 0x10, 0x00, 0x00];
+        // The same registers: nothing to do. Another: a copy.
+        assert_eq!(
+            write_code(&|code_assembler| {
+                code_assembler.emit_load_memory(RCX_REGISTER, 0x1008);
+                code_assembler.emit_load_memory(RAX_REGISTER, 0x1000);
+                code_assembler.emit_load_memory(RDX_REGISTER, 0x1000);
+            }),
+            [0x48, 0x89, 0xC2]
+        );
+        assert_eq!(
+            write_code(&|code_assembler| code_assembler.emit_compare_byte(0x1008, 6)),
+            [0x80, 0xF9, 0x06]
+        );
+        assert_eq!(
+            write_code(&|code_assembler| code_assembler.emit_load_byte(RDX_REGISTER, 0x1008)),
+            [0x0F, 0xB6, 0xD1]
+        );
+        // A constant beside them leaves both known, and one over a word, or
+        // over half of it, that one unknown.
+        for (constant_offset, is_known) in [(0x1010, true), (0x1000, false), (0xFFC, false)] {
+            let code_bytes = write_code(&|code_assembler| {
+                code_assembler.emit_store_constant(constant_offset, 0);
+                code_assembler.emit_load_memory(RAX_REGISTER, 0x1000);
+            });
+            assert_eq!(!code_bytes.ends_with(&load_bytes), is_known);
+        }
+        // A label, another instruction, a word reached in another way.
+        let write_label = |code_assembler: &mut CodeAssembler| {
+            let code_label = code_assembler.create_label();
+            code_assembler.place_label(code_label);
+        };
+        let load_register = |code_assembler: &mut CodeAssembler| {
+            code_assembler.emit_load_constant(RAX_REGISTER, 1);
+        };
+        let store_pointed = |code_assembler: &mut CodeAssembler| {
+            code_assembler.emit_base_operation(&[0x48, 0x89], RSI_REGISTER, RDX_REGISTER, 0);
+        };
+        let write_items: [&dyn Fn(&mut CodeAssembler); 3] =
+            [&write_label, &load_register, &store_pointed];
+        for write_item in write_items {
+            let code_bytes = write_code(&|code_assembler| {
+                write_item(code_assembler);
+                code_assembler.emit_load_memory(RAX_REGISTER, 0x1000);
+            });
+            assert!(code_bytes.ends_with(&load_bytes));
+        }
+        // Through a register, by its offsets.
+        let mut code_assembler = CodeAssembler::default();
+        for (stored_register, base_offset) in [(RAX_REGISTER, 0), (RCX_REGISTER, 8)] {
+            code_assembler.emit_base_operation(
+                &[0x48, 0x89],
+                stored_register,
+                RDX_REGISTER,
+                base_offset,
+            );
+        }
+        let stored_size = code_assembler.code_bytes.len();
+        for (loaded_register, base_offset) in [(RCX_REGISTER, 8), (RAX_REGISTER, 0)] {
+            code_assembler.emit_base_operation(
+                &[0x48, 0x8B],
+                loaded_register,
+                RDX_REGISTER,
+                base_offset,
+            );
+        }
+        assert_eq!(code_assembler.code_bytes.len(), stored_size);
     }
 
     /// Jumps near and far, forward and back, from the code and the cold

@@ -318,13 +318,35 @@ ends or the loop starts again.
 `current`, `key`, `next` and the others use a place in the array's header
 (`pointer_place`). Moving it is a write: a shared array is copied first,
 and, as in PHP, a copy of an array whose pointer is past the end starts
-again. In 160 scripts of 60 random moves, writes and copies each, nphp
-printed what PHP 8.5.14 printed but in one case that shows how PHP keeps
-an array inside, which nphp doesn't copy: a pointer past the end, or on
-an element that was taken out, of an array with numbers for keys that
-has gaps (`[1 => 5, 7 => 6]`), or that a copy of closes up. PHP may then
-find another element, or none, than nphp, which finds the next one there
-is. And a temporary value that is a variable's own array, outside of a
+again. A write that finds nothing to change (`next` with one element,
+`unset` of a key that isn't there, `+=` that adds nothing) makes that copy
+too, but only when the pointer is past the end (`leave_end`), as nothing
+else shows it.
+
+A pointer past the end of a list that is made a table keeps its number, as
+in PHP, while the places that hold nothing are closed up
+(`find_closed_end`): after `$items = [7 => 1]; next($items); $items[] = 2;`
+it is at place 8 of an array with two elements, so `key($items)` is `null`,
+and it is at an element again only once there are nine. It takes no memory
+(the same four bytes), and only a rebuild that finds the pointer past the
+end works it out.
+
+What is left to differ is **a table** (not a list) that lost elements,
+whose places are closed up while its pointer is past the end or on an
+element that was taken out. PHP closes them up when its own room is full,
+or when it copies the array, and the pointer keeps its number: with
+`$items` of the 8 keys `'a'` to `'h'`, after `unset($items['b']);
+end($items); next($items); $items['i'] = 9;`, `key($items)` is `null` in
+PHP and `'i'` in nphp. nphp's room is smaller, and not the same in both
+modes, so its pointer stays as far from the end as it was, or goes to the
+next element there is: no script can tell when the places were closed up,
+and the modes agree. To do as PHP does, an array would have to hold PHP's
+room and PHP's count of places, or as much room as PHP's. In 15,000
+scripts of random moves and new elements, with nothing taken out, both
+modes printed what PHP 8.5.13 printed; of 15,000 that take elements out
+too, half of them with copies, 305 differed, all in this way.
+
+A temporary value that is a variable's own array, outside of a
 call (`(array) $list === $other`, `($is_first ? $list : $other)[0]`),
 holds it until the same place runs again: the next write to `$list`
 copies it all, where PHP copies nothing, and `next($list)` with the
