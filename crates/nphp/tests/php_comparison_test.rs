@@ -22,10 +22,11 @@
 //! `ctype`) and
 //! `comparison/script-overall.php` (some of what each epic built), run
 //! by `php -n` and by nphp in both of its modes, in 3 rounds. Each round
-//! runs PHP once, then each mode. Only the averages decide: over the 3
-//! rounds nphp takes at most 50% of PHP's time and 20% of its memory in
-//! interpreter mode, 25% and 10% in compiler mode: the standard of each
-//! part (`dev-docs/08-benchmarks.md`), for every script since Dec 22,
+//! times PHP once, then each mode, then runs each of them once more, not
+//! timed, for its memory and what it prints. Only the averages decide:
+//! over the 3 rounds nphp takes at most 50% of PHP's time and 20% of its
+//! memory in interpreter mode, 25% and 10% in compiler mode: the standard
+//! of each part (`dev-docs/08-benchmarks.md`), for every script since Dec 22,
 //! 2026. The script of `include` may take 70% of the time in interpreter
 //! mode and 30% in compiler mode ([`INCLUDE_LIMITS`]), as the owner set
 //! for `eval` and `include`, with the same memory; `eval` is in
@@ -45,7 +46,13 @@
 //!
 //! Time is the whole process, from start to end; memory is its peak
 //! resident memory (`VmHWM`, read just before it exits). Both are
-//! measured from outside the process, the same way for PHP and nphp.
+//! measured from outside the process, the same way for PHP and nphp, and
+//! as `comparison/compare_parts.py` measures a part.
+//!
+//! What a timed run prints goes to `/dev/null`. `php -n` buffers no output:
+//! it makes one write for each `echo`. Into a pipe this test reads, those
+//! writes took most of PHP's time for a script that prints megabytes, and
+//! hid nphp's own time.
 //!
 //! It times programs, so it runs only when asked, in the comparison image
 //! (CI does this on every pull request) or on any Linux machine with PHP:
@@ -60,7 +67,6 @@
 mod common;
 use common::RunLimit;
 
-use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -100,27 +106,93 @@ const PTRACE_O_TRACEEXIT: i64 = 0x40;
 const PTRACE_EVENT_EXIT: i32 = 6;
 const SIGTRAP_SIGNAL: i32 = 5;
 
-/// One run: its time, its peak memory in KiB, what it printed.
+/// What one round measures of a program: its time in one run, its peak
+/// memory in KiB in another.
 struct RunMeasure {
     run_time: Duration,
     peak_memory: i64,
-    run_output: Vec<u8>,
 }
 
-/// Runs `program_path` with `argument_items` in `working_folder`, and
-/// measures it.
-///
-/// The peak memory is the process's own `VmHWM`, read when it is about to
-/// exit (ptrace's exit event stops it there). The parent's `wait4` would
-/// give a peak that counts the memory of the process that started it, from
-/// before `exec`: a floor of a few MiB that would hide nphp's own number.
-fn measure_run(program_path: &Path, argument_items: &[&str], working_folder: &Path) -> RunMeasure {
+/// The time of the whole process of one run of `program_path` with
+/// `argument_items` in `working_folder`. It prints to `/dev/null`, and is
+/// not traced: a traced process stops at each signal it gets.
+fn measure_time(program_path: &Path, argument_items: &[&str], working_folder: &Path) -> Duration {
+    let program_text = format!("{} {argument_items:?}", program_path.display());
     let mut run_command = Command::new(program_path);
     run_command
         .args(argument_items)
         .current_dir(working_folder)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    let start_time = Instant::now();
+    let mut child_process = run_command
+        .spawn()
+        .unwrap_or_else(|spawn_error| panic!("{program_text}: {spawn_error}"));
+    let run_watch = RunWatch::start_watch(child_process.id() as i32);
+    let exit_status = child_process.wait().expect("its end");
+    let run_time = start_time.elapsed();
+    run_watch.check_end(&program_text);
+    assert!(exit_status.success(), "{program_text}: {exit_status}");
+    run_time
+}
+
+/// Stops a program past its time limit; the wait for it then ends. That
+/// wait doesn't look at the clock itself, so the time measured is the
+/// program's own.
+struct RunWatch {
+    end_sender: std::sync::mpsc::Sender<()>,
+    watch_thread: std::thread::JoinHandle<bool>,
+}
+
+impl RunWatch {
+    fn start_watch(process_id: i32) -> RunWatch {
+        let (end_sender, end_receiver) = std::sync::mpsc::channel::<()>();
+        let watch_thread = std::thread::spawn(move || {
+            let is_late = end_receiver.recv_timeout(MEASURED_RUN_LIMIT).is_err();
+            if is_late {
+                unsafe { kill(process_id, KILL_SIGNAL) };
+            }
+            is_late
+        });
+        RunWatch {
+            end_sender,
+            watch_thread,
+        }
+    }
+
+    /// Ends the watch of a program that ended; fails when it was stopped.
+    fn check_end(self, program_text: &str) {
+        let _ = self.end_sender.send(());
+        let is_late = self.watch_thread.join().unwrap_or(false);
+        assert!(
+            !is_late,
+            "{program_text} ran past its time limit of {MEASURED_RUN_LIMIT:?}, and was stopped"
+        );
+    }
+}
+
+/// Runs `program_path` with `argument_items` in `working_folder`, not
+/// timed: its peak memory in KiB, and what it printed, which goes through
+/// the file `output_path` (PHP takes several times as long into a pipe).
+///
+/// The peak memory is the process's own `VmHWM`, read when it is about to
+/// exit (ptrace's exit event stops it there). The parent's `wait4` would
+/// give a peak that counts the memory of the process that started it, from
+/// before `exec`: a floor of a few MiB that would hide nphp's own number.
+fn read_run(
+    program_path: &Path,
+    argument_items: &[&str],
+    working_folder: &Path,
+    output_path: &Path,
+) -> (i64, Vec<u8>) {
+    let output_file = std::fs::File::create(output_path).expect("its output's file");
+    let mut run_command = Command::new(program_path);
+    run_command
+        .args(argument_items)
+        .current_dir(working_folder)
+        .stdin(Stdio::null())
+        .stdout(output_file)
         .stderr(Stdio::inherit());
     // The child asks to be traced: it stops at its exec.
     unsafe {
@@ -131,31 +203,11 @@ fn measure_run(program_path: &Path, argument_items: &[&str], working_folder: &Pa
             Ok(())
         });
     }
-    let start_time = Instant::now();
     let mut child_process = run_command
         .spawn()
         .unwrap_or_else(|spawn_error| panic!("{}: {spawn_error}", program_path.display()));
     let process_id = child_process.id() as i32;
-    let mut output_pipe = child_process.stdout.take().expect("its output");
-    // Its output is read on a thread, so a full pipe never blocks it.
-    let output_thread = std::thread::spawn(move || {
-        let mut run_output = Vec::new();
-        output_pipe
-            .read_to_end(&mut run_output)
-            .expect("reads its output");
-        run_output
-    });
-    // A watch stops the program past its time limit; the wait below
-    // then ends (it doesn't look at the clock itself, so the time
-    // measured is the program's own).
-    let (end_sender, end_receiver) = std::sync::mpsc::channel::<()>();
-    let watch_thread = std::thread::spawn(move || {
-        let is_late = end_receiver.recv_timeout(MEASURED_RUN_LIMIT).is_err();
-        if is_late {
-            unsafe { kill(process_id, KILL_SIGNAL) };
-        }
-        is_late
-    });
+    let run_watch = RunWatch::start_watch(process_id);
     let program_text = format!("{} {argument_items:?}", program_path.display());
     let check_trace = |trace_result: i64, trace_name: &str| {
         if trace_result < 0 {
@@ -197,27 +249,13 @@ fn measure_run(program_path: &Path, argument_items: &[&str], working_folder: &Pa
             "ptrace(PTRACE_CONT)",
         );
     };
-    let run_time = start_time.elapsed();
-    let _ = end_sender.send(());
-    let is_late = watch_thread.join().unwrap_or(false);
-    assert!(
-        !is_late,
-        "{program_text} ran past its time limit of {MEASURED_RUN_LIMIT:?}, and was stopped"
-    );
+    run_watch.check_end(&program_text);
     // waitpid reaped it; this only lets std know (it gives an error).
     let _ = child_process.wait();
-    let run_output = output_thread.join().expect("its output");
-    assert_eq!(
-        exit_status,
-        0,
-        "{} {argument_items:?} did not exit with 0",
-        program_path.display()
-    );
-    RunMeasure {
-        run_time,
-        peak_memory: peak_memory.expect("the stop at exit"),
-        run_output,
-    }
+    let run_output = std::fs::read(output_path).expect("its output");
+    let _ = std::fs::remove_file(output_path);
+    assert_eq!(exit_status, 0, "{program_text} did not exit with 0");
+    (peak_memory.expect("the stop at exit"), run_output)
 }
 
 /// `VmHWM` of a living process, in KiB.
@@ -346,8 +384,10 @@ fn find_average(measure_items: &[RunMeasure]) -> (f64, f64) {
     (time_total / run_count, memory_total as f64 / run_count)
 }
 
-/// Runs the rounds of one script, PHP then each mode; prints them, and
-/// gives the limits that are not met.
+/// Runs the rounds of one script, prints them, and gives the limits that
+/// are not met. A round times PHP then each mode, one after the other, and
+/// only then reads what each prints and its memory, side by side: nothing
+/// else of the test runs beside a timed run.
 fn compare_script(
     script_label: &str,
     script_name: &str,
@@ -356,47 +396,75 @@ fn compare_script(
     mode_items: &[ComparedMode],
 ) -> Vec<String> {
     let php_binary = find_php_binary();
-    let mut php_measures = Vec::new();
-    let mut mode_measures: Vec<Vec<RunMeasure>> = mode_items.iter().map(|_| Vec::new()).collect();
+    let php_arguments = ["-n", script_name];
+    // PHP first, then the modes.
+    let mut program_items: Vec<(&str, &Path, &[&str])> = vec![("php", &php_binary, &php_arguments)];
+    program_items.extend(mode_items.iter().map(|compared_mode| {
+        (
+            compared_mode.mode_name,
+            compared_mode.run_program,
+            compared_mode.run_arguments,
+        )
+    }));
+    let mut program_measures: Vec<Vec<RunMeasure>> =
+        program_items.iter().map(|_| Vec::new()).collect();
     println!("{script_label}:");
     for round_number in 1..=ROUND_COUNT {
-        let mut php_measure = measure_run(&php_binary, &["-n", script_name], script_folder);
-        let php_output = core::mem::take(&mut php_measure.run_output);
-        let (php_lines, php_end) = check_totals("php -n", &php_output, expected_count);
-        drop(php_output);
-        let mut round_text = format!(
-            "  round {round_number}: php {:.2} ms {} KiB",
-            1000.0 * php_measure.run_time.as_secs_f64(),
-            php_measure.peak_memory
-        );
-        php_measures.push(php_measure);
-        for (compared_mode, measure_items) in mode_items.iter().zip(&mut mode_measures) {
-            let mut nphp_measure = measure_run(
-                compared_mode.run_program,
-                compared_mode.run_arguments,
-                script_folder,
-            );
-            let run_name = format!("{script_label} in {}", compared_mode.mode_name);
-            let nphp_output = core::mem::take(&mut nphp_measure.run_output);
-            let (nphp_lines, nphp_end) = check_totals(&run_name, &nphp_output, expected_count);
-            assert_eq!(nphp_lines, php_lines, "{run_name}: as many lines as PHP");
+        let run_times: Vec<Duration> = program_items
+            .iter()
+            .map(|(_, run_program, run_arguments)| {
+                measure_time(run_program, run_arguments, script_folder)
+            })
+            .collect();
+        let checked_runs: Vec<(i64, (usize, String))> = std::thread::scope(|thread_scope| {
+            let check_threads: Vec<_> = program_items
+                .iter()
+                .map(|(program_name, run_program, run_arguments)| {
+                    let output_path = script_folder.join(format!("{program_name}.output"));
+                    thread_scope.spawn(move || {
+                        let (peak_memory, run_output) =
+                            read_run(run_program, run_arguments, script_folder, &output_path);
+                        let run_name = format!("{script_label} in {program_name}");
+                        let run_totals = check_totals(&run_name, &run_output, expected_count);
+                        (peak_memory, run_totals)
+                    })
+                })
+                .collect();
+            check_threads
+                .into_iter()
+                .map(|check_thread| {
+                    check_thread
+                        .join()
+                        .unwrap_or_else(|check_panic| std::panic::resume_unwind(check_panic))
+                })
+                .collect()
+        });
+        let (php_lines, php_end) = &checked_runs[0].1;
+        let mut round_items = Vec::new();
+        for (program_index, (program_name, _, _)) in program_items.iter().enumerate() {
+            let (peak_memory, (line_count, end_text)) = &checked_runs[program_index];
+            let run_name = format!("{script_label} in {program_name}");
+            assert_eq!(line_count, php_lines, "{run_name}: as many lines as PHP");
             assert_eq!(
-                nphp_end, php_end,
+                end_text, php_end,
                 "{run_name}: what PHP prints after its totals"
             );
-            round_text.push_str(&format!(
-                ", {} {:.2} ms {} KiB",
-                compared_mode.mode_name,
-                1000.0 * nphp_measure.run_time.as_secs_f64(),
-                nphp_measure.peak_memory
+            let run_time = run_times[program_index];
+            round_items.push(format!(
+                "{program_name} {:.2} ms {peak_memory} KiB",
+                1000.0 * run_time.as_secs_f64()
             ));
-            measure_items.push(nphp_measure);
+            program_measures[program_index].push(RunMeasure {
+                run_time,
+                peak_memory: *peak_memory,
+            });
         }
-        println!("{round_text}");
+        println!("  round {round_number}: {}", round_items.join(", "));
     }
-    let (php_time, php_memory) = find_average(&php_measures);
+    let (php_measures, mode_measures) = program_measures.split_first().expect("PHP's runs");
+    let (php_time, php_memory) = find_average(php_measures);
     let mut failure_items = Vec::new();
-    for (compared_mode, measure_items) in mode_items.iter().zip(&mode_measures) {
+    for (compared_mode, measure_items) in mode_items.iter().zip(mode_measures) {
         let (nphp_time, nphp_memory) = find_average(measure_items);
         let mode_name = compared_mode.mode_name;
         for (measured_name, nphp_value, php_value, unit_name, max_percent) in [
@@ -430,6 +498,26 @@ fn compare_script(
     }
     println!();
     failure_items
+}
+
+/// A timed run prints to `/dev/null`, never to a pipe, whose reader's time
+/// would count; a run that is read gives all it printed, and its memory.
+#[test]
+fn time_without_output() {
+    let shell_path = Path::new("/bin/sh");
+    let root_folder = Path::new("/");
+    let null_check = ["-c", "test /proc/self/fd/1 -ef /dev/null"];
+    assert!(measure_time(shell_path, &null_check, root_folder) > Duration::ZERO);
+    let output_path =
+        std::env::temp_dir().join(format!("nphp-comparison-{}.output", std::process::id()));
+    let (peak_memory, run_output) = read_run(
+        shell_path,
+        &["-c", "echo totals"],
+        root_folder,
+        &output_path,
+    );
+    assert!(peak_memory > 0);
+    assert_eq!(run_output, b"totals\n");
 }
 
 #[test]

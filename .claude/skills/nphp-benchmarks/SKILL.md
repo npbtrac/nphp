@@ -76,6 +76,9 @@ how much memory, when it is emptied or looks again, and what it saves.
 - Time is the whole process; memory is its peak resident memory
   (`VmHWM`), read when it is about to exit. Both from outside the
   process, the same way for PHP and nphp.
+- A timed run prints to `/dev/null`, never into a pipe: `php -n` makes
+  one write for each `echo`, and a pipe's reader would count as PHP's
+  time. What a program prints is checked in a run that is not timed.
 - The parts: `PHP_BINARY=/usr/bin/php8.5 python3 comparison/compare_parts.py comparison/parts-epic-N/*.php`.
 - The whole scripts: `cargo test --release --test php_comparison_test -- --ignored --nocapture`.
 - nphp is built with a profile of itself

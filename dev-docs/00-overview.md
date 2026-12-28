@@ -899,9 +899,10 @@ The numbers that count come from the test of story 8
 (`crates/nphp/tests/php_comparison_test.rs`), which CI runs in the
 [comparison image](01-comparison-image.md) on every pull request: 3
 rounds per script and mode, PHP then nphp in each round, on the same
-machine. It prints every round's time and memory for PHP and nphp, the
-averages, and whether each limit is met. By hand, on any Linux machine
-with PHP:
+machine. A timed run prints to `/dev/null`; what each program prints, and
+its memory, are read in a run of their own. It prints every round's time
+and memory for PHP and nphp, the averages, and whether each limit is met.
+By hand, on any Linux machine with PHP:
 
 ```bash
 cargo test --release --test php_comparison_test -- --ignored --nocapture
@@ -909,7 +910,9 @@ cargo test --release --test php_comparison_test -- --ignored --nocapture
 
 On one machine (Dec 19, 2026, after improvement 16.1, averages of 3
 rounds, an Intel i5-10400, with other programs running, PHP 8.5.14) it
-gave:
+gave this. It was then timed through a pipe, into which PHP takes far
+longer to print; the numbers without it are in
+[the benchmarks](08-benchmarks.md#whole-scripts):
 
 | | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
