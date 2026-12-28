@@ -4,6 +4,7 @@
 //! at all: `None` or `false` sends it the general way, which gives PHP's
 //! messages and errors. Both of the interpreter's loops run them.
 
+use super::step_slots::StepSlot;
 use super::{
     PartOperand, RunInstruction, ScriptValue, TextValue, compare_present_cells, find_character,
     pack_known_parts, view_value, write_character_into,
@@ -225,7 +226,7 @@ fn find_known_text(key_text: &TextValue) -> Option<u64> {
 pub(super) struct QuickKey {
     key_kind: QuickKind,
     /// The slot whose whole number is the key, or [`NO_KEY_SLOT`].
-    key_slot: u16,
+    key_slot: StepSlot,
     /// The constant of a string written in the script.
     constant_index: u32,
     /// The whole number written in the script, or the hash of the string.
@@ -244,7 +245,7 @@ enum QuickKind {
 }
 
 /// [`QuickKey::key_slot`] of a key that is in no slot.
-const NO_KEY_SLOT: u16 = u16::MAX;
+const NO_KEY_SLOT: StepSlot = StepSlot::NO_SLOT;
 
 /// A key of a path with its slot read.
 #[derive(Clone, Copy)]
@@ -270,8 +271,7 @@ impl QuickKey {
                         key_kind: QuickKind::NextPlace,
                         ..plain_key
                     }),
-                    Some(ValueOperand::SlotValue(key_slot)) => u16::try_from(key_slot)
-                        .ok()
+                    Some(ValueOperand::SlotValue(key_slot)) => StepSlot::create_slot(key_slot)
                         .filter(|&key_slot| key_slot != NO_KEY_SLOT)
                         .map(|key_slot| QuickKey {
                             key_slot,
@@ -296,14 +296,14 @@ impl QuickKey {
 
     /// Whether the key is the same element's each time it is read, and
     /// is not read from `changed_slot`: `[]` is another place each time.
-    pub(super) fn names_element(self, changed_slot: u16) -> bool {
+    pub(super) fn names_element(self, changed_slot: StepSlot) -> bool {
         self.key_kind != QuickKind::NextPlace
             && (self.key_slot == NO_KEY_SLOT || self.key_slot != changed_slot)
     }
 
     /// The slot that has the key; `None` for a key written in the script.
     #[inline(always)]
-    pub(super) fn find_key_slot(self) -> Option<u16> {
+    pub(super) fn find_key_slot(self) -> Option<StepSlot> {
         (self.key_slot != NO_KEY_SLOT).then_some(self.key_slot)
     }
 
@@ -450,7 +450,7 @@ pub(super) fn read_path_quickly<KeyStep>(
     slot_cells: &mut [ScriptValue],
     constant_values: ConstantValues<'_>,
     (key_steps, read_key): (&[KeyStep], impl Fn(&KeyStep) -> Option<QuickKey>),
-    (target_slot, container_slot, read_kind): (u16, u16, OffsetReadKind),
+    (target_slot, container_slot, read_kind): (StepSlot, StepSlot, OffsetReadKind),
 ) -> bool {
     let Some(ScriptValue::ArrayItems(root_array)) = slot_cells.get(usize::from(container_slot))
     else {
@@ -511,7 +511,7 @@ pub(super) fn change_path_quickly<KeyStep>(
     slot_cells: &mut [ScriptValue],
     constant_values: ConstantValues<'_>,
     (key_steps, read_key): (&[KeyStep], impl Fn(&KeyStep) -> Option<QuickKey> + Copy),
-    (container_slot, path_action): (u16, PathAction),
+    (container_slot, path_action): (StepSlot, PathAction),
     (stored_operand, is_moved): (StoredOperand, bool),
 ) -> bool {
     let container_index = usize::from(container_slot);
@@ -576,7 +576,7 @@ pub(super) fn add_path_number<KeyStep>(
     slot_cells: &mut [ScriptValue],
     constant_values: ConstantValues<'_>,
     (key_steps, read_key): (&[KeyStep], impl Fn(&KeyStep) -> Option<QuickKey> + Copy),
-    (container_slot, stored_operand): (u16, StoredOperand),
+    (container_slot, stored_operand): (StepSlot, StoredOperand),
 ) -> Option<i64> {
     let container_index = usize::from(container_slot);
     let container_cell @ ScriptValue::ArrayItems(_) = slot_cells.get_mut(container_index)? else {
@@ -787,7 +787,7 @@ pub(super) fn give_written_item(
     slot_cells: &mut [ScriptValue],
     constant_values: ConstantValues<'_>,
     stored_operand: StoredOperand,
-    (target_slot, read_kind): (u16, OffsetReadKind),
+    (target_slot, read_kind): (StepSlot, OffsetReadKind),
 ) -> bool {
     let Some(stored_item) = copy_stored_item(slot_cells, constant_values, stored_operand) else {
         return false;
@@ -946,7 +946,7 @@ pub(super) fn read_joined_item(
     slot_cells: &mut [ScriptValue],
     constant_values: ConstantValues<'_>,
     part_items: &[PartOperand],
-    ([target_slot, container_slot], read_kind): ([u16; 2], OffsetReadKind),
+    ([target_slot, container_slot], read_kind): ([StepSlot; 2], OffsetReadKind),
 ) -> bool {
     // No string is a key of a list, nor of a table known to have whole
     // numbers as its keys: a key that starts with a letter is not put
@@ -1258,7 +1258,7 @@ impl NearbyValue {
 pub(super) fn read_nearby_known(
     slot_cells: &[ScriptValue],
     constant_values: ConstantValues<'_>,
-    container_slot: u16,
+    container_slot: StepSlot,
     known_key: KnownKey,
 ) -> Option<i64> {
     find_nearby_known(slot_cells, constant_values, container_slot, known_key)?.read_whole()
@@ -1271,7 +1271,7 @@ pub(super) fn read_nearby_known(
 pub(super) fn read_nearby_value(
     slot_cells: &[ScriptValue],
     constant_values: ConstantValues<'_>,
-    container_slot: u16,
+    container_slot: StepSlot,
     known_key: KnownKey,
 ) -> Option<NearbyValue> {
     find_nearby_known(slot_cells, constant_values, container_slot, known_key)
@@ -1283,7 +1283,7 @@ pub(super) fn read_nearby_value(
 fn find_nearby_known<'slot>(
     slot_cells: &'slot [ScriptValue],
     constant_values: ConstantValues<'_>,
-    container_slot: u16,
+    container_slot: StepSlot,
     known_key: KnownKey,
 ) -> Option<&'slot ItemValue> {
     let (Some(ScriptValue::ArrayItems(array_value)), Some(ScriptValue::TextString(key_text))) = (
@@ -1302,7 +1302,7 @@ fn find_nearby_known<'slot>(
 #[inline(always)]
 pub(super) fn read_nearby_keyed(
     slot_cells: &[ScriptValue],
-    container_slot: u16,
+    container_slot: StepSlot,
     key_number: i64,
 ) -> Option<i64> {
     let Some(ScriptValue::ArrayItems(array_value)) = slot_cells.get(usize::from(container_slot))
@@ -1322,7 +1322,7 @@ pub(super) fn read_nearby_keyed(
 pub(super) fn write_nearby_known(
     slot_cells: &mut [ScriptValue],
     constant_values: ConstantValues<'_>,
-    (container_slot, known_key): (u16, KnownKey),
+    (container_slot, known_key): (StepSlot, KnownKey),
     new_number: i64,
 ) -> bool {
     let (Some(ScriptValue::ArrayItems(array_value)), Some(ScriptValue::TextString(key_text))) = (
@@ -1350,7 +1350,7 @@ pub(super) fn write_nearby_known(
 #[inline(always)]
 pub(super) fn write_nearby_keyed(
     slot_cells: &mut [ScriptValue],
-    container_slot: u16,
+    container_slot: StepSlot,
     key_number: i64,
     new_number: i64,
 ) -> bool {
@@ -1376,7 +1376,7 @@ pub(super) fn write_nearby_keyed(
 #[inline(never)]
 pub(super) fn store_keyed_number(
     slot_cells: &mut [ScriptValue],
-    container_slot: u16,
+    container_slot: StepSlot,
     key_number: i64,
     new_number: i64,
 ) -> bool {
@@ -1401,7 +1401,7 @@ pub(super) fn store_keyed_number(
 pub(super) fn change_keyed_number(
     slot_cells: &mut [ScriptValue],
     constant_values: ConstantValues<'_>,
-    (container_slot, quick_key): (u16, QuickKey),
+    (container_slot, quick_key): (StepSlot, QuickKey),
     (path_action, stored_operand): (PathAction, StoredOperand),
 ) -> bool {
     let is_adding = match path_action {
@@ -1468,7 +1468,7 @@ pub(super) fn change_keyed_number(
 pub(super) fn remove_quick_number(
     slot_cells: &mut [ScriptValue],
     constant_values: ConstantValues<'_>,
-    container_slot: u16,
+    container_slot: StepSlot,
     quick_key: QuickKey,
 ) -> bool {
     let Some(ReadKey::WholeNumber(key_number)) = quick_key.read_key(slot_cells, constant_values)
@@ -1490,7 +1490,7 @@ pub(super) fn remove_quick_number(
 #[inline(never)]
 fn remove_keyed_text(
     slot_cells: &mut [ScriptValue],
-    container_slot: u16,
+    container_slot: StepSlot,
     quick_key: QuickKey,
 ) -> bool {
     // The usual key: a string of a few bytes, held in the variable.
@@ -1528,7 +1528,7 @@ fn remove_keyed_text(
 #[inline(never)]
 pub(super) fn remove_held_text(
     slot_cells: &mut [ScriptValue],
-    (container_slot, key_slot): (u16, u16),
+    (container_slot, key_slot): (StepSlot, StepSlot),
 ) -> bool {
     let slot_pair = [usize::from(container_slot), usize::from(key_slot)];
     if let Ok(
@@ -1547,7 +1547,10 @@ pub(super) fn remove_held_text(
 /// Code from `eval` in a compiled program looks for the key's bytes.
 #[cfg(nphp_runtime)]
 #[inline(always)]
-pub(super) fn remove_held_text(_slot_cells: &mut [ScriptValue], _found_slots: (u16, u16)) -> bool {
+pub(super) fn remove_held_text(
+    _slot_cells: &mut [ScriptValue],
+    _found_slots: (StepSlot, StepSlot),
+) -> bool {
     false
 }
 
@@ -1719,7 +1722,7 @@ pub(super) fn create_number_item(whole_number: i64) -> ItemValue {
 #[inline(always)]
 pub(super) fn append_number(
     slot_cells: &mut [ScriptValue],
-    container_slot: u16,
+    container_slot: StepSlot,
     added_number: i64,
 ) -> bool {
     let Some(ScriptValue::ArrayItems(array_value)) =
@@ -1740,7 +1743,7 @@ pub(super) fn append_number(
 #[inline(never)]
 pub(super) fn add_list_turns(
     slot_cells: &[ScriptValue],
-    container_slot: u16,
+    container_slot: StepSlot,
     [first_key, limit_value, first_total]: [i64; 3],
 ) -> Option<[i64; 3]> {
     let Some(ScriptValue::ArrayItems(array_value)) = slot_cells.get(usize::from(container_slot))
@@ -1773,7 +1776,7 @@ pub(super) fn add_list_turns(
 #[inline(never)]
 pub(super) fn append_number_turns(
     slot_cells: &mut [ScriptValue],
-    container_slot: u16,
+    container_slot: StepSlot,
     first_number: i64,
     wanted_count: usize,
 ) -> usize {
@@ -1883,7 +1886,7 @@ fn use_array_pointer(
 #[inline(never)]
 pub(super) fn use_slot_pointer(
     slot_cells: &mut [ScriptValue],
-    [target_slot, source_slot]: [u16; 2],
+    [target_slot, source_slot]: [StepSlot; 2],
     pointer_use: PointerUse,
 ) -> bool {
     let source_operand = ValueOperand::SlotValue(u32::from(source_slot));
@@ -2005,7 +2008,7 @@ pub(super) enum ComparedWalk {
 #[inline(never)]
 pub(super) fn walk_to_compared(
     slot_cells: &mut [ScriptValue],
-    [list_slot, value_slot, key_slot]: [u16; 3],
+    [list_slot, value_slot, key_slot]: [StepSlot; 3],
     compared_value: &ScriptValue,
     ends_walk: bool,
 ) -> Option<ComparedWalk> {
@@ -2104,7 +2107,7 @@ fn write_walked_number(slot_cell: &mut ScriptValue, whole_number: i64) {
 #[inline(never)]
 pub(super) fn walk_added_run(
     slot_cells: &mut [ScriptValue],
-    [list_slot, value_slot, key_slot, total_slot]: [u16; 4],
+    [list_slot, value_slot, key_slot, total_slot]: [StepSlot; 4],
     compared_value: &ScriptValue,
     ends_walk: bool,
 ) -> Option<ComparedWalk> {
@@ -2215,7 +2218,7 @@ pub(super) fn walk_added_run(
 #[inline(never)]
 pub(super) fn walk_whole_run(
     slot_cells: &mut [ScriptValue],
-    [source_slot, list_slot, value_slot, key_slot, total_slot]: [u16; 5],
+    [source_slot, list_slot, value_slot, key_slot, total_slot]: [StepSlot; 5],
     compared_key: Result<i64, &TextValue>,
     is_break: bool,
 ) -> Option<ComparedWalk> {

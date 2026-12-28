@@ -116,13 +116,12 @@ pub(super) fn copy_taken_value(
 #[inline(never)]
 pub(super) fn copy_two_taken(
     slot_cells: &mut [ScriptValue],
-    closure_slot: u16,
-    target_slots: [u16; 2],
+    closure_slot: u32,
+    target_slots: [u32; 2],
     value_indexes: [u16; 2],
 ) -> bool {
     for (target_slot, value_index) in target_slots.into_iter().zip(value_indexes) {
-        let Some(ScriptValue::ClosureItem(closure_value)) =
-            slot_cells.get(usize::from(closure_slot))
+        let Some(ScriptValue::ClosureItem(closure_value)) = slot_cells.get(closure_slot as usize)
         else {
             return false;
         };
@@ -130,7 +129,7 @@ pub(super) fn copy_two_taken(
             .find_view()
             .find_value(value_index.into())
             .clone();
-        let Some(target_cell) = slot_cells.get_mut(usize::from(target_slot)) else {
+        let Some(target_cell) = slot_cells.get_mut(target_slot as usize) else {
             return false;
         };
         match target_cell {
@@ -160,14 +159,14 @@ pub(super) fn copy_set_value(
 #[inline(never)]
 pub(super) fn name_own_function(
     slot_cells: &mut [ScriptValue],
-    target_slot: u16,
+    target_slot: u32,
     function_index: u32,
 ) -> bool {
     ClosureValue::create_closure(i64::from(function_index), 0, true, 0).is_some_and(
         |closure_value| {
             write_known_value(
                 slot_cells,
-                target_slot.into(),
+                target_slot,
                 Some(ScriptValue::ClosureItem(closure_value)),
             )
         },

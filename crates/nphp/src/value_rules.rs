@@ -6230,9 +6230,18 @@ pub fn read_short_piece(short_bytes: &[u8]) -> u64 {
 
 /// Whether two names are the same bytes: eight at a time, the last eight
 /// overlapping the piece before, and a short name in at most three reads.
-#[inline]
+#[inline(never)]
 #[cfg_attr(not(nphp_runtime), allow(dead_code))]
 pub fn is_same_name(left_name: &[u8], right_name: &[u8]) -> bool {
+    compare_name_bytes(left_name, right_name)
+}
+
+/// [`is_same_name`] in the caller's own code, whatever the compiler makes of
+/// it: for the one search a measured loop spends its time in. In every
+/// search, the pieces for names and for `eval` would be 13 KiB larger.
+#[inline(always)]
+#[cfg_attr(not(nphp_runtime), allow(dead_code))]
+pub fn compare_name_bytes(left_name: &[u8], right_name: &[u8]) -> bool {
     let byte_count = left_name.len();
     if byte_count != right_name.len() {
         return false;
