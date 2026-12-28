@@ -5210,6 +5210,7 @@ impl<'reader> FileParser<'reader> {
     ) -> Result<(FunctionBody, Vec<CapturedValue>), ScriptError> {
         // `__FUNCTION__` in a default value is this function's name.
         let outer_function = self.running_function.replace(function_name.to_string());
+        let notice_count = self.notice_items.len();
         let ParameterList {
             parameter_names,
             parameter_items,
@@ -5223,6 +5224,18 @@ impl<'reader> FileParser<'reader> {
         };
         let returned_type = self.parse_returned_type(line_number)?;
         // PHP looks at the type of what the function returns first.
+        if gives_reference && returned_type == Some(TypeSet::VOID_TYPE) {
+            self.notice_items.insert(
+                notice_count,
+                SourceNotice {
+                    error_level: E_DEPRECATED,
+                    error_message: format!(
+                        "{function_name}(): Returning by reference from a void function is deprecated"
+                    ),
+                    line_number,
+                },
+            );
+        }
         if let Some(first_mistake) = first_mistake {
             return Err(first_mistake);
         }
