@@ -41,6 +41,14 @@ foreach (['a,b,c', '"a ""b""",c', "a, \"b\" x,c\r\n", '', ',', '"open, never clo
     var_dump(str_getcsv($line_text, escape: '\\'), str_getcsv($line_text, ',', '"', ''), str_getcsv($line_text, ' ', "'", ''));
 }
 var_dump(str_getcsv('a;b', ';'));
+// PHP looks at one byte more after a quote that ends the line.
+foreach (["\0", "\n", "\r", 'y', ''] as $escape_text) {
+    foreach (['y', "\0", "\n"] as $quote_text) {
+        foreach (['y', "a,y\n", "\0yy", "a,\0", "\n\n", "y\r\n", "ya"] as $line_text) {
+            echo implode('|', str_getcsv($line_text, ',', $quote_text, $escape_text)), ";\n";
+        }
+    }
+}
 
 // What was given stays as it was.
 $kept_list = ['x', 'y'];

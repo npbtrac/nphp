@@ -956,8 +956,19 @@ impl FieldReader<'_> {
         let mut character_length = self.measure_at(self.byte_offset);
         loop {
             let Some(&text_byte) = self.text_bytes[..self.line_length].get(read_offset) else {
+                let mut left_offset = copied_offset.min(self.line_length);
+                if read_offset == self.byte_offset + 1 && character_length == 1 {
+                    // PHP reads one byte more after a quote that ends the
+                    // line: that of the line's end, or the 0 after a string.
+                    let end_byte = self.text_bytes.get(read_offset).copied().unwrap_or(0);
+                    if end_byte == self.quote_byte {
+                        left_offset = self.text_bytes.len();
+                    } else if Some(end_byte) == self.escape_byte {
+                        text_maker.push_bytes(&[end_byte]);
+                    }
+                }
                 // No quote ends it: it has the end of the line too.
-                text_maker.push_bytes(&self.text_bytes[copied_offset.min(self.line_length)..]);
+                text_maker.push_bytes(&self.text_bytes[left_offset..]);
                 copied_offset = self.line_length;
                 read_offset = self.line_length;
                 break;
