@@ -457,32 +457,46 @@ pub(crate) fn visit_places<const IGNORED: bool>(
     );
 }
 
+/// [`change_case`] of 16 bytes.
+#[inline(always)]
+fn change_block<const IS_UPPER: bool>(block_bytes: __m128i) -> __m128i {
+    let first_letter = if IS_UPPER { b'a' } else { b'A' };
+    // Safety: every x86-64 processor has these.
+    unsafe {
+        // As in `lower_block`.
+        let moved_bytes = _mm_add_epi8(
+            block_bytes,
+            _mm_set1_epi8((128 - i32::from(first_letter)) as i8),
+        );
+        let is_changed = _mm_cmplt_epi8(moved_bytes, _mm_set1_epi8(-128 + 26));
+        _mm_xor_si128(block_bytes, _mm_and_si128(is_changed, _mm_set1_epi8(0x20)))
+    }
+}
+
+/// [`change_case`] of a string of 16 bytes at most, in one write; what is
+/// after them is 0.
+#[inline(always)]
+pub(crate) fn change_short_case<const IS_UPPER: bool>(text_bytes: &[u8]) -> [u8; BLOCK_SIZE] {
+    let mut short_bytes = [0; BLOCK_SIZE];
+    // Safety: the block has as many bytes.
+    unsafe {
+        _mm_storeu_si128(
+            short_bytes.as_mut_ptr().cast(),
+            change_block::<IS_UPPER>(read_block(text_bytes, 0)),
+        );
+    }
+    short_bytes
+}
+
 /// Writes a string with its letters from a to z as those from A to Z
 /// (`IS_UPPER`), or the other way round, into as many bytes.
 #[inline(always)]
 pub(crate) fn change_case<const IS_UPPER: bool>(text_bytes: &[u8], made_bytes: &mut [u8]) {
-    let change_block = |block_bytes: __m128i| {
-        let first_letter = if IS_UPPER { b'a' } else { b'A' };
-        // Safety: every x86-64 processor has these.
-        unsafe {
-            // As in `lower_block`.
-            let moved_bytes = _mm_add_epi8(
-                block_bytes,
-                _mm_set1_epi8((128 - i32::from(first_letter)) as i8),
-            );
-            let is_changed = _mm_cmplt_epi8(moved_bytes, _mm_set1_epi8(-128 + 26));
-            _mm_xor_si128(block_bytes, _mm_and_si128(is_changed, _mm_set1_epi8(0x20)))
-        }
-    };
     let text_length = text_bytes.len().min(made_bytes.len());
     let Some(last_offset) = text_length.checked_sub(BLOCK_SIZE) else {
-        let mut short_bytes = [0; BLOCK_SIZE];
-        // Safety: the block has as many bytes.
+        let short_bytes = change_short_case::<IS_UPPER>(text_bytes);
+        // Safety: there is room for them.
         unsafe {
-            _mm_storeu_si128(
-                short_bytes.as_mut_ptr().cast(),
-                change_block(read_block(text_bytes, 0)),
-            );
             crate::text_maker::copy_short_bytes(
                 made_bytes.as_mut_ptr(),
                 &short_bytes[..text_length],
@@ -499,7 +513,7 @@ pub(crate) fn change_case<const IS_UPPER: bool>(text_bytes: &[u8], made_bytes: &
             let block_bytes = _mm_loadu_si128(text_bytes.as_ptr().add(block_offset).cast());
             _mm_storeu_si128(
                 made_bytes.as_mut_ptr().add(block_offset).cast(),
-                change_block(block_bytes),
+                change_block::<IS_UPPER>(block_bytes),
             );
         }
         if start_offset >= last_offset {

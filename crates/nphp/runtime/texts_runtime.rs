@@ -131,6 +131,7 @@ mod text_cells;
 #[path = "runtime_support.rs"]
 mod runtime_support;
 
+use crate::array_blocks::ArrayValue;
 use array_items::{ItemValue, KeyBlock};
 use native_layout::{
     CALL_RULE_ADDRESS, CAST_PART_FACT, FAILED_CALL_TAG, LOOSE_PART_FACT, STRICT_CALL_FACT,
@@ -289,21 +290,28 @@ impl SpareText {
 
 impl TextPlace for SpareText {
     #[inline(always)]
+    fn take_spare_list(self, item_count: usize) -> Option<ArrayValue> {
+        // Safety: null, or a cell of the program's that no other code uses
+        // while the call runs, as it is none of the call's values.
+        let spare_item = unsafe { self.target_cell.cast::<ItemValue>().as_mut() }?;
+        ArrayValue::take_full_list(spare_item, item_count)
+    }
+
+    #[inline(always)]
     fn copy_text(self, made_bytes: &[u8]) -> Option<ItemValue> {
-        self.fill_text(
-            made_bytes.len(),
-            #[inline(always)]
-            |text_bytes| {
-                // Safety: there is room for as many.
-                unsafe {
-                    crate::runtime_support::copy_text_part(
-                        text_bytes.as_mut_ptr(),
-                        made_bytes.as_ptr(),
-                        made_bytes.len(),
-                    );
-                }
-            },
-        )
+        let text_block = self.take_block(made_bytes.len());
+        if text_block.is_null() {
+            return None;
+        }
+        // Safety: a block with room for them, used by nothing else.
+        unsafe {
+            crate::runtime_support::copy_whole_text(
+                text_heap::find_text_bytes(text_block),
+                made_bytes.as_ptr(),
+                made_bytes.len(),
+            );
+            Some(ItemValue::create_text(KeyBlock::hold_block(text_block)))
+        }
     }
 
     #[inline(always)]

@@ -82,15 +82,25 @@ pub(crate) fn run_change(
             give_text(Some(trimmed_text), make_text).ok_or_else(fail_text)
         }
         LOWER_TEXT_FUNCTION | UPPER_TEXT_FUNCTION => {
-            if part_number == LOWER_TEXT_FUNCTION {
-                write_text(first_text.len(), make_text, |made_bytes| {
+            let change_bytes = |made_bytes: &mut [u8]| {
+                if part_number == LOWER_TEXT_FUNCTION {
                     change_case::<false>(first_text, made_bytes);
-                })
-            } else {
-                write_text(first_text.len(), make_text, |made_bytes| {
+                } else {
                     change_case::<true>(first_text, made_bytes);
-                })
+                }
+            };
+            // A few letters are changed at once, then written at once.
+            if (2..=16).contains(&first_text.len()) {
+                let short_bytes = if part_number == LOWER_TEXT_FUNCTION {
+                    change_short_case::<false>(first_text)
+                } else {
+                    change_short_case::<true>(first_text)
+                };
+                return make_text
+                    .copy_text(&short_bytes[..first_text.len()])
+                    .ok_or_else(fail_text);
             }
+            write_text(first_text.len(), make_text, change_bytes)
         }
         UPPER_FIRST_FUNCTION | LOWER_FIRST_FUNCTION => {
             write_text(first_text.len(), make_text, |made_bytes| {
@@ -251,6 +261,7 @@ pub(crate) fn run_change(
                 part_reader.read_text(1),
                 first_text,
                 part_reader.find_number(2).unwrap_or(i64::MAX),
+                make_text,
             )
         }
         LIST_PIECES_FUNCTION => {

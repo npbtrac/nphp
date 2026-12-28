@@ -3250,6 +3250,16 @@ pub fn format_integer(integer_value: i64, integer_buffer: &mut IntegerBuffer) ->
         return &integer_buffer[19 - usize::from(short_number >= 10)..];
     }
     let mut remaining_value = integer_value.unsigned_abs();
+    // Up to eight digits in one write: whoever copies them next reads
+    // several at once, and waits for no write of a few of them.
+    if remaining_value < 100_000_000 {
+        let (digit_bytes, digit_count) = pack_long_number(remaining_value as u32);
+        let digit_start = integer_buffer.len() - digit_count;
+        integer_buffer[12..]
+            .copy_from_slice(&(digit_bytes << (64 - 8 * digit_count)).to_le_bytes());
+        integer_buffer[digit_start - 1] = b'-';
+        return &integer_buffer[digit_start - usize::from(integer_value < 0)..];
+    }
     let mut end_offset = integer_buffer.len();
     // Four digits at a time: each division of the whole number waits for
     // the one before it, so the fewer the better.

@@ -3639,10 +3639,31 @@ unsafe fn gather_other_part(
     gathered_bytes: *mut u8,
     gathered_length: usize,
 ) -> Option<usize> {
-    let mut number_buffer = value_rules::ValueBuffer::default();
     // Safety: a cell.
     let cell_payload = unsafe { (*value_cell).cell_payload };
-    let number_bytes: &[u8] = match value_cells::read_tag(value_cell) {
+    let part_tag = value_cells::read_tag(value_cell);
+    let number_size = (cell_payload as i64).unsigned_abs();
+    // Up to eight digits right where they go, in one write.
+    if part_tag == INTEGER_TAG
+        && number_size < 100_000_000
+        && gathered_length <= GATHERED_TEXT_SIZE - 9
+    {
+        let sign_count = usize::from((cell_payload as i64) < 0);
+        let (digit_bytes, digit_count) = value_rules::pack_long_number(number_size as u32);
+        // Safety: there is room for a sign and eight digits. The first digit
+        // is written over a sign that isn't there.
+        unsafe {
+            let part_bytes = gathered_bytes.add(gathered_length);
+            *part_bytes = b'-';
+            part_bytes
+                .add(sign_count)
+                .cast::<u64>()
+                .write_unaligned(digit_bytes);
+        }
+        return Some(sign_count + digit_count);
+    }
+    let mut number_buffer = value_rules::ValueBuffer::default();
+    let number_bytes: &[u8] = match part_tag {
         INTEGER_TAG => {
             let (integer_buffer, _) = number_buffer.split_first_chunk_mut::<20>()?;
             value_rules::format_integer(cell_payload as i64, integer_buffer)

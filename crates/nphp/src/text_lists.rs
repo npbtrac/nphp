@@ -158,7 +158,12 @@ fn count_number_bytes(whole_number: i64) -> usize {
 
 /// `explode`, with a separator that isn't empty.
 #[inline(always)]
-pub(crate) fn split_text(text_bytes: &[u8], separator_bytes: &[u8], given_limit: i64) -> GivenItem {
+pub(crate) fn split_text(
+    text_bytes: &[u8],
+    separator_bytes: &[u8],
+    given_limit: i64,
+    make_text: impl TextPlace,
+) -> GivenItem {
     let separator_count = match given_limit {
         0 | 1 => 0,
         _ => count_places(text_bytes, separator_bytes),
@@ -174,7 +179,58 @@ pub(crate) fn split_text(text_bytes: &[u8], separator_bytes: &[u8], given_limit:
         return Ok(ItemValue::create_array(ArrayValue::create_empty()));
     }
     let has_rest = given_limit >= 0;
+    // Over the list the call's target holds, and its strings, when it has as
+    // many: a loop that splits one line after another asks for no memory.
+    if let Some(spare_list) = make_text.take_spare_list(kept_count) {
+        let mut next_item = spare_list.find_view().find_items();
+        let is_split = split_pieces(
+            (text_bytes, separator_bytes),
+            (kept_count, has_rest),
+            #[inline(always)]
+            |piece_bytes| {
+                // Safety: the list has as many values.
+                unsafe {
+                    let is_written = (*next_item).rewrite_text(piece_bytes);
+                    next_item = next_item.add(1);
+                    is_written
+                }
+            },
+        );
+        return if is_split {
+            Ok(ItemValue::create_array(spare_list))
+        } else {
+            Err(fail_text())
+        };
+    }
     let mut list_filler = ListFiller::create_filler(kept_count).ok_or_else(fail_text)?;
+    let is_split = split_pieces(
+        (text_bytes, separator_bytes),
+        (kept_count, has_rest),
+        #[inline(always)]
+        |piece_bytes| {
+            let Some(piece_item) = copy_text(piece_bytes) else {
+                return false;
+            };
+            // Safety: the list was made for as many.
+            unsafe { list_filler.add_item(piece_item) };
+            true
+        },
+    );
+    if is_split {
+        Ok(ItemValue::create_array(list_filler.finish_list()))
+    } else {
+        Err(fail_text())
+    }
+}
+
+/// Gives `take_piece` the first `kept_count` pieces, the last of them with
+/// all that is left when `has_rest`; `false` as soon as it says so.
+#[inline(always)]
+fn split_pieces(
+    (text_bytes, separator_bytes): (&[u8], &[u8]),
+    (kept_count, has_rest): (usize, bool),
+    mut take_piece: impl FnMut(&[u8]) -> bool,
+) -> bool {
     let mut left_count = kept_count - usize::from(has_rest);
     let mut piece_start = 0;
     let mut is_failed = false;
@@ -184,27 +240,17 @@ pub(crate) fn split_text(text_bytes: &[u8], separator_bytes: &[u8], given_limit:
             separator_bytes,
             #[inline(always)]
             |place_offset| {
-                let Some(piece_item) = copy_text(&text_bytes[piece_start..place_offset]) else {
+                if !take_piece(&text_bytes[piece_start..place_offset]) {
                     is_failed = true;
                     return false;
-                };
-                // Safety: the list was made for as many and one more.
-                unsafe { list_filler.add_item(piece_item) };
+                }
                 piece_start = place_offset + separator_bytes.len();
                 left_count -= 1;
                 left_count > 0
             },
         );
     }
-    if is_failed {
-        return Err(fail_text());
-    }
-    if has_rest {
-        let rest_item = copy_text(&text_bytes[piece_start..]).ok_or_else(fail_text)?;
-        // Safety: the last one the list was made for.
-        unsafe { list_filler.add_item(rest_item) };
-    }
-    Ok(ItemValue::create_array(list_filler.finish_list()))
+    !is_failed && (!has_rest || take_piece(&text_bytes[piece_start..]))
 }
 
 /// `str_split`.

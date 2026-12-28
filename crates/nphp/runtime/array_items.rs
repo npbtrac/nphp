@@ -637,6 +637,45 @@ impl ItemValue {
         }))
     }
 
+    /// Takes the place of the value: a string of its own, written over the
+    /// value's when nothing else uses that one and it has the room; `false`
+    /// past a memory limit.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn rewrite_text(&mut self, text_bytes: &[u8]) -> bool {
+        if let &[text_byte] = text_bytes {
+            // Shared by all: nothing is made.
+            let Some(byte_item) = ItemValue::create_character(text_byte) else {
+                return false;
+            };
+            *self = byte_item;
+            return true;
+        }
+        if read_tag(&self.0) == TEXT_TAG {
+            // Safety: the tag says the payload is a live block; it is this
+            // value's alone when it is given back, with room for the bytes,
+            // which are none of its own: whoever reads a string counts.
+            unsafe {
+                let text_block = text_heap::reuse_text(
+                    find_heap_state(),
+                    self.0.cell_payload as *mut TextBlock,
+                    text_bytes.len() as u64,
+                );
+                if !text_block.is_null() {
+                    crate::runtime_support::copy_whole_text(
+                        text_heap::find_text_bytes(text_block),
+                        text_bytes.as_ptr(),
+                        text_bytes.len(),
+                    );
+                    return true;
+                }
+            }
+        }
+        KeyBlock::copy_bytes(text_bytes)
+            .map(|text_block| *self = ItemValue::create_text(text_block))
+            .is_some()
+    }
+
     /// The string a parameter holds that a call left out, which is never
     /// counted: one of a single byte, or of [`DEFAULT_TEXTS`].
     #[allow(dead_code)]
@@ -982,7 +1021,7 @@ impl KeyBlock {
             if text_block.is_null() {
                 return None;
             }
-            crate::runtime_support::copy_text_part(
+            crate::runtime_support::copy_whole_text(
                 text_heap::find_text_bytes(text_block),
                 text_bytes.as_ptr(),
                 text_bytes.len(),

@@ -3,6 +3,7 @@
 //! the stack, so a short string is made once, with its length known. The
 //! same bytes can go to the script's output instead, a piece at a time.
 
+use crate::array_blocks::ArrayValue;
 use crate::array_items::{ItemValue, KeyBlock};
 use crate::value_rules::{FunctionFailure, format_integer};
 use core::mem::MaybeUninit;
@@ -30,6 +31,13 @@ pub(crate) trait TextPlace: Sized {
         made_length: usize,
         write_bytes: impl FnOnce(&mut [u8]),
     ) -> Option<ItemValue>;
+
+    /// A full list of `item_count` values that nothing needs any more, for
+    /// a function that gives a list: each is written over next.
+    #[inline(always)]
+    fn take_spare_list(self, _item_count: usize) -> Option<ArrayValue> {
+        None
+    }
 }
 
 impl<MakeOnce: FnOnce(&[u8]) -> Option<ItemValue>> TextPlace for MakeOnce {

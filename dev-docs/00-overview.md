@@ -538,6 +538,11 @@ those on how alike strings are or sound, `hebrev` and `strip_tags`.
   `$name` held goes when the call ends. When nothing else uses it, the
   call doesn't read it and it has the room, the new one is written over
   it: no block is given back and none is asked for.
+- **A list over the list it replaces.** In a loop with
+  `$parts = explode(',', $line);`, a compiled program writes the pieces
+  over those `$parts` held, when it is a list of as many, nothing else
+  uses it and the call doesn't read it; a piece something else uses, or
+  one too short for the new bytes, is made anew.
 - **No string when none is kept.** `(int) str_pad($n, 5, '0')` and
   `trim($line) === $name`: a compiled program casts or compares the bytes
   where they are, as it does for those a function cuts out of a string.
@@ -2208,7 +2213,8 @@ values (epic 20, story 2: `printed_values.php`, `formatted_texts.php`,
 measured, compared, searched and cut (epic 20, story 3:
 `text_searches.php`, `text_tokens.php`, `text_orders.php` and
 `used_parts.php`), strings changed (epic 20, story 4: `text_changes.php`,
-`text_lists.php`, `text_codes.php` and `used_texts.php`),
+`text_lists.php`, `text_codes.php`, `used_texts.php` and
+`rewritten_texts.php`),
 references of variables found by their names (epic 19, story 4:
 `found_references.php`, `found_globals.php`, `found_plain_names.php`,
 `found_shared_values.php`, `global_elements.php`, `link_orders.php`; in

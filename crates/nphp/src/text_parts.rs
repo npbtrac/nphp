@@ -716,7 +716,8 @@ pub(crate) fn give_place(found_place: Option<usize>) -> ItemValue {
     }
 }
 
-/// Whether a function mostly gives a string of its own.
+/// Whether a function mostly gives a string of its own, or a list of them
+/// that may be written over the one its result takes the place of.
 #[allow(dead_code)]
 pub(crate) const fn gives_new_text(function_number: i64) -> bool {
     matches!(
@@ -729,6 +730,7 @@ pub(crate) const fn gives_new_text(function_number: i64) -> bool {
             | CUT_AT_ANY_FUNCTION
             | READ_TOKEN_FUNCTION
             | COUNT_BYTES_FUNCTION
+            | SPLIT_TEXT_FUNCTION
             | JOIN_ITEMS_ALIAS_FUNCTION..=TRIM_BOTH_FUNCTION | ROTATE_LETTERS_FUNCTION
     )
 }

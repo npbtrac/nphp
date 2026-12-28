@@ -493,6 +493,15 @@ impl ScriptValue {
         ScriptValue::BooleanValue(boolean_value)
     }
 
+    /// Takes the place of the value: a string of its own; `false` past a
+    /// memory limit.
+    #[inline(always)]
+    pub fn rewrite_text(&mut self, text_bytes: &[u8]) -> bool {
+        TextValue::create_joined(text_bytes, b"")
+            .map(|text_value| *self = ScriptValue::TextString(text_value))
+            .is_some()
+    }
+
     /// A string of at most `most_length` bytes, which `fill_bytes` writes
     /// and says how many there are; `None` past a memory limit.
     pub fn create_filled(
