@@ -97,6 +97,9 @@ def read_function_items(binary_path):
             # What functions share is numbered anew in each build, and
             # build.rs finds it by this name.
             and not line_parts[3].startswith("OUTLINED_FUNCTION_")
+            # The part of a function that no measured run took, which
+            # build.rs has the compiler put apart.
+            and not line_parts[3].endswith(".cold")
         ):
             function_items[int(line_parts[0], 16)] = line_parts[3]
     return function_items
