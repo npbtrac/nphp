@@ -1688,3 +1688,75 @@ echo key($text_items), "\n";
         ),
     );
 }
+
+/// The key `$list[] = ...` takes after the last elements of a list were
+/// taken out ([`next_keys.php`](../../../comparison/same_output/next_keys.php)
+/// has more): a value written past the end of a list by its key makes it
+/// the one after, also when that is lower, and any other array only ever
+/// raises it. The copy of an array with no element is a list again.
+#[test]
+fn take_next_key_after_unset() {
+    check_answer(
+        "next-key-after-unset",
+        &[(
+            "main.php",
+            r#"<?php
+function show_keys($shown_items) {
+    $shown_items[] = 'mark';
+    foreach ($shown_items as $item_key => $item_value) { echo $item_key, ' '; }
+    echo "\n";
+}
+$written_back = [1, 2, 3];
+unset($written_back[2]);
+unset($written_back[1]);
+$written_back[1] = 5;
+show_keys($written_back);
+$emptied_list = [1, 2];
+unset($emptied_list[0]);
+unset($emptied_list[1]);
+show_keys($emptied_list);
+$emptied_list[0] = 5;
+show_keys($emptied_list);
+$shorter_list = [1, 2];
+unset($shorter_list[1]);
+show_keys($shorter_list);
+$named_items = [1, 2, 3];
+unset($named_items[2], $named_items[1], $named_items[0]);
+$named_items['a'] = 5;
+show_keys($named_items);
+$holed_list = [1, 2, 3, 4, 5, 6];
+unset($holed_list[2], $holed_list[5], $holed_list[4], $holed_list[3]);
+$holed_list[3] = 7;
+show_keys($holed_list);
+$table_items = [1, 2, 3, 4];
+unset($table_items[1]);
+$table_items[1] = 5;
+unset($table_items[1], $table_items[3], $table_items[2]);
+$table_items[2] = 6;
+show_keys($table_items);
+$gap_list = [1, 2, 3, 4, 5, 6];
+unset($gap_list[5], $gap_list[4], $gap_list[3], $gap_list[2], $gap_list[1]);
+$gap_list[3] = 7;
+show_keys($gap_list);
+$source_list = [1, 2, 3, 4];
+unset($source_list[3], $source_list[2]);
+$copied_list = $source_list;
+$copied_list[2] = 7;
+show_keys($copied_list);
+show_keys($source_list);
+$source_items = ['a' => 1, 4 => 2];
+unset($source_items['a'], $source_items[4]);
+$copied_items = $source_items;
+$copied_items[2] = 1;
+show_keys($copied_items);
+$source_items[2] = 1;
+show_keys($source_items);
+"#,
+        )],
+        (
+            0,
+            "0 1 2 \n2 \n0 1 \n0 2 \na 3 \n0 1 3 4 \n0 2 4 \n0 3 4 \n0 1 2 3 \n0 1 4 \n2 3 \n2 5 \n",
+            "",
+        ),
+    );
+}
