@@ -8,7 +8,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
-      matrix: {include: [{name: old, ref: main}, {name: new, ref: scratch-amd-probe}]}
+      matrix: {include: [{name: main, ref: main}, {name: plain, ref: d9ade6a0f0ec0feb39d040d4da360f80ebf757a0}, {name: share, ref: 22a0208d6326ccb4e8acd56406a84b26b90d314a}]}
     steps:
       - uses: actions/checkout@v4
         with: {ref: "${{ matrix.ref }}"}
@@ -22,7 +22,7 @@ jobs:
     timeout-minutes: 15
     strategy:
       fail-fast: false
-      matrix: {n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]}
+      matrix: {n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
