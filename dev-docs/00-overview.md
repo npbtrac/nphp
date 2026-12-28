@@ -2055,8 +2055,8 @@ for values given by name, `conditional_numbers.php` for functions
 declared only in some runs, `strict_numbers.php` for calls under
 `strict_types`, and `number_global_writes.php` for variables that
 functions and an error handler write through `$GLOBALS` meanwhile),
-types of values (epic 20, story 1: `type_functions.php` and
-`changed_types.php`),
+types of values (epic 20, story 1: `type_functions.php`,
+`changed_types.php` and `type_choices.php`),
 references of variables found by their names (epic 19, story 4:
 `found_references.php`, `found_globals.php`, `found_plain_names.php`,
 `found_shared_values.php`, `global_elements.php`, `link_orders.php`; in

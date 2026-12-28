@@ -1,7 +1,8 @@
 //! PHP's functions that say what a value is or make it another type,
 //! epic 20 (#130), story 1, in both modes: where PHP stops, and what nphp
 //! refuses. What they give is checked against PHP in
-//! `comparison/same_output/type_functions.php` and `changed_types.php`.
+//! `comparison/same_output/type_functions.php`, `changed_types.php` and
+//! `type_choices.php`.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 mod common;

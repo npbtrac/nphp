@@ -912,6 +912,21 @@ enum NumberStep {
         /// test must be made ([`join_type_tests`]).
         type_offsets: [u8; TOLD_TYPE_COUNT],
     },
+    /// A [`NumberStep::JumpType`] to one of two
+    /// [`NumberStep::CopyNumberThenAdd`] that differ in their number alone
+    /// (`$total += is_int($value) ? 1 : 0`), with no branch on the type.
+    #[cfg(not(nphp_runtime))]
+    ChooseTypeThenAdd {
+        cast_kind: CastKind,
+        true_number: i8,
+        false_number: i8,
+        accepted_types: u16,
+        source_slot: u16,
+        first_target: u16,
+        second_target: u16,
+        second_left: u16,
+        add_index: u32,
+    },
     /// `unset($name)`.
     UnsetSlot {
         keeps_room: bool,
@@ -4010,6 +4025,7 @@ fn is_wide_step(number_step: &NumberStep) -> bool {
     | NumberStep::RefillTable { .. }
     | NumberStep::AddPlace { .. }
     | NumberStep::NameType { .. }
+    | NumberStep::ChooseTypeThenAdd { .. }
     | NumberStep::ReadConstantByte { .. } = number_step
     {
         return true;
@@ -4167,6 +4183,59 @@ fn join_type_tests(number_steps: &mut [NumberStep], is_lone_test: impl Fn(usize)
             *told_offsets = type_offsets;
         }
     }
+    for step_index in 0..number_steps.len() {
+        if is_lone_test(step_index)
+            && let Some(joined_step) = join_type_choice(number_steps, step_index)
+        {
+            number_steps[step_index] = joined_step;
+        }
+    }
+}
+
+/// The [`NumberStep::ChooseTypeThenAdd`] that starts at a test of a type
+/// which only its jump reads.
+#[cfg(not(nphp_runtime))]
+fn join_type_choice(number_steps: &[NumberStep], step_index: usize) -> Option<NumberStep> {
+    let NumberStep::JumpType {
+        cast_kind,
+        accepted_types,
+        source_slot,
+        true_index,
+        false_index,
+        ..
+    } = *number_steps.get(step_index)?
+    else {
+        return None;
+    };
+    // Further on only: a step back looks at the time.
+    let read_copy = |copy_index: u32| match number_steps.get(copy_index as usize) {
+        Some(&NumberStep::CopyNumberThenAdd {
+            first_target,
+            second_target,
+            second_left,
+            add_index,
+            copied_number,
+        }) if copy_index as usize > step_index && add_index > copy_index => Some((
+            i8::try_from(copied_number).ok()?,
+            (first_target, second_target, second_left, add_index),
+        )),
+        _ => None,
+    };
+    let (true_number, true_place) = read_copy(true_index)?;
+    let (false_number, false_place) = read_copy(false_index)?;
+    let (first_target, second_target, second_left, add_index) =
+        (true_place == false_place).then_some(true_place)?;
+    Some(NumberStep::ChooseTypeThenAdd {
+        cast_kind,
+        true_number,
+        false_number,
+        accepted_types,
+        source_slot,
+        first_target,
+        second_target,
+        second_left,
+        add_index,
+    })
 }
 
 /// The [`NumberStep::ChooseThenAdd`] that starts at a step.
@@ -8059,6 +8128,21 @@ fn test_accepted_type(source_value: &ScriptValue, accepted_types: u16) -> Option
     (type_bit & unknown_types == 0).then_some(type_bit & accepted_types != 0)
 }
 
+/// [`test_accepted_type`] where the type alone doesn't say it: a reference,
+/// or a string that may read as a number. `None` for a variable with no
+/// value, which warns.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn test_any_type(source_value: &ScriptValue, cast_kind: CastKind) -> Option<bool> {
+    if matches!(source_value, ScriptValue::NoValue) {
+        return None;
+    }
+    match cast_value(cast_kind, source_value.view_value(), &NoticeList::default())? {
+        ValueView::BooleanValue(is_true) => Some(is_true),
+        _ => None,
+    }
+}
+
 /// `target = (<type>) $source`, for the values a cast says nothing about;
 /// `None`, with nothing done, for the others and past a memory limit.
 #[inline(never)]
@@ -11449,6 +11533,31 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
                     }
                 };
                 go_to_either!(is_accepted, true_index, false_index)
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::ChooseTypeThenAdd {
+                cast_kind,
+                true_number,
+                false_number,
+                accepted_types,
+                source_slot,
+                first_target,
+                second_target,
+                second_left,
+                add_index,
+            } if IS_WIDE => {
+                let source_value = unwrap_number!(slot_cells.get(usize::from(source_slot)));
+                let is_accepted = match test_accepted_type(source_value, accepted_types) {
+                    Some(is_accepted) => is_accepted,
+                    None => unwrap_number!(test_any_type(source_value, cast_kind)),
+                };
+                let chosen_number = i64::from(core::hint::select_unpredictable(
+                    is_accepted,
+                    true_number,
+                    false_number,
+                ));
+                write_whole!(first_target, chosen_number);
+                add_then!(chosen_number, second_target, second_left, add_index)
             }
             #[cfg(not(nphp_runtime))]
             NumberStep::WalkShared {
