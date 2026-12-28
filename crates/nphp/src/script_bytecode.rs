@@ -1608,11 +1608,6 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         || script_program.uses_globals
             && script_program.finds_variables_by_name
             && !script_program.links_known_names;
-    block_compiler.known_types.is_watching = script_program
-        .function_items
-        .iter()
-        .filter_map(|script_function| script_function.function_body.as_ref())
-        .any(FunctionBody::has_types);
     block_compiler.has_references = script_program
         .function_items
         .iter()
@@ -2670,8 +2665,6 @@ struct BlockCompiler {
 /// place where a jump over it goes.
 #[derive(Default)]
 struct KnownTypes {
-    /// Whether any function has types: else nothing is followed.
-    is_watching: bool,
     /// By slot: the instruction that wrote it, by index, and the types;
     /// none when they aren't known.
     slot_items: Vec<(usize, TypeSet)>,
@@ -7001,9 +6994,7 @@ impl BlockCompiler {
                     last_index,
                 );
             }
-            if self.known_types.is_watching {
-                self.note_types(self.instruction_items[last_index]);
-            }
+            self.note_types(self.instruction_items[last_index]);
             self.release_body_values(&released_slots, None);
             return;
         }
@@ -7023,9 +7014,7 @@ impl BlockCompiler {
                 target_slot,
                 source_slot,
             };
-            if self.known_types.is_watching {
-                self.note_types(self.instruction_items[last_index]);
-            }
+            self.note_types(self.instruction_items[last_index]);
             self.built_array_end = self.instruction_items.len();
             self.release_body_values(&released_slots, None);
             return;
@@ -7104,9 +7093,7 @@ impl BlockCompiler {
                 *source_operand = ValueOperand::SlotValue(target_slot);
                 *is_moved = false;
             }
-            if self.known_types.is_watching {
-                self.note_types(retargeted_instruction);
-            }
+            self.note_types(retargeted_instruction);
         }
     }
 
@@ -8104,7 +8091,7 @@ impl BlockCompiler {
         self.returned_check = function_body
             .returned_type
             .map(|returned_type| (function_index, returned_type, is_copied));
-        if is_copied && self.known_types.is_watching {
+        if is_copied {
             // The parameters have been checked.
             for (parameter_slot, function_parameter) in (0..).zip(&function_body.parameter_items) {
                 if let Some(declared_type) = function_parameter.declared_type {
@@ -9751,6 +9738,19 @@ impl BlockCompiler {
         if has_unset_value || has_other_constant {
             return None;
         }
+        // With no warning possible, nothing is changed before the join: it
+        // reads the values itself.
+        let is_quiet = format_parts.iter().filter(is_value).zip(value_items).all(
+            |(format_part, part_operand)| {
+                let quiet_types = match format_part {
+                    FormatPart::WholeValue => TypeSet::INTEGER_TYPE,
+                    _ => TypeSet::INTEGER_TYPE.join_types(TypeSet::TEXT_TYPE),
+                };
+                part_operand.find_operand().is_some_and(|value_operand| {
+                    quiet_types.has_types(self.find_operand_types(value_operand))
+                })
+            },
+        );
         let mut value_operands = value_items
             .iter()
             .filter_map(|part_operand| part_operand.find_operand());
@@ -9775,7 +9775,9 @@ impl BlockCompiler {
             };
             let source_operand = value_operands.next()?;
             let value_operand = match cast_kind {
-                Some(cast_kind) if matches!(source_operand, ValueOperand::SlotValue(_)) => {
+                Some(cast_kind)
+                    if !is_quiet && matches!(source_operand, ValueOperand::SlotValue(_)) =>
+                {
                     let target_slot = self.allocate_temporary();
                     self.emit_instruction(
                         CodeInstruction::CastValue {
@@ -10287,14 +10289,12 @@ impl BlockCompiler {
         // Only the copy's own jumps are in it: what it writes isn't known
         // after them, but for what its type says it gives.
         self.known_types.forget_after(start_index.saturating_sub(1));
-        if self.known_types.is_watching {
-            self.note_types(CodeInstruction::FinishCall {
-                function_index: inline_body.function_index,
-                argument_count: 0,
-                target_slot,
-                leaves_gap: false,
-            });
-        }
+        self.note_types(CodeInstruction::FinishCall {
+            function_index: inline_body.function_index,
+            argument_count: 0,
+            target_slot,
+            leaves_gap: false,
+        });
         released_slots
     }
 
@@ -10585,9 +10585,7 @@ impl BlockCompiler {
             self.settle_waiting_name(code_instruction, instruction_place.instruction_line);
         }
         self.forget_unset(code_instruction);
-        if self.known_types.is_watching {
-            self.note_types(code_instruction);
-        }
+        self.note_types(code_instruction);
         #[cfg(not(nphp_runtime))]
         self.extension_needs
             .note_instruction(code_instruction, &self.constant_items);
@@ -12274,9 +12272,7 @@ impl BlockCompiler {
             return false;
         }
         *taken_slot = target_slot;
-        if self.known_types.is_watching {
-            self.note_types(self.instruction_items[share_index]);
-        }
+        self.note_types(self.instruction_items[share_index]);
         true
     }
 
@@ -13237,9 +13233,7 @@ impl BlockCompiler {
             match (retargeted_instruction, source_operand) {
                 (Some(retargeted_instruction), _) => {
                     self.instruction_items[last_index] = retargeted_instruction;
-                    if self.known_types.is_watching {
-                        self.note_types(retargeted_instruction);
-                    }
+                    self.note_types(retargeted_instruction);
                 }
                 (None, ValueOperand::SlotValue(moved_slot)) if is_moved => {
                     self.emit_instruction(

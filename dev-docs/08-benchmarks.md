@@ -3557,17 +3557,24 @@ these functions.
 
 | Script | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| `printf`, `sprintf`, `vprintf`, `vsprintf` (`formatted-texts.php`) | 540.6 ms, 24,060 KiB | 236.2 ms (43.7%), 2,836 KiB (11.8%) | 188.7 ms (**34.9%**), 420 KiB (1.7%) |
-| `number_format` (`grouped-numbers.php`) | 557.0 ms, 24,036 KiB | 260.1 ms (46.7%), 2,772 KiB (11.5%) | 151.1 ms (**27.1%**), 528 KiB (2.2%) |
-| `var_dump`, `print_r`, `var_export` (`printed-values.php`) | 673.7 ms, 24,012 KiB | 221.4 ms (32.9%), 3,224 KiB (13.4%) | 223.5 ms (**33.2%**), 520 KiB (2.2%) |
-| `sscanf` (`scanned-texts.php`) | 215.5 ms, 24,000 KiB | 118.2 ms (**54.8%**), 2,840 KiB (11.8%) | 81.5 ms (**37.8%**), 452 KiB (1.9%) |
-| `script-epic-20.php` with them | 1,352.7 ms, 24,244 KiB | 537.1 ms (39.7%), 3,304 KiB (13.6%) | 335.5 ms (24.8%), 640 KiB (2.6%) |
-| `script-overall.php` with them | 4,470.6 ms, 24,164 KiB | 1,946.6 ms (43.5%), 4,300 KiB (17.8%) | 1,100.5 ms (24.6%), 1,000 KiB (4.1%) |
+| `printf`, `sprintf`, `vprintf`, `vsprintf` (`formatted-texts.php`) | 547.2 ms, 24,076 KiB | 212.0 ms (38.7%), 2,900 KiB (12.0%) | 163.0 ms (**29.8%**), 420 KiB (1.7%) |
+| `number_format` (`grouped-numbers.php`) | 559.1 ms, 24,116 KiB | 239.0 ms (42.7%), 2,776 KiB (11.5%) | 147.5 ms (**26.4%**), 528 KiB (2.2%) |
+| `var_dump`, `print_r`, `var_export` (`printed-values.php`) | 651.6 ms, 24,056 KiB | 263.8 ms (40.5%), 3,356 KiB (14.0%) | 230.4 ms (**35.4%**), 520 KiB (2.2%) |
+| `sscanf` (`scanned-texts.php`) | 202.6 ms, 23,928 KiB | 117.3 ms (**57.9%**), 2,904 KiB (12.1%) | 80.5 ms (**39.7%**), 452 KiB (1.9%) |
+| `script-epic-20.php` with them | 1,291.4 ms, 24,316 KiB | 539.9 ms (41.8%), 3,368 KiB (13.9%) | 302.1 ms (23.4%), 636 KiB (2.6%) |
+| `script-overall.php` with them | 4,201.9 ms, 24,204 KiB | 2,126.8 ms (**50.6%**), 4,364 KiB (18.0%) | 1,026.4 ms (24.4%), 1,000 KiB (4.1%) |
 
-Five are over their goal (50% interpreted, 25% compiled). Before the shorter
-way for the usual calls (`quick_texts.rs`), `sscanf` took 98.6% and 87.6%,
-and `formatted-texts.php` 60.5% and 53.8%. In a compiled `sscanf` most of the
-time left is reading the string and making the array it gives.
+Six are over their goal (50% interpreted, 25% compiled). The machine was
+slower for nphp than earlier that day: `script-overall.php` took 43.5% and
+24.6% then. The build measured then, in turn with this one (11 rounds), now
+takes 49.2% and 24.3%, this one 52.2% and 26.0%, and the one before the last
+changes 52.4% and 25.0%. So this script is at its goals, not safely under
+them.
+
+Before the shorter way for the usual calls (`quick_texts.rs`), `sscanf` took
+98.6% and 87.6%, and `formatted-texts.php` 60.5% and 53.8%. In a compiled
+`sscanf` most of the time left is reading the string and making the array it
+gives.
 
 Scripts that don't use them, before and with them, 7 rounds:
 
