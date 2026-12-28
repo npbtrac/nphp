@@ -1696,7 +1696,21 @@ epic 15, story 8; the times are of epic 13's script, Script 3 then):
   of 32 bytes, with the comparison it runs as one with: many of Intel's
   processors decode such a jump again each time it runs. Script 1's loop
   came to lie like that when the runtime before it grew, and took 144 ms
-  in place of 124 ms, with the same instructions (epic 17, story 7).
+  in place of 124 ms, with the same instructions (epic 17, story 7). Not
+  in a loop of more than 4 KiB: the instructions that move the jumps cost
+  more there than they save;
+- the runtime of compiled programs is built with a profile of itself
+  (`crates/nphp/runtime_profile.profdata`, all pieces but `eval`'s), as
+  nphp is, and the parts of a function no measured run took stand apart
+  from it. The functions that one script's loop runs stand side by side
+  (`crates/nphp/hot_runtime_functions.txt`), so that they spread evenly
+  over the places the processor's caches have for code.
+  `crates/nphp/write_runtime_profile.py` writes both files again after a
+  change to the runtime a measured loop spends its time in;
+- in compiled code, the stack is aligned at the start of each block of
+  the script, so a call of the runtime is one instruction, not three; a
+  small constant takes one byte; and a value read right after it was
+  stored comes from the register it was in.
 
 What makes interpreter mode fast and small:
 - nphp is linked statically (`.cargo/config.toml`): no dynamic loader
@@ -1720,6 +1734,12 @@ What makes interpreter mode fast and small:
   by the jumps that saves (`llvm-args` in `.cargo/config.toml`; the
   runtime of compiled programs has the second only, in `build.rs`):
   interpreter mode takes about 5% less time for it (improvement 18.3);
+- a step of the loop of numbers holds its slots as the processor
+  addresses them (`StepSlot`, in `step_slots.rs`) and its jumps as the
+  bytes from itself, and the list of steps ends with one that leaves the
+  loop: so nothing is multiplied, added or checked between two steps. A
+  function with more than 32,766 variables runs in the interpreter's own
+  loop;
 - each instruction is made into a form that knows its operands' kinds
   before the script runs (a sum of two variables, `rand()` with
   constant bounds whose range is measured once), and a `for` loop's

@@ -1349,7 +1349,7 @@ fn link_steps(number_steps: Box<[NumberStep]>) -> Box<[NumberStep]> {
         linked_steps.push(NumberStep::LeaveLoop);
     }
     for step_index in 0..step_count {
-        let mut number_step = linked_steps[step_index].clone();
+        let mut number_step = linked_steps[step_index];
         for jump_index in find_jumps(&mut number_step).into_iter().flatten() {
             let place_index = if (*jump_index as usize) < step_count {
                 *jump_index as usize
