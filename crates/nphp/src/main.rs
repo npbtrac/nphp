@@ -76,7 +76,9 @@ mod script_server;
 mod text_formats;
 mod text_functions;
 mod text_maker;
+mod text_parts;
 mod text_scans;
+mod text_searches;
 mod type_functions;
 // Strings, floats and the other types come with the next stories.
 mod script_allocator;

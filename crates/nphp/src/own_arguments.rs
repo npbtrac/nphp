@@ -45,6 +45,7 @@ impl OwnFunction {
                 (2, true) => "exactly 2 arguments",
                 (3, true) => "exactly 3 arguments",
                 (2, false) => "at least 2 arguments",
+                (3, false) => "at least 3 arguments",
                 _ => "at least 1 argument",
             }
         } else if self.most_count != ANY_COUNT && given_count > u32::from(self.most_count) {
@@ -55,6 +56,7 @@ impl OwnFunction {
                 (3, true) => "exactly 3 arguments",
                 (2, false) => "at most 2 arguments",
                 (4, false) => "at most 4 arguments",
+                (5, false) => "at most 5 arguments",
                 _ => "at most 3 arguments",
             }
         } else {

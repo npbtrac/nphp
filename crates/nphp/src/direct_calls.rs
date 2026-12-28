@@ -23,7 +23,9 @@ use crate::number_functions::{
 use crate::quick_arrays::call_quick_array;
 use crate::random_source::RandomSource;
 #[cfg(not(nphp_runtime))]
-use crate::script_value::SplitValue;
+use crate::script_value::{SplitValue, TextValue};
+#[cfg(not(nphp_runtime))]
+use crate::text_parts::{gives_new_text, run_part_quickly};
 use crate::value_rules::float_power::{choose_bits, convert_whole};
 use crate::value_rules::*;
 
@@ -312,6 +314,12 @@ impl NumberRoutine {
         (target_slot, operand_items): (u16, &[PackedOperand; MOST_OPERANDS]),
     ) -> Option<NumberRoutine> {
         let given_operands = &operand_items[..(argument_count as usize).min(MOST_OPERANDS)];
+        if is_part_function(function_number) {
+            let reads_target = given_operands
+                .iter()
+                .any(|packed_operand| packed_operand.0 & !MOVED_MARK == target_slot);
+            return NumberRoutine::find_text_call(function_number, argument_count, reads_target);
+        }
         if gives_new_array(function_number)
             && !given_operands
                 .iter()
@@ -373,6 +381,90 @@ impl NumberRoutine {
             COLUMN_FUNCTION: 3,
             RANGE_FUNCTION: 2,
             RANGE_FUNCTION: 3,
+        }))
+    }
+
+    /// The routine of a function of `text_parts.rs` for that many values;
+    /// `None` when it has none.
+    #[cfg(not(nphp_runtime))]
+    fn find_text_call(
+        function_number: i64,
+        argument_count: u32,
+        reads_target: bool,
+    ) -> Option<NumberRoutine> {
+        macro_rules! pick_routine {
+            ($($function_name:ident: $count:literal,)*) => {
+                match (function_number, argument_count) {
+                    $(($function_name, $count) => {
+                        if const { gives_new_text($function_name) } && !reads_target {
+                            renew_text_directly::<{ $function_name }, $count> as CallRoutine
+                        } else {
+                            call_text_directly::<{ $function_name }, $count> as CallRoutine
+                        }
+                    })*
+                    _ => return None,
+                }
+            };
+        }
+        Some(NumberRoutine(pick_routine! {
+            TEXT_LENGTH_FUNCTION: 1,
+            NAMED_TEXT_LENGTH_FUNCTION: 1,
+            CUT_TEXT_FUNCTION: 2,
+            CUT_TEXT_FUNCTION: 3,
+            NAMED_CUT_TEXT_FUNCTION: 2,
+            NAMED_CUT_TEXT_FUNCTION: 3,
+            FIND_TEXT_FUNCTION: 2,
+            FIND_TEXT_FUNCTION: 3,
+            NAMED_FIND_TEXT_FUNCTION: 2,
+            NAMED_FIND_TEXT_FUNCTION: 3,
+            HOLDS_TEXT_FUNCTION: 2,
+            NAMED_HOLDS_TEXT_FUNCTION: 2,
+            STARTS_TEXT_FUNCTION: 2,
+            NAMED_STARTS_TEXT_FUNCTION: 2,
+            CUT_FOUND_FUNCTION: 2,
+            CUT_FOUND_FUNCTION: 3,
+            NAMED_CUT_FOUND_FUNCTION: 2,
+            NAMED_CUT_FOUND_FUNCTION: 3,
+            ENDS_TEXT_FUNCTION: 2,
+            FIND_ANY_CASE_FUNCTION: 2,
+            FIND_ANY_CASE_FUNCTION: 3,
+            FIND_LAST_FUNCTION: 2,
+            FIND_LAST_FUNCTION: 3,
+            FIND_LAST_ANY_CASE_FUNCTION: 2,
+            FIND_LAST_ANY_CASE_FUNCTION: 3,
+            CUT_FOUND_ALIAS_FUNCTION: 2,
+            CUT_FOUND_ALIAS_FUNCTION: 3,
+            CUT_ANY_CASE_FUNCTION: 2,
+            CUT_ANY_CASE_FUNCTION: 3,
+            CUT_LAST_FUNCTION: 2,
+            CUT_LAST_FUNCTION: 3,
+            COMPARE_TEXTS_FUNCTION: 2,
+            COMPARE_STARTS_FUNCTION: 3,
+            COMPARE_ANY_CASE_FUNCTION: 2,
+            COMPARE_STARTS_ANY_CASE_FUNCTION: 3,
+            COLLATE_FUNCTION: 2,
+            COMPARE_NATURALLY_FUNCTION: 2,
+            COMPARE_NATURALLY_ANY_CASE_FUNCTION: 2,
+            COMPARE_PART_FUNCTION: 3,
+            COUNT_FOUND_FUNCTION: 2,
+            COUNT_FOUND_FUNCTION: 3,
+            REPLACE_PART_FUNCTION: 3,
+            COUNT_START_IN_FUNCTION: 2,
+            COUNT_START_IN_FUNCTION: 3,
+            COUNT_START_OUT_FUNCTION: 2,
+            COUNT_START_OUT_FUNCTION: 3,
+            CUT_AT_ANY_FUNCTION: 2,
+            READ_TOKEN_FUNCTION: 1,
+            READ_TOKEN_FUNCTION: 2,
+            COUNT_WORDS_FUNCTION: 1,
+            COUNT_WORDS_FUNCTION: 2,
+            COUNT_WORDS_FUNCTION: 3,
+            COUNT_BYTES_FUNCTION: 1,
+            COUNT_BYTES_FUNCTION: 2,
+            READ_BYTE_FUNCTION: 1,
+            CREATE_BYTE_FUNCTION: 1,
+            COMPARE_VERSIONS_FUNCTION: 2,
+            COMPARE_VERSIONS_FUNCTION: 3,
         }))
     }
 
@@ -669,6 +761,101 @@ fn renew_array_directly<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
     // Nothing is there now.
     let Some(given_value) = given_value else {
         target_cell.write_unheld(spare_item);
+        return false;
+    };
+    target_cell.write_unheld(given_value);
+    release_moved_operands::<ARGUMENT_COUNT>(slot_cells, call_place);
+    true
+}
+
+/// What one function on strings gives for that many values; `make_text`
+/// makes its string.
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn give_text_value<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
+    slot_cells: &[ScriptValue],
+    constant_values: &[ScriptValue],
+    call_place: &NumberPlace,
+    make_text: impl FnOnce(&[u8]) -> Option<ScriptValue>,
+) -> Option<ScriptValue> {
+    run_part_quickly(
+        (FUNCTION_NUMBER, ARGUMENT_COUNT),
+        #[inline(always)]
+        |argument_index| {
+            match call_place.operand_items[argument_index as usize % MOST_OPERANDS]
+                .find_value(slot_cells, constant_values)
+            {
+                ScriptValue::TextString(text_value) => {
+                    ValueView::TextBytes(text_value.find_bytes())
+                }
+                ScriptValue::IntegerNumber(whole_number) => ValueView::IntegerNumber(*whole_number),
+                ScriptValue::NullValue => ValueView::NullValue,
+                ScriptValue::BooleanValue(boolean_value) => ValueView::BooleanValue(*boolean_value),
+                // The interpreter's loop makes a call with any other.
+                _ => ValueView::FloatNumber(0.0),
+            }
+        },
+        make_text,
+    )
+}
+
+/// The routine of one function on strings with that many values.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn call_text_directly<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    call_place: &NumberPlace,
+) -> bool {
+    let Some(given_value) = give_text_value::<FUNCTION_NUMBER, ARGUMENT_COUNT>(
+        slot_cells,
+        constant_values,
+        call_place,
+        |made_bytes| TextValue::copy_bytes(made_bytes).map(ScriptValue::TextString),
+    ) else {
+        return false;
+    };
+    release_moved_operands::<ARGUMENT_COUNT>(slot_cells, call_place);
+    let Some(target_cell) = slot_cells.get_mut(usize::from(call_place.target_slot)) else {
+        return false;
+    };
+    replace_value(target_cell, given_value);
+    true
+}
+
+/// The routine of one that gives a new string, where the target is none of
+/// its values: a string only the target has is made the new one.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn renew_text_directly<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    call_place: &NumberPlace,
+) -> bool {
+    let target_index = usize::from(call_place.target_slot);
+    let Some(target_cell) = slot_cells.get_mut(target_index) else {
+        return false;
+    };
+    let mut spare_value = core::mem::replace(target_cell, ScriptValue::NoValue);
+    let given_value = give_text_value::<FUNCTION_NUMBER, ARGUMENT_COUNT>(
+        slot_cells,
+        constant_values,
+        call_place,
+        |made_bytes| {
+            if let ScriptValue::TextString(spare_text) = &mut spare_value
+                && spare_text.replace_short(&[made_bytes], made_bytes.len())
+            {
+                return Some(spare_value.take_value());
+            }
+            TextValue::copy_bytes(made_bytes).map(ScriptValue::TextString)
+        },
+    );
+    let Some(target_cell) = slot_cells.get_mut(target_index) else {
+        return false;
+    };
+    // Nothing is there now.
+    let Some(given_value) = given_value else {
+        target_cell.write_unheld(spare_value);
         return false;
     };
     target_cell.write_unheld(given_value);

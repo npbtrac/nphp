@@ -36,6 +36,18 @@ pub(crate) fn call_quick_text<'value>(
     read_argument: impl Fn(u32) -> ValueView<'value>,
     make_text: impl FnOnce(&[u8]) -> Option<ItemValue>,
 ) -> Option<ItemValue> {
+    if is_part_function(text_call.function_number) {
+        // A compiled program tried its own entry of the function already
+        // (`runtime/texts_runtime.rs`).
+        #[cfg(nphp_runtime)]
+        return None;
+        #[cfg(not(nphp_runtime))]
+        return crate::text_parts::run_part_quickly(
+            (text_call.function_number, text_call.argument_count),
+            read_argument,
+            make_text,
+        );
+    }
     match (text_call.function_number, text_call.argument_count) {
         (FORMAT_TEXT_FUNCTION, 1..) => {
             format_quickly(text_call.argument_count, read_argument, make_text)

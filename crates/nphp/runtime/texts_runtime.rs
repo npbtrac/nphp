@@ -46,8 +46,13 @@ mod text_formats;
 mod text_functions;
 #[path = "../src/text_maker.rs"]
 mod text_maker;
+#[path = "../src/text_parts.rs"]
+#[allow(dead_code)]
+mod text_parts;
 #[path = "../src/text_scans.rs"]
 mod text_scans;
+#[path = "../src/text_searches.rs"]
+mod text_searches;
 #[path = "../src/quick_texts.rs"]
 mod quick_texts;
 #[path = "../src/value_printers.rs"]
@@ -121,12 +126,16 @@ mod text_cells;
 mod runtime_support;
 
 use array_items::{ItemValue, KeyBlock};
-use native_layout::{CALL_RULE_ADDRESS, STRICT_CALL_FACT};
+use native_layout::{
+    CALL_RULE_ADDRESS, CAST_PART_FACT, FAILED_CALL_TAG, LOOSE_PART_FACT, STRICT_CALL_FACT,
+};
 use number_cells::NumberPair;
 use own_arguments::OwnCall;
 use quick_texts::call_quick_text;
 use text_cells::{call_text_cells, give_item};
+use text_parts::run_part_quickly;
 use value_cells::{ValueCell, view_cell};
+use value_rules::ValueView;
 use value_types::CallRule;
 
 /// A function that prints or formats, by its number, with the addresses of
@@ -183,4 +192,180 @@ pub unsafe extern "C" fn nphp_call_text_list(
     call_text_cells(text_call, &|argument_index| unsafe {
         view_cell(argument_cells.add(argument_index as usize))
     })
+}
+
+/// An entry of its own for each function of `text_parts.rs`: most calls are
+/// done here, with nothing to tell the functions apart.
+macro_rules! create_part_entries {
+    ($(extern "C" fn $entry_name:ident($function_number:ident);)*) => {
+        $(
+            /// As [`nphp_call_text`], of one function.
+            ///
+            /// # Safety
+            /// As [`nphp_call_text`]'s.
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn $entry_name(
+                first_cell: *const ValueCell,
+                second_cell: *const ValueCell,
+                third_cell: *const ValueCell,
+                fourth_cell: *const ValueCell,
+                function_number: i64,
+                call_facts: u64,
+            ) -> NumberPair {
+                let argument_cells = [first_cell, second_cell, third_cell, fourth_cell];
+                let given_item = run_part_quickly(
+                    (value_rules::$function_number, call_facts as u8 as u32),
+                    // Safety: a function reads only the values it got.
+                    |argument_index| unsafe {
+                        view_cell(argument_cells[argument_index as usize % 4])
+                    },
+                    #[inline(always)]
+                    |made_bytes| KeyBlock::copy_bytes(made_bytes).map(ItemValue::create_text),
+                );
+                match given_item {
+                    Some(given_item) => give_item(given_item),
+                    // Safety: as this function's contract.
+                    None => unsafe {
+                        nphp_call_text(
+                            first_cell,
+                            second_cell,
+                            third_cell,
+                            fourth_cell,
+                            function_number,
+                            call_facts,
+                        )
+                    },
+                }
+            }
+        )*
+    };
+}
+
+/// What becomes of a string cut out of another when nothing but a cast or a
+/// comparison reads it, a whole number: 1 or 0 for whether it is the same.
+/// `None` when only the string itself will do.
+#[inline(always)]
+fn use_part(
+    given_view: ValueView<'_>,
+    call_facts: u64,
+    other_cell: *const ValueCell,
+) -> Option<ItemValue> {
+    let ValueView::TextBytes(part_bytes) = given_view else {
+        // Nothing was found.
+        if call_facts & CAST_PART_FACT != 0 {
+            return Some(ItemValue::create_integer(0));
+        }
+        // Safety: the code gives a cell with a value or none in it.
+        return match unsafe { view_cell(other_cell) } {
+            ValueView::TextBytes(_) if call_facts & LOOSE_PART_FACT == 0 => {
+                Some(ItemValue::create_integer(0))
+            }
+            _ => None,
+        };
+    };
+    if call_facts & CAST_PART_FACT != 0 {
+        return value_rules::read_first_digits(part_bytes).map(ItemValue::create_integer);
+    }
+    // Safety: as above.
+    match unsafe { view_cell(other_cell) } {
+        ValueView::TextBytes(other_bytes) => Some(ItemValue::create_integer(i64::from(
+            part_bytes.len() == other_bytes.len()
+                && text_searches::find_difference::<false>(part_bytes, other_bytes).is_none(),
+        ))),
+        _ => None,
+    }
+}
+
+/// The entries of the functions that cut a string whose part is only cast
+/// or compared ([`use_part`]).
+macro_rules! create_used_entries {
+    ($(extern "C" fn $entry_name:ident($function_number:ident);)*) => {
+        $(
+            /// The value of the cast or the comparison; `FAILED_CALL_TAG`
+            /// when nothing was done.
+            ///
+            /// # Safety
+            /// The first `call_facts & 0xFF` addresses are of cells with
+            /// values; `other_cell` is a cell's, except for a cast.
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn $entry_name(
+                first_cell: *const ValueCell,
+                second_cell: *const ValueCell,
+                third_cell: *const ValueCell,
+                other_cell: *const ValueCell,
+                call_facts: u64,
+            ) -> NumberPair {
+                let argument_cells = [first_cell, second_cell, third_cell];
+                let mut has_text = false;
+                let given_item = run_part_quickly(
+                    (value_rules::$function_number, call_facts as u8 as u32),
+                    // Safety: a function reads only the values it got.
+                    |argument_index| unsafe {
+                        view_cell(argument_cells[argument_index as usize % 3])
+                    },
+                    #[inline(always)]
+                    |made_bytes| {
+                        has_text = true;
+                        use_part(ValueView::TextBytes(made_bytes), call_facts, other_cell)
+                    },
+                );
+                let used_item = match given_item {
+                    Some(given_item) if has_text => Some(given_item),
+                    Some(given_item) => use_part(given_item.view_value(), call_facts, other_cell),
+                    None => None,
+                };
+                match used_item {
+                    Some(used_item) => give_item(used_item),
+                    None => NumberPair {
+                        first_number: 0,
+                        second_number: u64::from(FAILED_CALL_TAG),
+                    },
+                }
+            }
+        )*
+    };
+}
+
+create_used_entries! {
+    extern "C" fn nphp_use_cut_text(CUT_TEXT_FUNCTION);
+    extern "C" fn nphp_use_cut_found(CUT_FOUND_FUNCTION);
+    extern "C" fn nphp_use_cut_any_case(CUT_ANY_CASE_FUNCTION);
+    extern "C" fn nphp_use_cut_last(CUT_LAST_FUNCTION);
+    extern "C" fn nphp_use_cut_at_any(CUT_AT_ANY_FUNCTION);
+}
+
+
+create_part_entries! {
+    extern "C" fn nphp_text_length_part(TEXT_LENGTH_FUNCTION);
+    extern "C" fn nphp_cut_text_part(CUT_TEXT_FUNCTION);
+    extern "C" fn nphp_find_text_part(FIND_TEXT_FUNCTION);
+    extern "C" fn nphp_holds_text_part(HOLDS_TEXT_FUNCTION);
+    extern "C" fn nphp_starts_text_part(STARTS_TEXT_FUNCTION);
+    extern "C" fn nphp_cut_found_part(CUT_FOUND_FUNCTION);
+    extern "C" fn nphp_ends_text_part(ENDS_TEXT_FUNCTION);
+    extern "C" fn nphp_find_any_case_part(FIND_ANY_CASE_FUNCTION);
+    extern "C" fn nphp_find_last_part(FIND_LAST_FUNCTION);
+    extern "C" fn nphp_find_last_any_case_part(FIND_LAST_ANY_CASE_FUNCTION);
+    extern "C" fn nphp_cut_found_alias_part(CUT_FOUND_ALIAS_FUNCTION);
+    extern "C" fn nphp_cut_any_case_part(CUT_ANY_CASE_FUNCTION);
+    extern "C" fn nphp_cut_last_part(CUT_LAST_FUNCTION);
+    extern "C" fn nphp_compare_texts_part(COMPARE_TEXTS_FUNCTION);
+    extern "C" fn nphp_compare_starts_part(COMPARE_STARTS_FUNCTION);
+    extern "C" fn nphp_compare_any_case_part(COMPARE_ANY_CASE_FUNCTION);
+    extern "C" fn nphp_compare_starts_any_case_part(COMPARE_STARTS_ANY_CASE_FUNCTION);
+    extern "C" fn nphp_collate_part(COLLATE_FUNCTION);
+    extern "C" fn nphp_compare_naturally_part(COMPARE_NATURALLY_FUNCTION);
+    extern "C" fn nphp_compare_naturally_any_case_part(COMPARE_NATURALLY_ANY_CASE_FUNCTION);
+    extern "C" fn nphp_compare_part_part(COMPARE_PART_FUNCTION);
+    extern "C" fn nphp_count_found_part(COUNT_FOUND_FUNCTION);
+    extern "C" fn nphp_replace_part_part(REPLACE_PART_FUNCTION);
+    extern "C" fn nphp_count_start_in_part(COUNT_START_IN_FUNCTION);
+    extern "C" fn nphp_count_start_out_part(COUNT_START_OUT_FUNCTION);
+    extern "C" fn nphp_cut_at_any_part(CUT_AT_ANY_FUNCTION);
+    extern "C" fn nphp_read_token_part(READ_TOKEN_FUNCTION);
+    extern "C" fn nphp_count_words_part(COUNT_WORDS_FUNCTION);
+    extern "C" fn nphp_count_bytes_part(COUNT_BYTES_FUNCTION);
+    extern "C" fn nphp_read_byte_part(READ_BYTE_FUNCTION);
+    extern "C" fn nphp_create_byte_part(CREATE_BYTE_FUNCTION);
+    extern "C" fn nphp_compare_versions_part(COMPARE_VERSIONS_FUNCTION);
 }

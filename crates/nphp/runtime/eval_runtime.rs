@@ -95,12 +95,19 @@ mod text_formats;
 mod text_functions;
 #[path = "../src/text_maker.rs"]
 mod text_maker;
+#[path = "../src/text_parts.rs"]
+#[allow(dead_code)]
+mod text_parts;
 #[path = "../src/text_scans.rs"]
 mod text_scans;
+#[path = "../src/text_searches.rs"]
+mod text_searches;
 #[path = "../src/value_printers.rs"]
 mod value_printers;
 #[path = "text_cells.rs"]
 mod text_cells;
+#[path = "late_code.rs"]
+mod late_code;
 #[path = "../src/script_interpreter.rs"]
 #[allow(dead_code)]
 mod script_interpreter;

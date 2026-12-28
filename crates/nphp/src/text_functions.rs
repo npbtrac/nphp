@@ -1,5 +1,6 @@
 //! PHP's functions that print a value or make a string from a format
-//! (epic 20, story 2), written once for both modes: interpreter mode calls
+//! (epic 20, story 2), and the way to those that look at a string
+//! (`text_parts.rs`, story 3), written once for both modes: interpreter mode calls
 //! them from `script_interpreter.rs`, compiled programs carry them in a
 //! piece of the runtime of their own (`runtime/texts_runtime.rs`), and only
 //! when the script can call one.
@@ -9,11 +10,14 @@
 //! after its warnings, as in PHP: nothing is printed before a value that
 //! can warn was converted.
 
-use crate::array_items::ItemValue;
+use crate::array_items::{ItemValue, KeyBlock};
 use crate::own_arguments::{ANY_COUNT, ArgumentReader, OwnCall, OwnFunction};
 use crate::php_messages::{NoticeList, TextNotice, ValueNotice};
 use crate::text_formats::{FormatValues, format_number, format_values, list_whole_values};
 use crate::text_maker::TextMaker;
+use crate::text_parts::{
+    MOST_PARTS, PartKind, convert_arguments, find_part_function, replace_parts, run_part,
+};
 use crate::text_scans::scan_text;
 use crate::value_printers::{PrintForm, print_value};
 use crate::value_rules::*;
@@ -86,6 +90,9 @@ pub(crate) fn call_text_function<'value>(
         read_argument,
         notice_list: &notice_list,
     };
+    if is_part_function(text_call.function_number) {
+        return call_part(text_call.function_number, &argument_reader, call_outlet);
+    }
     let given_item = match text_call.function_number {
         DUMP_VALUE_FUNCTION => {
             return dump_values(&argument_reader, call_outlet);
@@ -113,9 +120,48 @@ pub(crate) fn call_text_function<'value>(
     Ok(given_item)
 }
 
+/// A function of `text_parts.rs`.
+#[inline(never)]
+fn call_part<'value>(
+    function_number: i64,
+    argument_reader: &ArgumentReader<'_, impl Fn(u32) -> ValueView<'value>>,
+    call_outlet: &mut dyn CallOutlet,
+) -> GivenItem {
+    let part_function = find_part_function(function_number);
+    let notice_list = argument_reader.notice_list;
+    let mut give_notices = |notice_list: &NoticeList| call_outlet.give_notices(notice_list);
+    let mut value_buffers = [ValueBuffer::default(); MOST_PARTS];
+    let part_views = convert_arguments(
+        part_function.part_kinds,
+        argument_reader,
+        &mut value_buffers,
+        &mut give_notices,
+    )?;
+    let has_array = part_views
+        .iter()
+        .any(|part_view| matches!(part_view, ValueView::ArrayItems(_)));
+    let given_item = if has_array {
+        replace_parts(&part_views, notice_list, &mut give_notices)
+    } else {
+        run_part(
+            function_number,
+            &part_views,
+            notice_list,
+            &mut |made_bytes| KeyBlock::copy_bytes(made_bytes).map(ItemValue::create_text),
+        )
+    };
+    if notice_list.has_notices() {
+        give_notices(notice_list);
+    }
+    given_item
+}
+
 /// Whether a function that prints or formats takes `argument_count`
-/// values; `false` for any other function.
+/// values; `false` for any other function. (It reads and compiles code, so in the
+/// piece for `eval` it is no late code.)
 #[allow(dead_code)]
+#[cfg_attr(nphp_shares_writers, unsafe(link_section = ".text.takes_text_count"))]
+#[inline(never)]
 pub(crate) fn takes_text_count(function_number: i64, argument_count: u32) -> bool {
     is_text_function(function_number)
         // With variables, that call is another one.
@@ -181,6 +227,23 @@ pub(crate) fn convert_shown_text<'text>(
         return None;
     }
     let notice_list = NoticeList::default();
+    if is_part_function(function_number) {
+        // An instruction of PHP's has them as they were given.
+        if is_named_part(function_number) {
+            return None;
+        }
+        return match find_part_function(function_number)
+            .part_kinds
+            .get(argument_index as usize)?
+        {
+            PartKind::MaybeText if value_view == ValueView::NullValue => None,
+            PartKind::PlainText | PartKind::MaybeText | PartKind::TextList => match value_view {
+                ValueView::ArrayItems(_) | ValueView::ClosureItem(_) => None,
+                _ => show_as_text(value_view, value_buffer, &notice_list),
+            },
+            _ => None,
+        };
+    }
     match (function_number, argument_index) {
         (FORMAT_NUMBER_FUNCTION, 0) => match value_view {
             ValueView::TextBytes(text_bytes) => {
@@ -205,19 +268,34 @@ pub(crate) fn convert_shown_text<'text>(
             | FORMAT_LIST_FUNCTION,
             0,
         )
-        | (SCAN_TEXT_FUNCTION | SCAN_VARIABLES_FUNCTION, 0 | 1) => match value_view {
-            ValueView::TextBytes(_) => None,
-            _ => Some(ValueView::TextBytes(format_value(
-                value_view,
-                value_buffer,
-                &notice_list,
-            ))),
-        },
+        | (SCAN_TEXT_FUNCTION | SCAN_VARIABLES_FUNCTION, 0 | 1) => {
+            show_as_text(value_view, value_buffer, &notice_list)
+        }
         _ => None,
     }
 }
 
+/// A value as a string, unless it is one.
+fn show_as_text<'text>(
+    value_view: ValueView<'text>,
+    value_buffer: &'text mut ValueBuffer,
+    notice_list: &NoticeList,
+) -> Option<ValueView<'text>> {
+    match value_view {
+        ValueView::TextBytes(_) => None,
+        _ => Some(ValueView::TextBytes(format_value(
+            value_view,
+            value_buffer,
+            notice_list,
+        ))),
+    }
+}
+
+#[inline(always)]
 fn find_function_item(function_number: i64) -> &'static OwnFunction {
+    if is_part_function(function_number) {
+        return &find_part_function(function_number).own_function;
+    }
     &TEXT_FUNCTION_ITEMS[(FIRST_TEXT_FUNCTION - function_number) as usize]
 }
 

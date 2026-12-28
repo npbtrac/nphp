@@ -1,7 +1,7 @@
 <?php
 // Everything epic 20 built so far, in a loop of 1,000,000 turns: the
-// functions on types (story 1), that print or format (story 2) and on
-// numbers (story 6). Every value comes from rand(), so no turn can use
+// functions on types (story 1), that print or format (story 2), that look
+// at a string (story 3) and on numbers (story 6). Every value comes from rand(), so no turn can use
 // what another worked out. Totals that must be the same are counted in
 // two ways and printed in pairs.
 $seed_total = 0;
@@ -20,6 +20,8 @@ $type_total = 0;
 $type_check = 0;
 $format_total = 0;
 $format_check = 0;
+$text_total = 0;
+$text_check = 0;
 $turn_count = 0;
 for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $turn_count++;
@@ -88,6 +90,17 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $label_text = 'item' . $power_number;
     if (sprintf('%s: %d', $label_text, $base_number) === "$label_text: $base_number") { $format_total++; }
     $format_check++;
+
+    // The same string measured, searched and cut.
+    $label_length = strlen($label_text);
+    $text_total += $label_length - 4;
+    $text_check += $power_number > 99 ? 3 : ($power_number > 9 ? 2 : 1);
+    $text_total += (int) substr($label_text, 4);
+    $text_check += $power_number;
+    $text_total += strpos($label_text, "$power_number") + strpos($label_text, 'm');
+    $text_check += 7;
+    if (str_contains($label_text, '9')) { $text_total++; }
+    $text_check += $power_number % 10 === 9 || $power_number > 89 && $power_number < 100;
 }
 
 // A row of numbers made twice from one seed, which rand() gives: the
@@ -108,5 +121,6 @@ echo $extreme_total, ' ', $extreme_check, "\n";
 echo $float_total, ' ', $float_check, "\n";
 echo $base_total, ' ', $base_check, "\n";
 echo $seed_total, ' ', $seed_check, "\n";
-echo number_format($format_total), ' ', number_format($format_check), "\n";
+echo number_format($format_total, 0, '', ''), ' ', $format_check, "\n";
+echo $text_total, ' ', $text_check, "\n";
 echo $turn_count, ' ', $turn_index, "\n";

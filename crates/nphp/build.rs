@@ -307,6 +307,20 @@ fn watch_source_files(source_list_path: &Path, output_folder: &Path) {
     }
 }
 
+/// The parts of the names of the functions that only PHP's functions on
+/// strings take: late code of the piece for `eval` ([`create_late_section`]).
+const LATE_NAMES: [&str; 9] = [
+    "14text_functions",
+    "12text_formats",
+    "10text_scans",
+    "14value_printers",
+    "10text_maker",
+    "10text_cells",
+    "10text_parts",
+    "13text_searches",
+    "15give_text_value",
+];
+
 /// The modules and functions of the piece for `eval` that read and compile
 /// code, as the names in the compiled code have them.
 const READING_NAMES: [&str; 24] = [
@@ -479,6 +493,13 @@ fn create_linker_script(
             )
         }
     };
+    let (late_section, late_rule) = match piece_name {
+        "eval_runtime" => (
+            create_late_section(),
+            "NOCROSSREFS_TO(.late_text .used_text .reading_text .shared_text .rare_text .text)\n",
+        ),
+        _ => (String::new(), ""),
+    };
     // The piece for `eval` has many functions, whose ends would leave
     // 9 KiB empty among those an included file takes.
     let function_unit = if piece_name == "eval_runtime" { 32 } else { 64 };
@@ -487,16 +508,35 @@ fn create_linker_script(
 SECTIONS {{
   . = {piece_address:#x};
   .rodata : {{ {value_tables}*(.rodata .rodata.*) *(.far_rodata .far_rodata.*) *(.data.rel.ro .data.rel.ro.*) *(.got) *(.got.plt) }}
-  {VALUES_END_NAME} = .;
+{late_section}  {VALUES_END_NAME} = .;
   . = ALIGN(4096);
   {CODE_START_NAME} = .;
   .used_text : SUBALIGN({function_unit}) {{ {used_sections}}}
   .reading_text : SUBALIGN(1) {{ {reading_sections}}}
   .shared_text : SUBALIGN(1) {{ *(.text.OUTLINED_FUNCTION_*) }}
   .rare_text ALIGN(64) : SUBALIGN(1) {{ {new_sections}{rare_sections}}}
+  .gate_text : {{ *(.gate_text) }}
   .text : {{ *(.text .text.*) }}
   /DISCARD/ : {{ *(.data .data.*) *(.bss .bss.*) *(COMMON) *(.eh_frame*) *(.gcc_except_table*) *(.comment) *(.note*) *(.debug*) }}
 }}
+{late_rule}"
+    )
+}
+
+/// The part of the linker script of the piece for `eval` that puts the code
+/// of [`LATE_NAMES`] at the end of its constant data, which a program can't
+/// run until `runtime/late_code.rs` opens it. A call of it from code that
+/// doesn't is an error of the linker.
+fn create_late_section() -> String {
+    let late_sections: String = LATE_NAMES
+        .iter()
+        .map(|module_name| format!("*(.text.*{module_name}* .text.unlikely.*{module_name}*) "))
+        .collect();
+    format!(
+        "  nphp_late_start = . & ~4095;
+  .late_text : SUBALIGN(1) {{ {late_sections}}}
+  . = ALIGN(4096);
+  nphp_late_end = .;
 "
     )
 }
