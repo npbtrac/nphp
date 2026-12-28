@@ -20,7 +20,8 @@
 use crate::extension_registry::find_entry;
 use crate::native_compiler::list_read_slots;
 use crate::script_bytecode::{
-    BytecodeProgram, CodeInstruction, ValueOperand, find_array_types, find_jump_target,
+    BytecodeProgram, CodeInstruction, NO_RESULT_SLOT, ValueOperand, find_array_types,
+    find_jump_target,
 };
 use crate::script_program::ScriptConstant;
 use crate::value_rules::{
@@ -1245,6 +1246,9 @@ fn find_target_slot(code_instruction: CodeInstruction) -> Option<u32> {
         | CodeInstruction::SilenceStart {
             saved_slot: target_slot,
         } => Some(target_slot),
+        CodeInstruction::ChangeArray { target_slot, .. } => {
+            (target_slot != NO_RESULT_SLOT).then_some(target_slot)
+        }
         CodeInstruction::UnsetSlot { variable_slot, .. }
         | CodeInstruction::StepSlot { variable_slot, .. } => Some(variable_slot),
         _ => None,

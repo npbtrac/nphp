@@ -16,7 +16,7 @@
 //! runs the function.
 
 use crate::array_blocks::{ArrayKey, ArrayValue};
-use crate::array_functions::takes_count;
+use crate::array_functions::{MOST_LOOKED_COUNT, takes_count};
 use crate::array_items::ItemValue;
 use crate::array_paths::{PathAction, cast_to_array};
 use crate::extension_registry::FunctionIndex;
@@ -48,9 +48,9 @@ use crate::value_rules::{
     TextNumber, UNSET_KEY_FUNCTION, UNSET_SEARCH_FUNCTION, USER_CALL_FUNCTION, ValueBuffer,
     ValueView, cast_value, check_own_count, combine_text_bytes, compare_values, compute_arithmetic,
     find_array_key, find_given_name, find_named_number, find_own_default, find_own_name,
-    find_own_place, format_value, is_array_function, is_integer_range, is_listed_name,
-    is_number_function, is_text_operation, measure_text_operation, parse_numeric_text,
-    reads_values_late, test_condition,
+    find_own_place, format_value, is_array_function, is_changing_function, is_integer_range,
+    is_listed_name, is_number_function, is_text_operation, measure_text_operation,
+    parse_numeric_text, reads_values_late, test_condition,
 };
 #[cfg(not(nphp_runtime))]
 use crate::value_rules::{
@@ -164,11 +164,14 @@ fn is_written_condition(script_expression: &ScriptExpression) -> bool {
 pub const JOINED_PART_COUNT: usize = 8;
 
 /// The most values [`CodeInstruction::CallExtension`] gives.
-pub const SHORT_ARGUMENT_COUNT: usize = 4;
+pub const SHORT_ARGUMENT_COUNT: usize = MOST_LOOKED_COUNT as usize;
 
 /// In [`CodeInstruction::CallExtension`]: the call's file has
 /// `declare(strict_types=1)`.
 pub const STRICT_CALL_BIT: u8 = 1 << 7;
+
+/// In [`CodeInstruction::ChangeArray`]: the values are those of an array.
+pub const SPREAD_CHANGE_BIT: u8 = 1;
 
 /// The values of a call that looks at them where they are
 /// ([`CodeInstruction::CallExtension`], [`CodeInstruction::CallArray`]).
@@ -668,9 +671,26 @@ pub enum CodeInstruction {
         pointer_use: PointerUse,
         is_moved: bool,
     },
-    /// `next(<value>)` of a value that is no variable: PHP's error.
+    /// `next(<value>)` or `array_push(<value>, ...)` of a value that is no
+    /// variable: PHP's error, for the function of this number.
     RefuseReference {
-        pointer_use: PointerUse,
+        function_number: i32,
+    },
+    /// `target = array_push(changed, ...)` and the others that change the
+    /// array of a variable (`array_builders.rs`), whose slot, or a
+    /// reference to it, is `changed_slot`; it may have no value. The
+    /// values after it are in slots of their own, from `argument_slot` on,
+    /// and are gone after the call; or in one array there
+    /// ([`SPREAD_CHANGE_BIT`]). `target_slot` may be [`NO_RESULT_SLOT`].
+    ChangeArray {
+        target_slot: u32,
+        changed_slot: u32,
+        argument_slot: u32,
+        argument_count: u32,
+        /// How far its number is below [`FIRST_ARRAY_FUNCTION`].
+        function_place: u8,
+        /// [`STRICT_CALL_BIT`] and [`SPREAD_CHANGE_BIT`].
+        call_bits: u8,
     },
     /// `name(<value>)` of a value that is no variable, for a parameter
     /// `&$name`: PHP's error.
@@ -1174,6 +1194,7 @@ impl CodeInstruction {
             | CodeInstruction::JoinParts { target_slot, .. }
             | CodeInstruction::CallExtension { target_slot, .. }
             | CodeInstruction::CallArray { target_slot, .. }
+            | CodeInstruction::ChangeArray { target_slot, .. }
             | CodeInstruction::CallExtensionSlots { target_slot, .. }
             | CodeInstruction::JoinValues { target_slot, .. }
             | CodeInstruction::CompareValues { target_slot, .. }
@@ -2153,6 +2174,92 @@ fn find_own_number(name_value: &ScriptExpression) -> Option<i64> {
         return None;
     };
     find_named_own(name_bytes)
+}
+
+/// Where the array a function changes is.
+#[derive(Clone, Copy)]
+enum ChangedPlace {
+    /// A variable's slot; the reference there is seen through.
+    OwnSlot(u32),
+    /// A temporary value: an element's reference, or what a call gave.
+    HeldSlot(u32),
+    /// A variable of this name, whose value is taken out of it for the
+    /// call and given back.
+    NamedVariable(ValueOperand),
+}
+
+/// Which value each parameter of nphp's own function has in a call with
+/// names, by its place among the call's, and PHP's own for those left out
+/// before one that is given; `None` for a call PHP stops.
+#[allow(clippy::type_complexity)]
+fn place_named_values(
+    function_number: i64,
+    argument_items: &[ScriptExpression],
+    name_items: &[ArgumentName],
+) -> Option<(Vec<Option<usize>>, Vec<(usize, ScriptExpression)>)> {
+    if has_spread(argument_items) {
+        return None;
+    }
+    let positional_count = argument_items.len() - name_items.len();
+    let mut place_items: Vec<Option<usize>> = (0..positional_count).map(Some).collect();
+    for (name_index, argument_name) in name_items.iter().enumerate() {
+        let ParameterPlace::KnownParameter(parameter_index) =
+            find_own_place(function_number, argument_name.argument_name.as_bytes())?
+        else {
+            return None;
+        };
+        let parameter_index = parameter_index as usize;
+        if place_items.len() <= parameter_index {
+            place_items.resize(parameter_index + 1, None);
+        }
+        if place_items[parameter_index].is_some() {
+            return None;
+        }
+        place_items[parameter_index] = Some(positional_count + name_index);
+    }
+    let mut default_items = Vec::new();
+    for (parameter_index, value_place) in place_items.iter().enumerate() {
+        if value_place.is_some() {
+            continue;
+        }
+        let default_constant = match find_own_default(function_number, parameter_index as u32) {
+            Ok(ValueView::NullValue) => ScriptConstant::NullValue,
+            Ok(ValueView::BooleanValue(boolean_value)) => {
+                ScriptConstant::BooleanValue(boolean_value)
+            }
+            Ok(ValueView::IntegerNumber(integer_value)) => {
+                ScriptConstant::IntegerNumber(integer_value)
+            }
+            Ok(ValueView::TextBytes(text_bytes)) => ScriptConstant::TextBytes(text_bytes.to_vec()),
+            _ => return None,
+        };
+        default_items.push((
+            parameter_index,
+            ScriptExpression::ConstantValue(default_constant),
+        ));
+    }
+    check_own_count(function_number, place_items.len() as u32).ok()?;
+    Some((place_items, default_items))
+}
+
+/// The function of a call that changes the array of its first value, when
+/// that is written there: neither is one of `...$values`.
+fn find_array_change(script_expression: &ScriptExpression) -> Option<i64> {
+    let ScriptExpression::CallByName {
+        name_value,
+        argument_items,
+        find_kind: FindKind::VariableCall,
+        is_named: true,
+        ..
+    } = script_expression
+    else {
+        return None;
+    };
+    let first_value = argument_items.first()?;
+    find_own_number(name_value).filter(|&function_number| {
+        is_changing_function(function_number)
+            && !matches!(first_value, ScriptExpression::SpreadValue { .. })
+    })
 }
 
 /// The number of nphp's own function a call by name can call, by its name.
@@ -4534,6 +4641,7 @@ pub(crate) fn list_read_slots(
             Some(container_slot),
             read_slot(stored_operand.find_operand()),
         ),
+        CodeInstruction::ChangeArray { changed_slot, .. } => (Some(changed_slot), None),
         CodeInstruction::WriteOffset {
             container_slot,
             key_operand,
@@ -7688,6 +7796,16 @@ impl BlockCompiler {
             | CodeInstruction::ListGlobals { target_slot } => {
                 known_slot(target_slot, TypeSet::ARRAY_TYPE)
             }
+            // What was no array stopped the script; a reference stays one.
+            CodeInstruction::ChangeArray {
+                target_slot,
+                changed_slot,
+                ..
+            } => {
+                second_write = (target_slot != NO_RESULT_SLOT)
+                    .then_some((target_slot, TypeSet::MIXED_TYPE));
+                known_slot(changed_slot, self.known_types.find_slot_types(changed_slot))
+            }
             CodeInstruction::ReadGlobal { target_slot, .. }
             | CodeInstruction::ReadShared { target_slot, .. } => unknown_slot(target_slot),
             // No step but these reads a variable used with `&`.
@@ -8711,6 +8829,15 @@ impl BlockCompiler {
         {
             return;
         }
+        if let Some(function_number) = own_number.filter(|&number| is_changing_function(number))
+            && self.compile_named_change(
+                function_number,
+                (argument_items, name_items),
+                (line_number, target_slot),
+            )
+        {
+            return;
+        }
         let callee_slot = self.compile_callee(
             name_value,
             FindKind::VariableCall,
@@ -8885,57 +9012,11 @@ impl BlockCompiler {
         (argument_items, name_items): (&[ScriptExpression], &[ArgumentName]),
         (line_number, target_slot): (u32, u32),
     ) -> bool {
-        let function_number = scope_use.find_function();
-        let positional_count = argument_items.len() - name_items.len();
-        if argument_items
-            .iter()
-            .any(|argument_value| matches!(argument_value, ScriptExpression::SpreadValue { .. }))
-        {
+        let Some((place_items, default_items)) =
+            place_named_values(scope_use.find_function(), argument_items, name_items)
+        else {
             return false;
-        }
-        // Which value each parameter has: its place among the call's.
-        let mut place_items: Vec<Option<usize>> = (0..positional_count).map(Some).collect();
-        for (name_index, argument_name) in name_items.iter().enumerate() {
-            let Some(ParameterPlace::KnownParameter(parameter_index)) =
-                find_own_place(function_number, argument_name.argument_name.as_bytes())
-            else {
-                return false;
-            };
-            let parameter_index = parameter_index as usize;
-            if place_items.len() <= parameter_index {
-                place_items.resize(parameter_index + 1, None);
-            }
-            if place_items[parameter_index].is_some() {
-                return false;
-            }
-            place_items[parameter_index] = Some(positional_count + name_index);
-        }
-        let mut default_items = Vec::new();
-        for (parameter_index, value_place) in place_items.iter().enumerate() {
-            if value_place.is_some() {
-                continue;
-            }
-            let default_constant = match find_own_default(function_number, parameter_index as u32) {
-                Ok(ValueView::NullValue) => ScriptConstant::NullValue,
-                Ok(ValueView::BooleanValue(boolean_value)) => {
-                    ScriptConstant::BooleanValue(boolean_value)
-                }
-                Ok(ValueView::IntegerNumber(integer_value)) => {
-                    ScriptConstant::IntegerNumber(integer_value)
-                }
-                Ok(ValueView::TextBytes(text_bytes)) => {
-                    ScriptConstant::TextBytes(text_bytes.to_vec())
-                }
-                _ => return false,
-            };
-            default_items.push((
-                parameter_index,
-                ScriptExpression::ConstantValue(default_constant),
-            ));
-        }
-        if check_own_count(function_number, place_items.len() as u32).is_err() {
-            return false;
-        }
+        };
         let argument_slot = self.slot_count;
         for _ in &place_items {
             self.allocate_temporary();
@@ -8963,6 +9044,57 @@ impl BlockCompiler {
         for parameter_index in 0..place_items.len() as u32 {
             self.release_temporary(argument_slot + parameter_index);
         }
+        true
+    }
+
+    /// `array_splice(offset: 1, array: $list)`: as
+    /// [`Self::compile_named_scope`], of a function that changes the array
+    /// of a variable.
+    fn compile_named_change(
+        &mut self,
+        function_number: i64,
+        (argument_items, name_items): (&[ScriptExpression], &[ArgumentName]),
+        (line_number, target_slot): (u32, u32),
+    ) -> bool {
+        let Some((place_items, default_items)) =
+            place_named_values(function_number, argument_items, name_items)
+        else {
+            return false;
+        };
+        let argument_slot = self.slot_count;
+        for _ in 1..place_items.len() {
+            self.allocate_temporary();
+        }
+        let find_value_slot = |parameter_index: usize| argument_slot + parameter_index as u32 - 1;
+        let mut found_change = None;
+        for (argument_index, argument_value) in argument_items.iter().enumerate() {
+            let parameter_index = place_items
+                .iter()
+                .position(|value_place| *value_place == Some(argument_index))
+                .expect("each value has its parameter");
+            if parameter_index > 0 {
+                self.compile_into(argument_value, find_value_slot(parameter_index));
+                continue;
+            }
+            found_change = self.find_changed_place(argument_value, function_number, line_number);
+            if found_change.is_none() {
+                return true;
+            }
+        }
+        for (parameter_index, default_value) in &default_items {
+            self.compile_into(default_value, find_value_slot(*parameter_index));
+        }
+        let call_bits = if self.is_strict_file() {
+            STRICT_CALL_BIT
+        } else {
+            0
+        };
+        self.emit_array_change(
+            (function_number, call_bits),
+            found_change.expect("the array has no default value"),
+            (argument_slot, place_items.len() as u32 - 1),
+            (line_number, target_slot),
+        );
         true
     }
 
@@ -13511,63 +13643,12 @@ impl BlockCompiler {
                 self.compile_into(spread_value, array_slot);
             }
             [values_value] if is_array_call => self.compile_into(values_value, array_slot),
-            _ => {
-                self.emit_array_start(
-                    array_slot,
-                    matches!(argument_items[0], ScriptExpression::SpreadValue { .. }),
-                    (argument_items.len(), false),
-                    line_number,
-                );
-                for (argument_index, argument_value) in argument_items.iter().enumerate() {
-                    if let ScriptExpression::SpreadValue {
-                        spread_value,
-                        line_number: spread_line,
-                    } = argument_value
-                    {
-                        self.share_spread(
-                            &spread_sharing,
-                            callee_slot,
-                            (array_slot, line_number),
-                            Some(spread_value),
-                        );
-                        let source_compiled = self.compile_value(spread_value);
-                        self.emit_spread(
-                            array_slot,
-                            source_compiled,
-                            (argument_items.len() - 1 - argument_index, true),
-                            *spread_line,
-                        );
-                        continue;
-                    }
-                    if spread_sharing.is_some() {
-                        let reference_slot = self.allocate_temporary();
-                        match argument_value {
-                            ScriptExpression::ShareFound(found_argument) => self
-                                .compile_found_argument(
-                                    found_argument,
-                                    (reference_slot, callee_slot),
-                                ),
-                            _ => self.compile_into(argument_value, reference_slot),
-                        }
-                        self.emit_reference_store(
-                            (&AssignTarget::VariableSlot(array_slot as usize), None),
-                            &[None],
-                            (reference_slot, line_number),
-                        );
-                        continue;
-                    }
-                    let source_compiled = self.compile_value(argument_value);
-                    self.emit_instruction(
-                        CodeInstruction::AddElement {
-                            target_slot: array_slot,
-                            source_operand: source_compiled.value_operand,
-                            key_operand: None,
-                            is_moved: source_compiled.is_moved(),
-                        },
-                        create_place(line_number, [source_compiled.read_line, 0]),
-                    );
-                }
-            }
+            _ => self.compile_value_list(
+                argument_items,
+                &spread_sharing,
+                (array_slot, callee_slot),
+                line_number,
+            ),
         }
         self.share_spread(
             &spread_sharing,
@@ -13595,6 +13676,69 @@ impl BlockCompiler {
             },
             create_place(line_number, [0, 0]),
         );
+    }
+
+    /// The values of a call with `...` among them, in one array.
+    fn compile_value_list(
+        &mut self,
+        argument_items: &[ScriptExpression],
+        spread_sharing: &Option<SpreadSources>,
+        (array_slot, callee_slot): (u32, u32),
+        line_number: u32,
+    ) {
+        self.emit_array_start(
+            array_slot,
+            matches!(argument_items[0], ScriptExpression::SpreadValue { .. }),
+            (argument_items.len(), false),
+            line_number,
+        );
+        for (argument_index, argument_value) in argument_items.iter().enumerate() {
+            if let ScriptExpression::SpreadValue {
+                spread_value,
+                line_number: spread_line,
+            } = argument_value
+            {
+                self.share_spread(
+                    spread_sharing,
+                    callee_slot,
+                    (array_slot, line_number),
+                    Some(spread_value),
+                );
+                let source_compiled = self.compile_value(spread_value);
+                self.emit_spread(
+                    array_slot,
+                    source_compiled,
+                    (argument_items.len() - 1 - argument_index, true),
+                    *spread_line,
+                );
+                continue;
+            }
+            if spread_sharing.is_some() {
+                let reference_slot = self.allocate_temporary();
+                match argument_value {
+                    ScriptExpression::ShareFound(found_argument) => {
+                        self.compile_found_argument(found_argument, (reference_slot, callee_slot))
+                    }
+                    _ => self.compile_into(argument_value, reference_slot),
+                }
+                self.emit_reference_store(
+                    (&AssignTarget::VariableSlot(array_slot as usize), None),
+                    &[None],
+                    (reference_slot, line_number),
+                );
+                continue;
+            }
+            let source_compiled = self.compile_value(argument_value);
+            self.emit_instruction(
+                CodeInstruction::AddElement {
+                    target_slot: array_slot,
+                    source_operand: source_compiled.value_operand,
+                    key_operand: None,
+                    is_moved: source_compiled.is_moved(),
+                },
+                create_place(line_number, [source_compiled.read_line, 0]),
+            );
+        }
     }
 
     /// The end of a `foreach`, after its body.
@@ -14414,6 +14558,11 @@ impl BlockCompiler {
                     **name_value,
                     ScriptExpression::SharedName { .. } | ScriptExpression::LinkedName { .. }
                 ) => {}
+            ScriptExpression::CallByName { .. }
+                if let Some(function_number) = find_array_change(script_expression) =>
+            {
+                self.compile_array_change(function_number, script_expression, NO_RESULT_SLOT);
+            }
             // What the call gives isn't used.
             ScriptExpression::CallFunction { .. } | ScriptExpression::CallByName { .. } => {
                 let unused_slot = self.allocate_temporary();
@@ -14709,6 +14858,11 @@ impl BlockCompiler {
                         );
                     }
                 }
+            }
+            ScriptExpression::CallByName { .. }
+                if let Some(function_number) = find_array_change(script_expression) =>
+            {
+                self.compile_array_change(function_number, script_expression, target_slot);
             }
             ScriptExpression::CallByName {
                 name_value,
@@ -17202,24 +17356,13 @@ impl BlockCompiler {
                 self.give_result(target_slot, result_slot);
             }
             None => {
-                let is_call = matches!(
+                let Some(held_slot) = self.compile_plain_value(
                     pointed_value,
-                    ScriptExpression::CallFunction { .. }
-                        | ScriptExpression::CallByName { .. }
-                        | ScriptExpression::EvalCode { .. }
-                        | ScriptExpression::IncludeFile { .. }
-                        | ScriptExpression::IncludePath { .. }
-                );
-                let held_slot = self.allocate_temporary();
-                self.compile_into(pointed_value, held_slot);
-                if !is_call {
-                    self.emit_instruction(
-                        CodeInstruction::RefuseReference { pointer_use },
-                        create_place(line_number, [0, 0]),
-                    );
+                    pointer_use.find_function(),
+                    line_number,
+                ) else {
                     return;
-                }
-                self.give_notice(E_NOTICE, PASSED_NOTICE, line_number);
+                };
                 emit_use(
                     self,
                     CompiledValue {
@@ -17229,6 +17372,187 @@ impl BlockCompiler {
                 );
             }
         }
+    }
+
+    /// What is no variable, for a function that takes one by reference: the
+    /// slot of what a call gives, with PHP's notice; `None` after PHP's
+    /// error for any other value.
+    fn compile_plain_value(
+        &mut self,
+        plain_value: &ScriptExpression,
+        function_number: i64,
+        line_number: u32,
+    ) -> Option<u32> {
+        let is_call = matches!(
+            plain_value,
+            ScriptExpression::CallFunction { .. }
+                | ScriptExpression::CallByName { .. }
+                | ScriptExpression::EvalCode { .. }
+                | ScriptExpression::IncludeFile { .. }
+                | ScriptExpression::IncludePath { .. }
+        );
+        let held_slot = self.allocate_temporary();
+        self.compile_into(plain_value, held_slot);
+        if !is_call {
+            self.emit_instruction(
+                CodeInstruction::RefuseReference {
+                    function_number: function_number as i32,
+                },
+                create_place(line_number, [0, 0]),
+            );
+            return None;
+        }
+        self.give_notice(E_NOTICE, PASSED_NOTICE, line_number);
+        Some(held_slot)
+    }
+
+    /// `array_push($array, ...)` and the others that change the array of
+    /// their first value, a variable or an element. It is found first, as
+    /// PHP does, then the other values are worked out.
+    fn compile_array_change(
+        &mut self,
+        function_number: i64,
+        change_call: &ScriptExpression,
+        target_slot: u32,
+    ) {
+        let ScriptExpression::CallByName {
+            argument_items,
+            line_number,
+            ..
+        } = change_call
+        else {
+            unreachable!("a call by its name")
+        };
+        let (changed_value, later_items) = argument_items
+            .split_first()
+            .expect("the array's place is a value");
+        let Some(changed_place) =
+            self.find_changed_place(changed_value, function_number, *line_number)
+        else {
+            return;
+        };
+        let mut call_bits = if self.is_strict_file() {
+            STRICT_CALL_BIT
+        } else {
+            0
+        };
+        let argument_slot = self.slot_count;
+        if has_spread(later_items) {
+            call_bits |= SPREAD_CHANGE_BIT;
+            let list_slot = self.allocate_temporary();
+            self.compile_value_list(
+                later_items,
+                &None,
+                (list_slot, NO_RESULT_SLOT),
+                *line_number,
+            );
+        } else {
+            for _ in later_items {
+                self.allocate_temporary();
+            }
+            for (value_slot, later_value) in (argument_slot..).zip(later_items) {
+                self.compile_into(later_value, value_slot);
+            }
+        }
+        let argument_count = if call_bits & SPREAD_CHANGE_BIT != 0 {
+            1
+        } else {
+            later_items.len() as u32
+        };
+        self.emit_array_change(
+            (function_number, call_bits),
+            changed_place,
+            (argument_slot, argument_count),
+            (*line_number, target_slot),
+        );
+    }
+
+    /// The call itself, once its values are worked out.
+    fn emit_array_change(
+        &mut self,
+        (function_number, call_bits): (i64, u8),
+        changed_place: ChangedPlace,
+        (argument_slot, argument_count): (u32, u32),
+        (line_number, target_slot): (u32, u32),
+    ) {
+        let (changed_slot, result_slot) = match changed_place {
+            ChangedPlace::OwnSlot(changed_slot) | ChangedPlace::HeldSlot(changed_slot) => {
+                (changed_slot, target_slot)
+            }
+            ChangedPlace::NamedVariable(name_operand) => {
+                let changed_slot = self.allocate_temporary();
+                self.emit_instruction(
+                    CodeInstruction::ReadByName {
+                        target_slot: changed_slot,
+                        name_operand,
+                        frame_index: self.current_frame_index,
+                        is_quiet: true,
+                        is_taken: true,
+                    },
+                    create_place(line_number, [0, 0]),
+                );
+                let result_slot = match target_slot {
+                    NO_RESULT_SLOT => NO_RESULT_SLOT,
+                    _ => self.allocate_temporary(),
+                };
+                (changed_slot, result_slot)
+            }
+        };
+        self.emit_instruction(
+            CodeInstruction::ChangeArray {
+                target_slot: result_slot,
+                changed_slot,
+                argument_slot,
+                argument_count,
+                function_place: (FIRST_ARRAY_FUNCTION - function_number) as u8,
+                call_bits,
+            },
+            create_place(line_number, [0, 0]),
+        );
+        match changed_place {
+            ChangedPlace::OwnSlot(_) => {}
+            ChangedPlace::HeldSlot(_) => self.release_temporary(changed_slot),
+            ChangedPlace::NamedVariable(name_operand) => {
+                self.give_named_value(name_operand, changed_slot, line_number);
+                if target_slot != NO_RESULT_SLOT {
+                    self.give_result(target_slot, result_slot);
+                }
+            }
+        }
+    }
+
+    /// Where the array a function changes is; `None` after PHP's error for
+    /// what is no variable.
+    fn find_changed_place(
+        &mut self,
+        changed_value: &ScriptExpression,
+        function_number: i64,
+        line_number: u32,
+    ) -> Option<ChangedPlace> {
+        let changed_target = match changed_value {
+            // The reader made every element one of these.
+            ScriptExpression::ShareElement { element_target, .. } => Some(element_target.clone()),
+            _ => find_changed_target(changed_value),
+        };
+        let Some(changed_target) = changed_target else {
+            let held_slot =
+                self.compile_plain_value(changed_value, function_number, line_number)?;
+            return Some(ChangedPlace::HeldSlot(held_slot));
+        };
+        if let AssignTarget::VariableSlot(variable_slot) = changed_target {
+            return Some(ChangedPlace::OwnSlot(variable_slot as u32));
+        }
+        if let Some(variable_slot) = find_shared_slot(&changed_target) {
+            return Some(ChangedPlace::OwnSlot(variable_slot));
+        }
+        if let AssignTarget::NamedVariable { name_value, .. } = &changed_target {
+            return Some(ChangedPlace::NamedVariable(
+                self.compile_steady_name(name_value, None),
+            ));
+        }
+        let reference_slot = self.allocate_temporary();
+        self.compile_share(&changed_target, reference_slot);
+        Some(ChangedPlace::HeldSlot(reference_slot))
     }
 
     /// A value of a call of the function found in `callee_slot`.

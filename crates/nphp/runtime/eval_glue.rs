@@ -1178,7 +1178,7 @@ pub unsafe extern "C" fn nphp_call_eval_array(
     // Safety: a function reads only the values it got.
     unsafe {
         call_with_cells(array_call, &|argument_index| {
-            view_cell(argument_cells.add(argument_index as usize))
+            &*(argument_cells.add(argument_index as usize) as *const ItemValue)
         })
     }
 }

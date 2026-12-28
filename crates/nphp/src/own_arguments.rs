@@ -54,7 +54,8 @@ impl OwnFunction {
                 (2, true) => "exactly 2 arguments",
                 (3, true) => "exactly 3 arguments",
                 (2, false) => "at most 2 arguments",
-                _ => "at most 3 arguments",
+                (3, false) => "at most 3 arguments",
+                _ => "at most 4 arguments",
             }
         } else {
             return Ok(());
@@ -82,7 +83,13 @@ impl<'value, ReadArgument: Fn(u32) -> ValueView<'value>> ArgumentReader<'_, Read
         ArgumentSpot {
             function_name: self.own_function.function_name,
             argument_number: argument_index as u8 + 1,
-            parameter_name: self.own_function.parameter_names[argument_index as usize],
+            // One of `...$arrays` has none.
+            parameter_name: self
+                .own_function
+                .parameter_names
+                .get(argument_index as usize)
+                .copied()
+                .unwrap_or_default(),
         }
     }
 
@@ -183,6 +190,18 @@ impl<'value, ReadArgument: Fn(u32) -> ValueView<'value>> ArgumentReader<'_, Read
         let argument_spot = self.find_spot(argument_index);
         convert_to_integer_argument(argument_spot, value_view, self.notice_list)
             .map_err(|_| self.refuse_type(argument_index, type_name, value_view))
+    }
+
+    /// A value for a parameter of type `?int`.
+    #[allow(dead_code)]
+    pub fn find_optional_integer(
+        &self,
+        argument_index: u32,
+    ) -> Result<Option<i64>, FunctionFailure<'static>> {
+        if (self.read_argument)(argument_index) == ValueView::NullValue {
+            return Ok(None);
+        }
+        self.find_integer(argument_index, "?int").map(Some)
     }
 
     /// A value for a parameter of type `string`.

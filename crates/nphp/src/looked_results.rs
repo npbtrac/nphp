@@ -345,6 +345,10 @@ impl LookSearch {
                 let Some((function_number, argument_items)) = find_call(script_expression) else {
                     return false;
                 };
+                // Of the variable, or of what the result is worked out from.
+                if is_changing_function(function_number) {
+                    return false;
+                }
                 if let [argument_value] = argument_items
                     && self.is_variable(argument_value)
                 {

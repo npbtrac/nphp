@@ -691,8 +691,8 @@ pub const FUNCTION_FLAG_MESSAGE: &str =
 /// The constants of PHP's that nphp has a value for, in PHP's order, by
 /// the group `get_defined_constants(true)` puts them in: the group's name
 /// and how many of them it has.
-const CONSTANT_GROUP_ITEMS: [(&str, usize); 2] = [("Core", 26), ("standard", 12)];
-const LISTED_CONSTANT_ITEMS: [&str; 38] = [
+const CONSTANT_GROUP_ITEMS: [(&str, usize); 2] = [("Core", 26), ("standard", 20)];
+const LISTED_CONSTANT_ITEMS: [&str; 46] = [
     "E_ERROR",
     "E_WARNING",
     "E_PARSE",
@@ -727,6 +727,14 @@ const LISTED_CONSTANT_ITEMS: [&str; 38] = [
     "EXTR_PREFIX_IF_EXISTS",
     "EXTR_IF_EXISTS",
     "EXTR_REFS",
+    "SORT_REGULAR",
+    "SORT_NUMERIC",
+    "SORT_STRING",
+    "SORT_LOCALE_STRING",
+    "SORT_NATURAL",
+    "SORT_FLAG_CASE",
+    "CASE_LOWER",
+    "CASE_UPPER",
     "COUNT_NORMAL",
     "COUNT_RECURSIVE",
     "INF",

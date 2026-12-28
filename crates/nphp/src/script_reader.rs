@@ -60,7 +60,7 @@ use crate::value_rules::{
     ArithmeticOperator, CastKind, ComparisonOperator, FindKind, GLOBALS_NAME, NameFilter,
     OwnDefault, SUPERGLOBAL_NAMES, ScopeUse, StepDirection, ValueBuffer, ValueView,
     check_special_name, find_own_parameters, find_text_key, find_type_name, format_value,
-    has_php_function,
+    has_php_function, is_changing_name,
 };
 use crate::value_types::TypeSet;
 
@@ -6212,6 +6212,43 @@ impl<'reader> FileParser<'reader> {
             .map_or(0, |source_token| source_token.line_number)
     }
 
+    /// The first value of `array_push` and the others that change an array:
+    /// an element is given as its reference. A variable is changed itself.
+    fn share_changed_value(&mut self, argument_list: &mut ArgumentList) -> Result<(), ScriptError> {
+        if let [ScriptExpression::SpreadValue { .. }, ..] = argument_list.argument_items[..] {
+            return Err(self.create_error(
+                ErrorKind::NotSupported,
+                String::from("`...` before the array a function changes"),
+                argument_list.line_number,
+            ));
+        }
+        let first_named = argument_list.argument_items.len() - argument_list.name_items.len();
+        let changed_index = match first_named {
+            0 => argument_list
+                .name_items
+                .iter()
+                .position(|argument_name| argument_name.argument_name == "array"),
+            _ => Some(0),
+        };
+        let Some(changed_value) =
+            changed_index.map(|changed_index| &mut argument_list.argument_items[changed_index])
+        else {
+            return Ok(());
+        };
+        if !matches!(
+            find_changed_target(changed_value),
+            Some(AssignTarget::TextOffset { .. })
+        ) {
+            return Ok(());
+        }
+        let shared_value = core::mem::replace(
+            changed_value,
+            ScriptExpression::ConstantValue(ScriptConstant::NullValue),
+        );
+        *changed_value = self.share_expression(shared_value)?;
+        Ok(())
+    }
+
     /// After the name of one of nphp's own functions about functions and
     /// constants: `call_user_func`, `function_exists`, `is_callable`,
     /// `func_num_args`, `func_get_arg`, `define`, `defined` or `constant`
@@ -6225,9 +6262,13 @@ impl<'reader> FileParser<'reader> {
             self.program_reader.may_leave_results |=
                 crate::looked_results::is_looked_function(lower_name);
         }
+        let changes_array = is_changing_name(lower_name);
         // Moving an array's own pointer changes the array.
-        if matches!(lower_name, "next" | "prev" | "reset" | "end") {
+        if changes_array || matches!(lower_name, "next" | "prev" | "reset" | "end") {
             self.program_reader.find_unset_scope().changes_in_place = true;
+        }
+        if changes_array {
+            self.share_changed_value(&mut argument_list)?;
         }
         if !argument_list.name_items.is_empty() {
             // `func_num_args` and `func_get_arg` can't be called by name.

@@ -854,7 +854,7 @@ impl TableFiller {
     /// Of a table's first keys, which are written: a table with no hashes
     /// and no index yet ([`UNMADE_INDEX`]).
     #[inline(always)]
-    fn leave_index_unmade<const IS_TEXT: bool>(&mut self, key_count: usize) {
+    pub(super) fn leave_index_unmade<const IS_TEXT: bool>(&mut self, key_count: usize) {
         // Of a number it does not know, the compiler makes no call.
         let kind_hash = hide_number(if IS_TEXT { TEXT_KEY_FLAG } else { 0 });
         // Safety: room for a hash of each key.
@@ -947,7 +947,7 @@ fn compare_turned(key_lanes: __m256i, turned_lanes: &[__m256i; WIDE_WORDS]) -> _
 /// that has AVX2.
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn has_apart_words(key_start: *const u64, key_count: usize) -> bool {
+pub(super) unsafe fn has_apart_words(key_start: *const u64, key_count: usize) -> bool {
     let read_four = |first_index: usize| {
         // Safety: only the keys there are, of the caller's promise.
         unsafe {
@@ -1468,18 +1468,18 @@ impl ArrayValue {
 /// The table being filled. Dropped before [`TableFiller::finish_table`], it
 /// lets go of what it holds.
 pub struct TableFiller {
-    array_value: ArrayValue,
-    item_start: *mut ItemValue,
-    key_start: *mut u64,
-    hash_start: *mut u32,
-    index_start: *mut u8,
-    index_mask: u32,
-    room_count: u32,
-    used_count: u32,
+    pub(super) array_value: ArrayValue,
+    pub(super) item_start: *mut ItemValue,
+    pub(super) key_start: *mut u64,
+    pub(super) hash_start: *mut u32,
+    pub(super) index_start: *mut u8,
+    pub(super) index_mask: u32,
+    pub(super) room_count: u32,
+    pub(super) used_count: u32,
     /// The last [`ArrayHeader::next_key`] and [`ArrayHeader::key_marks`].
-    next_key: i64,
-    key_marks: u8,
-    hash_seed: (u64, u64),
+    pub(super) next_key: i64,
+    pub(super) key_marks: u8,
+    pub(super) hash_seed: (u64, u64),
 }
 
 impl TableFiller {
@@ -1947,7 +1947,7 @@ impl TableFiller {
     /// it has got, one at least: a block it took over has the same index,
     /// so less than twice the room.
     #[inline(always)]
-    fn finish_full(self) -> ArrayValue {
+    pub(super) fn finish_full(self) -> ArrayValue {
         let mut table_filler = core::mem::ManuallyDrop::new(self);
         table_filler.write_header();
         // Safety: taken once, as the filler is not dropped.

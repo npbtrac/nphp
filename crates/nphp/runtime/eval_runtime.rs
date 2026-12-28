@@ -81,6 +81,11 @@ mod random_source;
 mod seeded_source;
 #[path = "../src/float_functions.rs"]
 mod float_functions;
+#[path = "../src/array_builders.rs"]
+mod array_builders;
+#[path = "../src/value_sorts.rs"]
+#[allow(dead_code)]
+mod value_sorts;
 #[path = "../src/array_functions.rs"]
 mod array_functions;
 #[path = "../src/number_functions.rs"]

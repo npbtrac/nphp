@@ -1035,9 +1035,14 @@ impl ArgumentSpot {
     pub fn write_start(self, message_writer: &mut impl Write) -> core::fmt::Result {
         write!(
             message_writer,
-            "{}(): Argument #{} (${})",
-            self.function_name, self.argument_number, self.parameter_name
-        )
+            "{}(): Argument #{}",
+            self.function_name, self.argument_number
+        )?;
+        // One of `...$arrays` has no name of its own.
+        if !self.parameter_name.is_empty() {
+            write!(message_writer, " (${})", self.parameter_name)?;
+        }
+        Ok(())
     }
 }
 
@@ -1566,6 +1571,14 @@ const NUMBER_CONSTANT_ITEMS: &[(&[u8], ValueView<'static>)] = &[
     (b"EXTR_PREFIX_IF_EXISTS", ValueView::IntegerNumber(5)),
     (b"EXTR_IF_EXISTS", ValueView::IntegerNumber(6)),
     (b"EXTR_REFS", ValueView::IntegerNumber(256)),
+    (b"CASE_LOWER", ValueView::IntegerNumber(0)),
+    (b"CASE_UPPER", ValueView::IntegerNumber(1)),
+    (b"SORT_REGULAR", ValueView::IntegerNumber(0)),
+    (b"SORT_NUMERIC", ValueView::IntegerNumber(1)),
+    (b"SORT_STRING", ValueView::IntegerNumber(2)),
+    (b"SORT_LOCALE_STRING", ValueView::IntegerNumber(5)),
+    (b"SORT_NATURAL", ValueView::IntegerNumber(6)),
+    (b"SORT_FLAG_CASE", ValueView::IntegerNumber(8)),
 ];
 
 /// One of PHP's own constants of numbers that nphp has (epic 17, story 2;
@@ -3484,53 +3497,74 @@ pub const PRODUCT_FUNCTION: i64 = -141;
 pub const COLUMN_FUNCTION: i64 = -142;
 pub const PICK_KEYS_FUNCTION: i64 = -143;
 pub const RANGE_FUNCTION: i64 = -144;
+/// Those that build an array of others (story 2).
+pub const MERGE_FUNCTION: i64 = -145;
+pub const MERGE_DEEP_FUNCTION: i64 = -146;
+pub const REPLACE_ITEMS_FUNCTION: i64 = -147;
+pub const REPLACE_DEEP_FUNCTION: i64 = -148;
+pub const COMBINE_FUNCTION: i64 = -149;
+pub const FILL_LIST_FUNCTION: i64 = -150;
+pub const FILL_KEYS_FUNCTION: i64 = -151;
+pub const PAD_ARRAY_FUNCTION: i64 = -152;
+pub const FLIP_ARRAY_FUNCTION: i64 = -153;
+pub const SLICE_ARRAY_FUNCTION: i64 = -154;
+pub const CHUNK_ARRAY_FUNCTION: i64 = -155;
+pub const REVERSE_ARRAY_FUNCTION: i64 = -156;
+pub const UNIQUE_VALUES_FUNCTION: i64 = -157;
+pub const CHANGE_CASE_FUNCTION: i64 = -158;
+/// Those that change the array a variable has ([`is_changing_function`]).
+pub const PUSH_VALUES_FUNCTION: i64 = -159;
+pub const POP_VALUE_FUNCTION: i64 = -160;
+pub const SHIFT_VALUE_FUNCTION: i64 = -161;
+pub const UNSHIFT_VALUES_FUNCTION: i64 = -162;
+pub const SPLICE_ARRAY_FUNCTION: i64 = -163;
 /// `array_key_exists(key, array)` where the script names the function
 /// itself: PHP has an instruction for it, which words an error in its own
 /// way. No name finds it.
-pub const NAMED_KEY_FUNCTION: i64 = -145;
+pub const NAMED_KEY_FUNCTION: i64 = -164;
 /// `in_array` where the script names the function itself, with its values
 /// in order: PHP calls it with an instruction of its own, as an operator.
 /// No name finds it.
-pub const NAMED_SEARCH_FUNCTION: i64 = -146;
+pub const NAMED_SEARCH_FUNCTION: i64 = -165;
 /// The same call when a variable given to it has no value: PHP's stack
 /// traces then don't show the call.
-pub const UNSET_SEARCH_FUNCTION: i64 = -147;
+pub const UNSET_SEARCH_FUNCTION: i64 = -166;
 /// [`NAMED_KEY_FUNCTION`] when the variable given as the key has no value:
 /// PHP warns of that, and not that the key is `null` too.
-pub const UNSET_KEY_FUNCTION: i64 = -148;
+pub const UNSET_KEY_FUNCTION: i64 = -167;
 const LAST_NAMED_FUNCTION: i64 = UNSET_KEY_FUNCTION;
 /// The looks (`array_looks.rs`): what the script asks of an array a
 /// function would make is worked out from what the function was given, and
 /// the array is not made. Each gives `null` when it can't tell; the
 /// function is then called. No name finds them. These make the result: a
 /// number that stands for the array.
-pub const PLAN_KEYS_LOOK: i64 = -149;
-pub const PLAN_VALUES_LOOK: i64 = -150;
-pub const PLAN_COUNTS_LOOK: i64 = -151;
-pub const PLAN_MATCHES_LOOK: i64 = -152;
-pub const PLAN_COLUMN_LOOK: i64 = -153;
-pub const PLAN_ROWS_LOOK: i64 = -154;
-pub const PLAN_RANGE_LOOK: i64 = -155;
-pub const PLAN_FLOATS_LOOK: i64 = -156;
+pub const PLAN_KEYS_LOOK: i64 = -168;
+pub const PLAN_VALUES_LOOK: i64 = -169;
+pub const PLAN_COUNTS_LOOK: i64 = -170;
+pub const PLAN_MATCHES_LOOK: i64 = -171;
+pub const PLAN_COLUMN_LOOK: i64 = -172;
+pub const PLAN_ROWS_LOOK: i64 = -173;
+pub const PLAN_RANGE_LOOK: i64 = -174;
+pub const PLAN_FLOATS_LOOK: i64 = -175;
 /// These read an element of a result.
-pub const READ_KEYS_LOOK: i64 = -157;
-pub const READ_VALUES_LOOK: i64 = -158;
-pub const READ_COUNTS_LOOK: i64 = -159;
-pub const READ_COLUMN_LOOK: i64 = -160;
-pub const READ_ROWS_LOOK: i64 = -161;
-pub const READ_RANGE_LOOK: i64 = -162;
-pub const READ_FLOATS_LOOK: i64 = -163;
+pub const READ_KEYS_LOOK: i64 = -176;
+pub const READ_VALUES_LOOK: i64 = -177;
+pub const READ_COUNTS_LOOK: i64 = -178;
+pub const READ_COLUMN_LOOK: i64 = -179;
+pub const READ_ROWS_LOOK: i64 = -180;
+pub const READ_RANGE_LOOK: i64 = -181;
+pub const READ_FLOATS_LOOK: i64 = -182;
 /// `count` of a result, of one of [`PLAN_RANGE_LOOK`] or
 /// [`PLAN_FLOATS_LOOK`], and `array_sum` of one of [`PLAN_COUNTS_LOOK`].
-pub const COUNT_RESULT_LOOK: i64 = -164;
-pub const COUNT_RANGE_LOOK: i64 = -165;
-pub const SUM_COUNTS_LOOK: i64 = -166;
+pub const COUNT_RESULT_LOOK: i64 = -183;
+pub const COUNT_RANGE_LOOK: i64 = -184;
+pub const SUM_COUNTS_LOOK: i64 = -185;
 /// The result itself, when it is the array.
-pub const KEEP_ARRAY_LOOK: i64 = -167;
+pub const KEEP_ARRAY_LOOK: i64 = -186;
 /// `array_key_exists('<text>' . $number, $array)`, from the text, the
 /// number and the array, with no string made; `null` when the number is
 /// none.
-pub const JOINED_KEY_LOOK: i64 = -168;
+pub const JOINED_KEY_LOOK: i64 = -187;
 const LAST_ARRAY_FUNCTION: i64 = JOINED_KEY_LOOK;
 pub const CURRENT_FUNCTION: i64 = -36;
 /// `pos`, the same as `current`.
@@ -3665,8 +3699,7 @@ impl PointerUse {
     /// PHP's warning when `call_user_func` gives an array to a function
     /// that takes it by reference.
     pub fn write_value_warning(self, message_writer: &mut impl Write) -> core::fmt::Result {
-        self.find_spot().write_start(message_writer)?;
-        message_writer.write_str(" must be passed by reference, value given")
+        write_value_warning(self.find_spot(), message_writer)
     }
 
     /// A call of one that moves the pointer by a name in a variable: PHP
@@ -3681,6 +3714,30 @@ impl PointerUse {
     }
 }
 
+/// PHP's warning when `call_user_func` gives a value to a function that
+/// takes a variable by reference.
+pub fn write_value_warning(
+    argument_spot: ArgumentSpot,
+    message_writer: &mut impl Write,
+) -> core::fmt::Result {
+    argument_spot.write_start(message_writer)?;
+    message_writer.write_str(" must be passed by reference, value given")
+}
+
+/// PHP's error for a call of a function that changes an array by a name in
+/// a variable: it gives it the variable itself there too, which nphp can't
+/// yet.
+#[cold]
+pub fn refuse_change_name(function_number: i64) -> FunctionFailure<'static> {
+    FunctionFailure::MissingForm(match function_number {
+        PUSH_VALUES_FUNCTION => "array_push() called by a name in a variable",
+        POP_VALUE_FUNCTION => "array_pop() called by a name in a variable",
+        SHIFT_VALUE_FUNCTION => "array_shift() called by a name in a variable",
+        UNSHIFT_VALUES_FUNCTION => "array_unshift() called by a name in a variable",
+        _ => "array_splice() called by a name in a variable",
+    })
+}
+
 /// Not a function: what compiler mode's runtime gives back once it has
 /// worked out what a call of one of nphp's own functions gives.
 #[allow(dead_code)]
@@ -3693,7 +3750,7 @@ pub const EVAL_FUNCTION_BASE: i64 = 1 << 40;
 
 /// The names of nphp's own functions, in lower case, with what a call by
 /// name finds.
-pub const OWN_FUNCTION_ITEMS: [(&str, i64); 103] = [
+pub const OWN_FUNCTION_ITEMS: [(&str, i64); 122] = [
     ("rand", RAND_FUNCTION),
     ("function_exists", EXISTS_FUNCTION),
     ("is_callable", CALLABLE_FUNCTION),
@@ -3797,6 +3854,25 @@ pub const OWN_FUNCTION_ITEMS: [(&str, i64); 103] = [
     ("array_column", COLUMN_FUNCTION),
     ("array_rand", PICK_KEYS_FUNCTION),
     ("range", RANGE_FUNCTION),
+    ("array_merge", MERGE_FUNCTION),
+    ("array_merge_recursive", MERGE_DEEP_FUNCTION),
+    ("array_replace", REPLACE_ITEMS_FUNCTION),
+    ("array_replace_recursive", REPLACE_DEEP_FUNCTION),
+    ("array_combine", COMBINE_FUNCTION),
+    ("array_fill", FILL_LIST_FUNCTION),
+    ("array_fill_keys", FILL_KEYS_FUNCTION),
+    ("array_pad", PAD_ARRAY_FUNCTION),
+    ("array_flip", FLIP_ARRAY_FUNCTION),
+    ("array_slice", SLICE_ARRAY_FUNCTION),
+    ("array_chunk", CHUNK_ARRAY_FUNCTION),
+    ("array_reverse", REVERSE_ARRAY_FUNCTION),
+    ("array_unique", UNIQUE_VALUES_FUNCTION),
+    ("array_change_key_case", CHANGE_CASE_FUNCTION),
+    ("array_push", PUSH_VALUES_FUNCTION),
+    ("array_pop", POP_VALUE_FUNCTION),
+    ("array_shift", SHIFT_VALUE_FUNCTION),
+    ("array_unshift", UNSHIFT_VALUES_FUNCTION),
+    ("array_splice", SPLICE_ARRAY_FUNCTION),
 ];
 
 /// A parameter of one of nphp's own functions, as PHP names it.
@@ -4226,7 +4302,10 @@ pub fn list_own_parameters(function_number: i64) -> &'static [OwnParameter] {
         | IS_LIST_FUNCTION
         | COUNT_VALUES_FUNCTION
         | SUM_FUNCTION
-        | PRODUCT_FUNCTION => {
+        | PRODUCT_FUNCTION
+        | FLIP_ARRAY_FUNCTION
+        | POP_VALUE_FUNCTION
+        | SHIFT_VALUE_FUNCTION => {
             const {
                 &[OwnParameter::create_parameter(
                     "array",
@@ -4248,6 +4327,118 @@ pub fn list_own_parameters(function_number: i64) -> &'static [OwnParameter] {
                 &[
                     OwnParameter::create_parameter("array", OwnDefault::MustPass),
                     OwnParameter::create_parameter("num", OwnDefault::IntegerNumber(1)),
+                ]
+            }
+        }
+        MERGE_FUNCTION | MERGE_DEEP_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "arrays",
+                    OwnDefault::RestValues,
+                )]
+            }
+        }
+        REPLACE_ITEMS_FUNCTION | REPLACE_DEEP_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("replacements", OwnDefault::RestValues),
+                ]
+            }
+        }
+        COMBINE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("keys", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("values", OwnDefault::MustPass),
+                ]
+            }
+        }
+        FILL_LIST_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("start_index", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("count", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("value", OwnDefault::MustPass),
+                ]
+            }
+        }
+        FILL_KEYS_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("keys", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("value", OwnDefault::MustPass),
+                ]
+            }
+        }
+        PAD_ARRAY_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("length", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("value", OwnDefault::MustPass),
+                ]
+            }
+        }
+        SLICE_ARRAY_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("offset", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("length", OwnDefault::NullValue),
+                    OwnParameter::create_parameter("preserve_keys", OwnDefault::FalseValue),
+                ]
+            }
+        }
+        CHUNK_ARRAY_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("length", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("preserve_keys", OwnDefault::FalseValue),
+                ]
+            }
+        }
+        REVERSE_ARRAY_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("preserve_keys", OwnDefault::FalseValue),
+                ]
+            }
+        }
+        UNIQUE_VALUES_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("flags", OwnDefault::IntegerNumber(2)),
+                ]
+            }
+        }
+        CHANGE_CASE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("case", OwnDefault::IntegerNumber(0)),
+                ]
+            }
+        }
+        PUSH_VALUES_FUNCTION | UNSHIFT_VALUES_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("values", OwnDefault::RestValues),
+                ]
+            }
+        }
+        SPLICE_ARRAY_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("offset", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("length", OwnDefault::NullValue),
+                    // PHP says `[]`, which `null` is taken for.
+                    OwnParameter::create_parameter("replacement", OwnDefault::NullValue),
                 ]
             }
         }
@@ -4327,7 +4518,7 @@ pub static OWN_NAME_FILTER: NameFilter = NameFilter::create_from_items(&OWN_FUNC
 
 /// The names of [`OWN_FUNCTION_ITEMS`] one after the other, by their
 /// functions' numbers, and where each starts: a table of strings would
-/// take 2 KB of every compiled program, this one takes 260 bytes.
+/// take 2 KB of every compiled program, this one takes a few hundred bytes.
 static OWN_NAME_TEXT: [u8; join_own_names().0] = {
     let (text_length, joined_bytes, _) = join_own_names();
     let mut name_text = [0; join_own_names().0];
@@ -4377,7 +4568,36 @@ pub const fn gives_new_array(function_number: i64) -> bool {
             | COLUMN_FUNCTION
             | PICK_KEYS_FUNCTION
             | RANGE_FUNCTION
+            | CHANGE_CASE_FUNCTION..=MERGE_FUNCTION
     )
+}
+
+/// Whether a function changes the array of the variable that is its first
+/// value (`array_push` and the others).
+#[inline(always)]
+pub const fn is_changing_function(function_number: i64) -> bool {
+    matches!(
+        function_number,
+        SPLICE_ARRAY_FUNCTION..=PUSH_VALUES_FUNCTION
+    )
+}
+
+/// The same by the function's name, in lower case.
+pub fn is_changing_name(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "array_push" | "array_pop" | "array_shift" | "array_unshift" | "array_splice"
+    )
+}
+
+/// PHP's Error for what is no variable, given to a function that takes one
+/// by reference.
+pub fn refuse_plain_value(function_number: i64) -> OperationFailure {
+    OperationFailure::ValueByReference(ArgumentSpot {
+        function_name: find_own_name(function_number).unwrap_or("?"),
+        argument_number: 1,
+        parameter_name: "array",
+    })
 }
 
 /// The number of a function the script names itself where it calls it
@@ -4926,8 +5146,12 @@ pub enum FunctionFailure<'name> {
 #[cfg(not(nphp_lacks_arrays))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ArrayCallFailure {
-    /// `range($start, $end, 0)`: a value that can't be what is said.
-    ForbiddenValue(ArgumentSpot, &'static str),
+    /// A value refused for what the text says after the parameter:
+    /// `range($start, $end, 0)`.
+    RefusedArgument(ArgumentSpot, &'static str),
+    /// `array_merge_recursive` or `array_replace_recursive` came to an
+    /// array it is in.
+    FoundRecursion,
     /// A key of `array_key_exists` that is an array.
     InvalidKeyType(ArgumentSpot),
     /// `range` of more numbers than an array of PHP's has room for: the
@@ -4940,10 +5164,11 @@ pub enum ArrayCallFailure {
 impl ArrayCallFailure {
     fn write_text(self, message_writer: &mut impl Write) -> core::fmt::Result {
         match self {
-            ArrayCallFailure::ForbiddenValue(argument_spot, rule_text) => {
+            ArrayCallFailure::RefusedArgument(argument_spot, rule_text) => {
                 argument_spot.write_start(message_writer)?;
-                write!(message_writer, " cannot {rule_text}")
+                write!(message_writer, " {rule_text}")
             }
+            ArrayCallFailure::FoundRecursion => message_writer.write_str("Recursion detected"),
             ArrayCallFailure::InvalidKeyType(argument_spot) => {
                 argument_spot.write_start(message_writer)?;
                 message_writer.write_str(" must be a valid array offset type")
@@ -4993,6 +5218,10 @@ impl FunctionFailure<'_> {
             #[cfg(not(nphp_lacks_arrays))]
             FunctionFailure::ArrayCall(ArrayCallFailure::InvalidKeyType(_)) => {
                 Some(ThrownClass::TypeError)
+            }
+            #[cfg(not(nphp_lacks_arrays))]
+            FunctionFailure::ArrayCall(ArrayCallFailure::FoundRecursion) => {
+                Some(ThrownClass::Error)
             }
             #[cfg(not(nphp_lacks_arrays))]
             FunctionFailure::ArrayCall(_) => Some(ThrownClass::ValueError),

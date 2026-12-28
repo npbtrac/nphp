@@ -9,6 +9,7 @@ use core::fmt::Write;
 
 use crate::value_rules::{
     ArgumentSpot, FloatBuffer, LogTarget, ShortText, StepDirection, ValueView, format_float,
+    write_value_warning,
 };
 
 pub const E_ERROR: i64 = 1;
@@ -268,6 +269,11 @@ pub enum ValueNotice {
 pub enum ArrayNotice {
     /// A value `array_count_values` leaves out.
     UncountedValue,
+    /// A value `array_flip` leaves out.
+    UnflippedValue,
+    /// A copy of an array given to a function that takes a variable by
+    /// reference, by `call_user_func`.
+    GivenCopy(ArgumentSpot),
     /// A value `array_sum` or, when so, `array_product` takes as no
     /// number: its type.
     RefusedTotal(bool, &'static str),
@@ -283,6 +289,11 @@ impl ArrayNotice {
             ArrayNotice::UncountedValue => message_writer.write_str(
                 "array_count_values(): Can only count string and integer values, entry skipped",
             ),
+            ArrayNotice::UnflippedValue => message_writer
+                .write_str("array_flip(): Can only flip string and integer values, entry skipped"),
+            ArrayNotice::GivenCopy(argument_spot) => {
+                write_value_warning(argument_spot, message_writer)
+            }
             ArrayNotice::RefusedTotal(is_product, type_name) => {
                 message_writer.write_str(if is_product {
                     "array_product(): Multiplication"

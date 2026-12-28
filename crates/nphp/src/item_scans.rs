@@ -721,6 +721,54 @@ pub unsafe fn copy_item_bytes(place_items: &[ItemValue], target_start: *mut Item
     }
 }
 
+/// Moves values to places of the same array, over those they leave and
+/// others that hold nothing: two at a time, and from the end that isn't
+/// written over.
+///
+/// # Safety
+/// The places are the caller's, and those left are not read again.
+#[allow(dead_code)]
+#[inline(always)]
+pub unsafe fn move_item_bytes(
+    first_place: *const ItemValue,
+    target_start: *mut ItemValue,
+    item_count: usize,
+) {
+    // Safety: the caller's promise; every processor nphp runs on has these
+    // steps. Two are read before they are written.
+    unsafe {
+        let read_place = |place_index: usize| _mm_loadu_si128(first_place.add(place_index).cast());
+        let write_place = |place_index: usize, item_bytes: __m128i| {
+            _mm_storeu_si128(target_start.add(place_index).cast(), item_bytes);
+        };
+        if target_start.cast_const() <= first_place {
+            let mut place_index = 0;
+            while place_index + 2 <= item_count {
+                let (first_item, second_item) =
+                    (read_place(place_index), read_place(place_index + 1));
+                write_place(place_index, first_item);
+                write_place(place_index + 1, second_item);
+                place_index += 2;
+            }
+            if place_index < item_count {
+                write_place(place_index, read_place(place_index));
+            }
+        } else {
+            let mut place_end = item_count;
+            while place_end >= 2 {
+                let (first_item, second_item) =
+                    (read_place(place_end - 2), read_place(place_end - 1));
+                write_place(place_end - 2, first_item);
+                write_place(place_end - 1, second_item);
+                place_end -= 2;
+            }
+            if place_end == 1 {
+                write_place(0, read_place(0));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod item_scan_tests {
     use super::*;

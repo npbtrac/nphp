@@ -42,6 +42,12 @@ pub const ARRAYS_RUNTIME_ADDRESS: u64 = NUMBERS_RUNTIME_ADDRESS - 0x10_0000;
 /// file has `strict_types`.
 #[allow(dead_code)]
 pub const STRICT_CALL_FACT: u64 = 1 << 8;
+/// What `nphp_change_array` is told of a call, above the count of its
+/// values: that its file has `strict_types`, that the values are those of
+/// an array, and that something looks at what the function gives.
+pub const CHANGE_STRICT_FACT: u64 = 1 << 32;
+pub const CHANGE_SPREAD_FACT: u64 = 1 << 33;
+pub const CHANGE_RESULT_FACT: u64 = 1 << 34;
 /// Where the runtime's piece for types (`runtime/types_runtime.rs`) is
 /// loaded, in a program that has one: the last 256 KiB there.
 pub const TYPES_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x4_0000;

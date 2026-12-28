@@ -20,9 +20,10 @@ use core::cell::RefCell;
 use core::ops::Range;
 
 use crate::array_blocks::{ArrayFailure, ArrayKey, ArrayValue, ArrayView};
+use crate::array_builders::{LISTED_NAME_FAILURE, change_array, settle_listed};
 #[cfg(not(nphp_runtime))]
 use crate::array_functions::pick_index;
-use crate::array_functions::{ArrayCall, call_array_function, convert_shown_number};
+use crate::array_functions::{ArrayCall, GivenItem, call_array_function, convert_shown_number};
 #[cfg(nphp_runtime)]
 use crate::array_items::ItemValue;
 #[cfg(not(nphp_runtime))]
@@ -75,8 +76,8 @@ use crate::scope_rules::{
 use crate::script_bytecode::{
     BytecodeProgram, CallFailure, CodeBlock, CodeInstruction, FRAME_MEMORY_SIZE, GLOBAL_FRAME,
     InlineSite, JOINED_PART_COUNT, MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand, RETURNED_VALUE,
-    SHORT_ARGUMENT_COUNT, STRICT_CALL_BIT, StoredOperand, ValueOperand, compile_bytecode,
-    find_character_jump, find_jump_target, find_once_read_texts, find_whole_cast,
+    SHORT_ARGUMENT_COUNT, SPREAD_CHANGE_BIT, STRICT_CALL_BIT, StoredOperand, ValueOperand,
+    compile_bytecode, find_character_jump, find_jump_target, find_once_read_texts, find_whole_cast,
     find_written_slot, list_operands, list_shown_slots, read_direct_program, replace_operand,
     view_constant,
 };
@@ -101,33 +102,36 @@ use crate::source_files::{FileCheck, OpenedFile, read_file_second};
 use crate::value_rules::MERSENNE_RAND_FUNCTION;
 use crate::value_rules::float_power::{choose_bits, convert_whole};
 use crate::value_rules::{
-    ARRAY_CALL_FUNCTION, ArgumentSpot, ArithmeticOperator, CALLABLE_FUNCTION,
-    COMBINED_FRACTION_FUNCTION, COMBINED_FRACTION_NOTICE, CONFIG_VALUE_FUNCTION, CONSTANT_FUNCTION,
-    COUNT_FUNCTION, CastKind, ComparisonOperator, ConstantKind, DEFINE_FUNCTION,
-    DEFINED_CONSTANTS_FUNCTION, DEFINED_FUNCTION, DEFINED_FUNCTIONS_FUNCTION, DIE_FUNCTION,
-    ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION, EXISTS_FUNCTION, EXIT_FUNCTION, ExitRequest,
-    FIRST_ARRAY_FUNCTION, FindKind, FunctionFailure, GET_HANDLER_FUNCTION, INCLUDED_FILES_FUNCTION,
-    INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, KeyUse,
-    LOADED_FILE_FUNCTION, MAX_HANDLER_DEPTH, MAX_NAMED_VARIABLES, MEMORY_USAGE_FUNCTION,
-    MISSING_FUNCTION, NAMED_ARGUMENT_FAILURE, NameFailure, NamedConstant, NumberValue,
-    OWN_FUNCTION_ITEMS, OWN_NAME_FILTER, OffsetReadKind, OperationFailure, PARSE_QUANTITY_FUNCTION,
+    ARRAY_CALL_FUNCTION, ArgumentSpot, ArithmeticOperator, CALLABLE_FUNCTION, CHANGE_CASE_FUNCTION,
+    CHUNK_ARRAY_FUNCTION, COMBINE_FUNCTION, COMBINED_FRACTION_FUNCTION, COMBINED_FRACTION_NOTICE,
+    CONFIG_VALUE_FUNCTION, CONSTANT_FUNCTION, COUNT_FUNCTION, CastKind, ComparisonOperator,
+    ConstantKind, DEFINE_FUNCTION, DEFINED_CONSTANTS_FUNCTION, DEFINED_FUNCTION,
+    DEFINED_FUNCTIONS_FUNCTION, DIE_FUNCTION, ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION,
+    EXISTS_FUNCTION, EXIT_FUNCTION, ExitRequest, FILL_KEYS_FUNCTION, FILL_LIST_FUNCTION,
+    FIRST_ARRAY_FUNCTION, FLIP_ARRAY_FUNCTION, FindKind, FunctionFailure, GET_HANDLER_FUNCTION,
+    INCLUDED_FILES_FUNCTION, INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION,
+    INI_SET_FUNCTION, KeyUse, LOADED_FILE_FUNCTION, MAX_HANDLER_DEPTH, MAX_NAMED_VARIABLES,
+    MEMORY_USAGE_FUNCTION, MERGE_DEEP_FUNCTION, MERGE_FUNCTION, MISSING_FUNCTION,
+    NAMED_ARGUMENT_FAILURE, NameFailure, NamedConstant, NumberValue, OWN_FUNCTION_ITEMS,
+    OWN_NAME_FILTER, OffsetReadKind, OperationFailure, PAD_ARRAY_FUNCTION, PARSE_QUANTITY_FUNCTION,
     PEAK_USAGE_FUNCTION, ParameterPlace, PhpName, PointerUse, RAND_FUNCTION,
-    REGISTER_SHUTDOWN_FUNCTION, REQUIRED_FILES_FUNCTION, RESET_PEAK_FUNCTION,
-    RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION, SIZE_FUNCTION,
+    REGISTER_SHUTDOWN_FUNCTION, REPLACE_DEEP_FUNCTION, REPLACE_ITEMS_FUNCTION,
+    REQUIRED_FILES_FUNCTION, RESET_PEAK_FUNCTION, RESTORE_HANDLER_FUNCTION, REVERSE_ARRAY_FUNCTION,
+    SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION, SIZE_FUNCTION, SLICE_ARRAY_FUNCTION,
     SPREAD_ARRAY_CALL, SPREAD_CALL, STACK_LIMIT_MESSAGE, ScopeUse, StepDirection, StepOutcome,
-    TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION,
-    ValueBuffer, ValueView, cast_value, check_argument_position, check_own_count,
-    check_special_name, combine_text_bytes, compare_loosely, compare_number_text, compare_values,
-    compute_arithmetic, compute_number_pair, compute_plain_numbers, convert_error_level,
-    convert_exit_argument, convert_time_limit, convert_to_integer_argument,
+    TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, UNIQUE_VALUES_FUNCTION, USER_CALL_FUNCTION,
+    USER_ERROR_FUNCTION, ValueBuffer, ValueView, cast_value, check_argument_position,
+    check_own_count, check_special_name, combine_text_bytes, compare_loosely, compare_number_text,
+    compare_values, compute_arithmetic, compute_number_pair, compute_plain_numbers,
+    convert_error_level, convert_exit_argument, convert_time_limit, convert_to_integer_argument,
     convert_to_text_argument, count_items, find_array_key, find_given_name, find_log_target,
     find_named_constant, find_named_function, find_own_default, find_own_name, find_own_place,
     find_rest_failure, find_text_offset, find_usage_value, find_user_level, format_float,
-    format_integer, format_value, increment_text, is_array_function, is_number_function,
-    is_text_operation, is_unshown_call, measure_text_operation, raise_whole_number,
-    read_digit_text, read_plain_number, refuse_call_values, refuse_own_argument, step_value,
-    test_condition, warn_other_container, warn_other_source, write_missing_argument,
-    write_walk_warning,
+    format_integer, format_value, increment_text, is_array_function, is_changing_function,
+    is_number_function, is_text_operation, is_unshown_call, measure_text_operation,
+    raise_whole_number, read_digit_text, read_plain_number, refuse_call_values, refuse_change_name,
+    refuse_own_argument, refuse_plain_value, step_value, test_condition, warn_other_container,
+    warn_other_source, write_missing_argument, write_walk_warning,
 };
 #[cfg(not(nphp_runtime))]
 use crate::value_rules::{
@@ -11724,8 +11728,8 @@ impl<'run> ScriptInterpreter<'run> {
                 };
                 return Err(refuse_pointer_value(pointer_use, &given_value));
             }
-            CodeInstruction::RefuseReference { pointer_use } => {
-                return Err(OperationFailure::ValueByReference(pointer_use.find_spot()).into());
+            CodeInstruction::RefuseReference { function_number } => {
+                return Err(refuse_plain_value(i64::from(function_number)).into());
             }
             CodeInstruction::RefuseUnbuilt { is_call } => {
                 return Err(InstructionFailure::DescribedFailure(String::from(
@@ -11892,6 +11896,18 @@ impl<'run> ScriptInterpreter<'run> {
             CodeInstruction::CallExtension { .. } | CodeInstruction::CallExtensionSlots { .. } => {
                 unreachable!("code from eval finds these functions by their names")
             }
+            CodeInstruction::ChangeArray {
+                target_slot,
+                changed_slot,
+                argument_slot,
+                argument_count,
+                function_place,
+                call_bits,
+            } => self.change_slot_array(
+                (target_slot, changed_slot),
+                (argument_slot, argument_count),
+                (function_place, call_bits),
+            ),
             CodeInstruction::RandomInto {
                 target_slot,
                 minimum_operand,
@@ -14489,6 +14505,12 @@ impl<'run> ScriptInterpreter<'run> {
         {
             return Err(describe_function_failure(pointer_use.refuse_dynamic_call()));
         }
+        if find_kind == FindKind::VariableCall
+            && let Some(found_number) = found_number
+            && is_changing_function(found_number)
+        {
+            return Err(describe_function_failure(refuse_change_name(found_number)));
+        }
         Ok(found_number.expect("a call finds a function, or fails"))
     }
 
@@ -15719,15 +15741,105 @@ impl<'run> ScriptInterpreter<'run> {
             array_call,
             &|argument_index| {
                 let argument_operand = &argument_items[argument_index as usize];
-                view_argument(match argument_operand.find_slot() {
+                match argument_operand.find_slot() {
                     Some(slot_index) => &slot_cells[slot_index as usize],
                     None => &constant_values[argument_operand.find_constant_index()],
-                })
+                }
             },
             self.random_source,
             &mut self.pending_message_items,
         )?;
         release_call_operands(&mut self.slot_cells, argument_items, call_bits);
+        self.give_call_result(target_slot, given_value)
+    }
+
+    /// Calls a function that changes the array of a variable
+    /// ([`CodeInstruction::ChangeArray`]).
+    #[inline(never)]
+    fn change_slot_array(
+        &mut self,
+        (target_slot, changed_slot): (u32, u32),
+        (argument_slot, argument_count): (u32, u32),
+        (function_place, call_bits): (u8, u8),
+    ) -> Result<(), InstructionFailure> {
+        let first_changed = changed_slot as usize;
+        let first_argument = argument_slot as usize;
+        let argument_range = first_argument..first_argument + argument_count as usize;
+        let [changed_cells, argument_cells] = self
+            .slot_cells
+            .get_disjoint_mut([first_changed..first_changed + 1, argument_range.clone()])
+            .expect("the array and the values are in slots of their own");
+        let function_number = find_array_number(function_place);
+        #[cfg(not(nphp_runtime))]
+        if call_bits & SPREAD_CHANGE_BIT == 0
+            && let ScriptValue::ArrayItems(changed_array) = &mut changed_cells[0]
+            && let Some(given_value) = crate::quick_changes::change_quick_array(
+                function_number,
+                changed_array,
+                argument_cells,
+                target_slot != NO_RESULT_SLOT,
+            )
+        {
+            if target_slot != NO_RESULT_SLOT {
+                self.write_slot(target_slot, given_value);
+            }
+            return Ok(());
+        }
+        if call_bits & SPREAD_CHANGE_BIT != 0
+            && let [ScriptValue::ArrayItems(listed_values)] = &mut *argument_cells
+        {
+            settle_listed(listed_values).ok_or_else(create_text_failure)?;
+        }
+        let listed_view = match &argument_cells[..] {
+            [ScriptValue::ArrayItems(listed_values)] if call_bits & SPREAD_CHANGE_BIT != 0 => {
+                Some(listed_values.find_view())
+            }
+            _ => None,
+        };
+        let array_call = ArrayCall {
+            function_number,
+            argument_count: 1 + listed_view.map_or(argument_count, |listed_view| {
+                listed_view.count_elements() as u32
+            }),
+            is_strict: call_bits & STRICT_CALL_BIT != 0,
+        };
+        if listed_view.is_some_and(|listed_view| !listed_view.is_list()) {
+            return Err(describe_function_failure(LISTED_NAME_FAILURE));
+        }
+        let read_later = |argument_index: u32| match listed_view {
+            Some(listed_view) => {
+                listed_view.read_place_items()[argument_index as usize - 1].view_value()
+            }
+            None => view_argument(&argument_cells[argument_index as usize - 1]),
+        };
+        let given_result = change_array(
+            array_call,
+            find_changed_array(&mut changed_cells[0]),
+            &read_later,
+            &|argument_index| match listed_view {
+                Some(listed_view) => Some(
+                    listed_view.read_place_items()[argument_index as usize - 1]
+                        .see_through()
+                        .clone(),
+                ),
+                None => copy_argument(&argument_cells[argument_index as usize - 1]),
+            },
+            target_slot != NO_RESULT_SLOT,
+            &mut |notice_list| keep_list_notices(notice_list, &mut self.pending_message_items),
+        );
+        let given_value = finish_array_call(array_call, given_result, &|argument_index| {
+            if argument_index == 0 {
+                view_changed_cell(&changed_cells[0])
+            } else {
+                read_later(argument_index)
+            }
+        })?;
+        for argument_cell in argument_cells {
+            argument_cell.take_value();
+        }
+        if target_slot == NO_RESULT_SLOT {
+            return self.check_messages();
+        }
         self.give_call_result(target_slot, given_value)
     }
 
@@ -16441,7 +16553,7 @@ impl<'run> ScriptInterpreter<'run> {
             };
             return give_array_value(
                 array_call,
-                &|argument_index| view_argument(&argument_values[argument_index as usize]),
+                &|argument_index| &argument_values[argument_index as usize],
                 self.random_source,
                 &mut self.pending_message_items,
             );
@@ -18037,6 +18149,7 @@ impl<'run> ScriptInterpreter<'run> {
                 | CodeInstruction::CallNamed { .. }
                 | CodeInstruction::CallExtension { .. }
                 | CodeInstruction::CallExtensionSlots { .. }
+                | CodeInstruction::ChangeArray { .. }
                 | CodeInstruction::RandomInto { .. }
         ) || matches!(
             code_instruction,
@@ -20837,6 +20950,7 @@ fn call_quick_operands(
     ) -> Option<ScriptValue> {
         call_listed!(array_call, read_item, random_source; LIST_KEYS_FUNCTION LIST_VALUES_FUNCTION COUNT_VALUES_FUNCTION
             SUM_FUNCTION PRODUCT_FUNCTION COLUMN_FUNCTION PICK_KEYS_FUNCTION RANGE_FUNCTION
+            MERGE_FUNCTION REPLACE_ITEMS_FUNCTION MERGE_DEEP_FUNCTION REPLACE_DEEP_FUNCTION COMBINE_FUNCTION FILL_LIST_FUNCTION FILL_KEYS_FUNCTION PAD_ARRAY_FUNCTION FLIP_ARRAY_FUNCTION SLICE_ARRAY_FUNCTION CHUNK_ARRAY_FUNCTION REVERSE_ARRAY_FUNCTION UNIQUE_VALUES_FUNCTION CHANGE_CASE_FUNCTION
             IN_ARRAY_FUNCTION NAMED_SEARCH_FUNCTION SEARCH_FUNCTION)
     }
     if is_array_look(array_call.function_number) {
@@ -20857,18 +20971,39 @@ fn call_quick_operands(
 /// are; PHP's warnings for it are added to `message_items`.
 fn give_array_value<'value>(
     array_call: ArrayCall,
-    read_argument: &dyn Fn(u32) -> ValueView<'value>,
+    read_item: &dyn Fn(u32) -> &'value ScriptValue,
     random_source: &mut RandomSource,
     message_items: &mut Vec<(i64, String)>,
 ) -> Result<ScriptValue, InstructionFailure> {
-    let mut give_notices = |notice_list: &NoticeList| {
-        for value_notice in notice_list.take_notices() {
-            let mut error_message = String::new();
-            let _ = value_notice.write_message(&mut error_message);
-            message_items.push((value_notice.find_level(), error_message));
-        }
-    };
-    call_array_function(array_call, read_argument, random_source, &mut give_notices)
+    let given_result = call_array_function(
+        array_call,
+        &|argument_index| view_argument(read_item(argument_index)),
+        &|argument_index| copy_argument(read_item(argument_index)),
+        random_source,
+        &mut |notice_list| keep_list_notices(notice_list, message_items),
+    );
+    finish_array_call(array_call, given_result, &|argument_index| {
+        view_argument(read_item(argument_index))
+    })
+}
+
+/// Adds PHP's warnings for a call to those that wait.
+fn keep_list_notices(notice_list: &NoticeList, message_items: &mut Vec<(i64, String)>) {
+    for value_notice in notice_list.take_notices() {
+        let mut error_message = String::new();
+        let _ = value_notice.write_message(&mut error_message);
+        message_items.push((value_notice.find_level(), error_message));
+    }
+}
+
+/// The value of a call of a function on arrays, or its error with the call
+/// a stack trace shows.
+fn finish_array_call<'value>(
+    array_call: ArrayCall,
+    given_result: GivenItem,
+    read_argument: &dyn Fn(u32) -> ValueView<'value>,
+) -> Result<ScriptValue, InstructionFailure> {
+    given_result
         .map_err(|function_failure| {
             if is_unshown_call(array_call.function_number) {
                 // PHP runs it with no call, so no trace shows one.
@@ -20892,11 +21027,36 @@ fn give_array_value<'value>(
                 &shown_values,
             )
         })
-        .and_then(|given_item| {
-            take_item(given_item).ok_or_else(|| {
-                InstructionFailure::OperationFailed(crate::script_memory::find_text_failure())
-            })
-        })
+        .and_then(|given_item| take_item(given_item).ok_or_else(create_text_failure))
+}
+
+/// The array a function changes, in a variable's slot or behind its
+/// reference; the type of what is there instead.
+fn find_changed_array(changed_cell: &mut ScriptValue) -> Result<&mut ArrayValue, &'static str> {
+    let type_name = find_given_name(view_changed_cell(changed_cell));
+    match changed_cell {
+        ScriptValue::ArrayItems(array_value) => Some(array_value),
+        ScriptValue::SharedValue(shared_value) => {
+            // Safety: the reference is live as long as the slot has it, and
+            // nothing else looks at its value while the function runs.
+            unsafe { &mut *shared_value.find_value_mut() }.find_array_mut()
+        }
+        _ => None,
+    }
+    .ok_or(type_name)
+}
+
+/// The value of a variable a function changes; no value is null, as for
+/// every variable given by reference.
+fn view_changed_cell(changed_cell: &ScriptValue) -> ValueView<'_> {
+    match changed_cell {
+        // Safety: the reference is live as long as the slot has it.
+        ScriptValue::SharedValue(shared_value) => unsafe {
+            (*shared_value.find_value_mut()).view_value()
+        },
+        ScriptValue::NoValue => ValueView::NullValue,
+        _ => view_argument(changed_cell),
+    }
 }
 
 /// A [`RunInstruction::CallNumber`]: `false`, with nothing done but for the
@@ -21756,6 +21916,16 @@ fn view_operand_in<'value>(
 #[inline(always)]
 fn view_argument(script_value: &ScriptValue) -> ValueView<'_> {
     view_value(script_value).expect("a value given to a call has one")
+}
+
+/// A copy of such a value, for an array to have; `None` past a memory
+/// limit.
+fn copy_argument(script_value: &ScriptValue) -> Option<ItemValue> {
+    let given_value = match script_value {
+        ScriptValue::SharedValue(shared_value) => return Some(shared_value.find_value().clone()),
+        script_value => script_value.clone(),
+    };
+    create_item(given_value)
 }
 
 /// A value as the rules see it; `None` for no value.

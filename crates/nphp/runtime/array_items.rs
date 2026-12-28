@@ -169,6 +169,24 @@ impl ItemValue {
         true
     }
 
+    /// As interpreter mode's.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn count_text_uses(&self, added_count: i32) -> bool {
+        if read_tag(&self.0) != TEXT_TAG {
+            return false;
+        }
+        // Safety: the tag says that the payload is a live block.
+        unsafe {
+            let use_count = &mut (*(self.0.cell_payload as *mut TextBlock)).reference_count;
+            // One written in the program counts no uses.
+            if *use_count != crate::native_layout::STATIC_COUNT {
+                *use_count = (*use_count).wrapping_add_signed(added_count as _);
+            }
+        }
+        true
+    }
+
     /// Whether it is a string or an array.
     #[inline(always)]
     pub fn is_block(&self) -> bool {

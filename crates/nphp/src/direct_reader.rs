@@ -34,8 +34,8 @@ use crate::source_words::{MarkKind, WordKind, mark, word};
 use crate::value_rules::{
     ArithmeticOperator, CastKind, ComparisonOperator, FindKind, GREATEST_PAIR_FUNCTION,
     LEAST_PAIR_FUNCTION, OWN_FUNCTION_ITEMS, OffsetReadKind, StepDirection, ValueView,
-    WRITE_HEX_FUNCTION, find_named_number, find_number_constant, is_number_function,
-    reads_values_late,
+    WRITE_HEX_FUNCTION, find_named_number, find_number_constant, is_changing_name,
+    is_number_function, reads_values_late,
 };
 use alloc::boxed::Box;
 use alloc::rc::Rc;
@@ -2685,6 +2685,7 @@ impl DirectReader<'_, '_> {
             || word_kind == word!("prev")
             || word_kind == word!("reset")
             || word_kind == word!("end")
+            || is_changing_name(word_kind.find_text())
         {
             return None;
         }

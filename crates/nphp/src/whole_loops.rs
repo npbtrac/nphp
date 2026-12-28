@@ -260,6 +260,20 @@ fn find_slot_effect(
             written_slots.extend(argument_slot..argument_slot + argument_count);
             written_slots
         }
+        CodeInstruction::ChangeArray {
+            target_slot,
+            changed_slot,
+            argument_slot,
+            argument_count,
+            ..
+        } => {
+            let mut written_slots = vec![changed_slot];
+            written_slots.extend(argument_slot..argument_slot + argument_count);
+            if target_slot != NO_RESULT_SLOT {
+                written_slots.push(target_slot);
+            }
+            written_slots
+        }
         // The runtime puts the values where the call's names say, and lets
         // go of none of them.
         CodeInstruction::CallNamed { target_slot, .. } => vec![target_slot],
@@ -482,7 +496,8 @@ fn gives_other_type(code_instruction: CodeInstruction) -> bool {
         | CodeInstruction::LoadPlacePath { .. }
         | CodeInstruction::CallExtension { .. }
         | CodeInstruction::CallArray { .. }
-        | CodeInstruction::CallExtensionSlots { .. } => true,
+        | CodeInstruction::CallExtensionSlots { .. }
+        | CodeInstruction::ChangeArray { .. } => true,
         _ => false,
     }
 }

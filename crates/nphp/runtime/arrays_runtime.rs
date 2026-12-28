@@ -30,12 +30,21 @@ mod value_types;
 #[path = "../src/float_functions.rs"]
 #[allow(dead_code)]
 mod float_functions;
+#[path = "../src/array_builders.rs"]
+mod array_builders;
+#[path = "../src/value_sorts.rs"]
+#[allow(dead_code)]
+mod value_sorts;
 #[path = "../src/array_functions.rs"]
 mod array_functions;
 #[path = "../src/array_looks.rs"]
 mod array_looks;
 #[path = "../src/quick_arrays.rs"]
 mod quick_arrays;
+#[path = "../src/quick_builds.rs"]
+mod quick_builds;
+#[path = "../src/quick_changes.rs"]
+mod quick_changes;
 #[path = "../src/number_functions.rs"]
 #[allow(dead_code)]
 mod number_functions;
@@ -111,12 +120,14 @@ mod runtime_support;
 
 use array_cells::call_with_cells;
 use array_functions::{ArrayCall, pick_index};
-use native_layout::{CALL_RULE_ADDRESS, DATA_ADDRESS};
+use native_layout::{
+    CALL_RULE_ADDRESS, CHANGE_RESULT_FACT, CHANGE_SPREAD_FACT, CHANGE_STRICT_FACT, DATA_ADDRESS,
+};
 use number_cells::NumberPair;
 use quick_arrays::call_quick_array;
 use random_source::RandomSource;
 use array_items::ItemValue;
-use value_cells::{ValueCell, view_cell};
+use value_cells::ValueCell;
 use value_types::CallRule;
 
 /// A function on arrays the script names, by its number, with the
@@ -135,8 +146,9 @@ pub unsafe extern "C" fn nphp_call_array(
     third_cell: *const ValueCell,
     call_facts: u64,
     function_number: i64,
+    fourth_cell: *const ValueCell,
 ) -> NumberPair {
-    let argument_cells = [first_cell, second_cell, third_cell];
+    let argument_cells = [first_cell, second_cell, third_cell, fourth_cell];
     let array_call = ArrayCall {
         function_number,
         argument_count: (call_facts & 0xFF) as u32,
@@ -145,7 +157,7 @@ pub unsafe extern "C" fn nphp_call_array(
     // Safety: a function reads only the values it got.
     unsafe {
         call_with_cells(array_call, &|argument_index| {
-            view_cell(argument_cells[argument_index as usize % 3])
+            &*(argument_cells[argument_index as usize % 4] as *const ItemValue)
         })
     }
 }
@@ -165,15 +177,17 @@ macro_rules! create_array_entries {
                 second_cell: *const ValueCell,
                 third_cell: *const ValueCell,
                 call_facts: u64,
+                _function_number: i64,
+                fourth_cell: *const ValueCell,
             ) -> NumberPair {
-                let argument_cells = [first_cell, second_cell, third_cell];
+                let argument_cells = [first_cell, second_cell, third_cell, fourth_cell];
                 let given_item = call_quick_array(
                     value_rules::$function_number,
                     call_facts as u8 as u32,
                     // Safety: a function reads only the values it got, and
                     // a value of an array is a cell.
                     |argument_index| unsafe {
-                        &*(argument_cells[argument_index as usize % 3] as *const ItemValue)
+                        &*(argument_cells[argument_index as usize % 4] as *const ItemValue)
                     },
                     |last_number| {
                         // Safety: the first field of the program's memory:
@@ -205,6 +219,7 @@ macro_rules! create_array_entries {
                             third_cell,
                             call_facts,
                             value_rules::$function_number,
+                            fourth_cell,
                         )
                     },
                 }
@@ -231,6 +246,20 @@ create_array_entries! {
     extern "C" fn nphp_collect_array_column(COLUMN_FUNCTION);
     extern "C" fn nphp_pick_array_keys(PICK_KEYS_FUNCTION);
     extern "C" fn nphp_create_number_range(RANGE_FUNCTION);
+    extern "C" fn nphp_merge_arrays(MERGE_FUNCTION);
+    extern "C" fn nphp_replace_array_items(REPLACE_ITEMS_FUNCTION);
+    extern "C" fn nphp_merge_deep_arrays(MERGE_DEEP_FUNCTION);
+    extern "C" fn nphp_replace_deep_items(REPLACE_DEEP_FUNCTION);
+    extern "C" fn nphp_combine_arrays(COMBINE_FUNCTION);
+    extern "C" fn nphp_fill_new_array(FILL_LIST_FUNCTION);
+    extern "C" fn nphp_fill_array_keys(FILL_KEYS_FUNCTION);
+    extern "C" fn nphp_pad_array(PAD_ARRAY_FUNCTION);
+    extern "C" fn nphp_flip_array(FLIP_ARRAY_FUNCTION);
+    extern "C" fn nphp_slice_array(SLICE_ARRAY_FUNCTION);
+    extern "C" fn nphp_split_array(CHUNK_ARRAY_FUNCTION);
+    extern "C" fn nphp_reverse_array(REVERSE_ARRAY_FUNCTION);
+    extern "C" fn nphp_find_unique_values(UNIQUE_VALUES_FUNCTION);
+    extern "C" fn nphp_change_key_case(CHANGE_CASE_FUNCTION);
     extern "C" fn nphp_plan_listed_keys(PLAN_KEYS_LOOK);
     extern "C" fn nphp_plan_listed_values(PLAN_VALUES_LOOK);
     extern "C" fn nphp_plan_value_counts(PLAN_COUNTS_LOOK);
@@ -253,6 +282,84 @@ create_array_entries! {
     extern "C" fn nphp_has_joined_key(JOINED_KEY_LOOK);
 }
 
+/// `array_push` and the others that change the array of a variable, by the
+/// function's number: what it gives, as [`nphp_call_array`]. `call_facts`
+/// has the count of the values after the array in its low half, and above
+/// it [`CHANGE_STRICT_FACT`] and the others.
+///
+/// # Safety
+/// As [`array_cells::change_with_cells`]'s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_change_array(
+    changed_cell: *mut ValueCell,
+    argument_cells: *mut ValueCell,
+    call_facts: u64,
+    function_number: i64,
+) -> NumberPair {
+    let has_fact = |call_fact: u64| call_facts & call_fact != 0;
+    // Safety: the caller's promise.
+    unsafe {
+        array_cells::change_with_cells(
+            (function_number, has_fact(CHANGE_STRICT_FACT)),
+            changed_cell,
+            (argument_cells, call_facts as u32),
+            (has_fact(CHANGE_SPREAD_FACT), has_fact(CHANGE_RESULT_FACT)),
+        )
+    }
+}
+
+/// An entry of its own for each of them, as [`create_array_entries`] makes
+/// those of the others.
+macro_rules! create_change_entries {
+    ($(extern "C" fn $entry_name:ident($function_number:ident);)*) => {
+        $(
+            /// As [`nphp_change_array`], of one function.
+            ///
+            /// # Safety
+            /// As [`nphp_change_array`]'s.
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn $entry_name(
+                changed_cell: *mut ValueCell,
+                argument_cells: *mut ValueCell,
+                call_facts: u64,
+                function_number: i64,
+            ) -> NumberPair {
+                // Safety: the caller's promise; a cell is an item's.
+                unsafe {
+                    if call_facts & CHANGE_SPREAD_FACT == 0
+                        && let Some(changed_array) =
+                            (*(changed_cell as *mut ItemValue)).find_array_mut()
+                        && let Some(given_item) = quick_changes::change_quick_array(
+                            value_rules::$function_number,
+                            changed_array,
+                            core::slice::from_raw_parts_mut(
+                                argument_cells as *mut ItemValue,
+                                call_facts as u32 as usize,
+                            ),
+                            call_facts & CHANGE_RESULT_FACT != 0,
+                        )
+                    {
+                        let given_cell = given_item.into_cell();
+                        return number_cells::give_pair(
+                            given_cell.cell_payload,
+                            given_cell.cell_tag as u8,
+                        );
+                    }
+                    nphp_change_array(changed_cell, argument_cells, call_facts, function_number)
+                }
+            }
+        )*
+    };
+}
+
+create_change_entries! {
+    extern "C" fn nphp_push_array_values(PUSH_VALUES_FUNCTION);
+    extern "C" fn nphp_pop_array_value(POP_VALUE_FUNCTION);
+    extern "C" fn nphp_shift_array_value(SHIFT_VALUE_FUNCTION);
+    extern "C" fn nphp_unshift_array_values(UNSHIFT_VALUES_FUNCTION);
+    extern "C" fn nphp_splice_array(SPLICE_ARRAY_FUNCTION);
+}
+
 /// The same function with its values in cells one after the other, however
 /// many there are: the call's file kept whether it has `strict_types`.
 ///
@@ -273,7 +380,7 @@ pub unsafe extern "C" fn nphp_call_array_list(
     // Safety: a function reads only the values it got.
     unsafe {
         call_with_cells(array_call, &|argument_index| {
-            view_cell(argument_cells.add(argument_index as usize))
+            &*(argument_cells.add(argument_index as usize) as *const ItemValue)
         })
     }
 }

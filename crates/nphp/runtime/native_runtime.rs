@@ -1436,10 +1436,8 @@ pub unsafe extern "C" fn nphp_use_pointer(
 /// `next(<value>)` of what is no variable: the length of PHP's message.
 #[cold]
 #[unsafe(no_mangle)]
-pub extern "C" fn nphp_refuse_reference(use_number: u64) -> u64 {
-    PointerUse::find_number(use_number as u8).map_or(0, |pointer_use| {
-        write_failure(OperationFailure::ValueByReference(pointer_use.find_spot()))
-    })
+pub extern "C" fn nphp_refuse_reference(function_number: i64) -> u64 {
+    write_failure(value_rules::refuse_plain_value(function_number))
 }
 
 /// PHP's warning for a `foreach` over a value that is no array; a closure

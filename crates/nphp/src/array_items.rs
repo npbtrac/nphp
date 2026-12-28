@@ -232,6 +232,19 @@ impl ScriptValue {
         matches!(self, ScriptValue::TextString(text_value) if text_value.release_shared())
     }
 
+    /// So many uses more, or less, of the block of a string: that of as
+    /// many copies of its bytes. `false`, with nothing done, for another
+    /// value.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn count_text_uses(&self, added_count: i32) -> bool {
+        let ScriptValue::TextString(text_value) = self else {
+            return false;
+        };
+        text_value.count_uses(added_count);
+        true
+    }
+
     /// Whether it is a string, an array, a reference or a closure: what is
     /// counted.
     #[inline(always)]

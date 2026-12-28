@@ -33,10 +33,20 @@ use crate::value_rules::float_power::is_path_fused;
 use crate::value_rules::{PointerUse, ValueView};
 use crate::walk_records::move_walk_records;
 
+#[path = "array_copies.rs"]
+#[allow(dead_code)]
+mod array_copies;
+#[path = "array_edits.rs"]
+#[allow(dead_code)]
+mod array_edits;
 #[path = "array_fillers.rs"]
 mod array_fillers;
 #[path = "row_keys.rs"]
 mod row_keys;
+#[allow(unused_imports)]
+pub use array_copies::{MOST_COMPARED_ITEMS, NewItems, find_first_places, keeps_list};
+#[allow(unused_imports)]
+pub use array_edits::ElementRun;
 pub use array_fillers::{
     ItemRun, ListFiller, MOST_COUNTED_ITEMS, RUN_STEP, TableFiller, TableKey, ValueCounter,
     hide_number, hide_word,
@@ -2544,6 +2554,33 @@ unsafe fn release_text_keys(array_view: ArrayView<'_>, has_texts_alone: bool) {
     }
 }
 
+/// The 8 bytes of a value beside its type, whatever they are: a block's
+/// address in a string.
+///
+/// # Safety
+/// A value is there.
+#[allow(dead_code)]
+#[inline(always)]
+unsafe fn read_item_word(item_address: *const ItemValue) -> u64 {
+    const { assert!(size_of::<ItemValue>() == 16) };
+    let word_address = item_address
+        .cast::<u8>()
+        .wrapping_add(8 - crate::array_items::MARK_OFFSET)
+        .cast::<u64>();
+    // Safety: the caller's promise. `null` has no such bytes, so the
+    // compiler is not to know anything of what is read.
+    unsafe {
+        let item_word: u64;
+        core::arch::asm!(
+            "mov {}, [{}]",
+            out(reg) item_word,
+            in(reg) word_address,
+            options(readonly, nostack, preserves_flags)
+        );
+        item_word
+    }
+}
+
 /// Lets go of the strings among the values of an array that has no array.
 ///
 /// # Safety
@@ -2552,10 +2589,27 @@ unsafe fn release_text_keys(array_view: ArrayView<'_>, has_texts_alone: bool) {
 #[cfg_attr(all(nphp_runtime, not(nphp_takes_spares)), inline(never))]
 #[cfg_attr(any(not(nphp_runtime), nphp_takes_spares), inline(always))]
 unsafe fn release_text_items(array_view: ArrayView<'_>) {
-    for place_index in 0..array_view.count_places() {
+    let place_count = array_view.count_places();
+    let mut place_index = 0;
+    while place_index < place_count {
         // Safety: the caller's promise; each is let go of once.
         unsafe {
             let item_address = array_view.find_items().add(place_index);
+            place_index += 1;
+            // One string again and again, as `array_fill` puts it there: a
+            // use at a time, each would wait for the one before it.
+            let block_word = read_item_word(item_address);
+            let mut same_count = 0;
+            while place_index < place_count
+                && read_item_word(item_address.add(same_count + 1)) == block_word
+                && (*item_address.add(same_count + 1)).is_block()
+            {
+                same_count += 1;
+                place_index += 1;
+            }
+            if same_count != 0 && !(*item_address).count_text_uses(-(same_count as i32)) {
+                place_index -= same_count;
+            }
             if !(*item_address).release_shared_text() {
                 core::ptr::drop_in_place(item_address);
             }
@@ -4858,6 +4912,12 @@ impl ArrayValue {
             return self.renew_old_empty();
         };
         self.make_own()?;
+        drop(self.remove_place(place_index));
+        Ok(())
+    }
+
+    /// Takes out the element at a place, in an array of the caller's own.
+    fn remove_place(&mut self, place_index: usize) -> ItemValue {
         // Safety: the place holds a value, and the array is ours; a
         // table's index has the place.
         unsafe {
@@ -4883,17 +4943,7 @@ impl ArrayValue {
                     // places before this one that hold nothing go with
                     // it. The next key stays, and so does the room PHP
                     // had for the list.
-                    let old_count = (*array_header).used_count;
-                    // The room of PHP's smallest array is not kept: a
-                    // list that never had more has the marks of a new
-                    // one, and takes the place of one written in the
-                    // script ([`Self::find_refilled_items`]).
-                    if u64::from(old_count) > FIRST_PHP_ROOM {
-                        let kept_exponent = old_count.next_power_of_two().trailing_zeros() as u8;
-                        (*array_header).key_marks = (*array_header)
-                            .key_marks
-                            .max(kept_exponent << KEPT_ROOM_SHIFT);
-                    }
+                    self.keep_php_room();
                     let item_start = self.find_view().find_items();
                     let mut new_count = last_place;
                     while new_count > 0 && (*item_start.add(new_count - 1)).is_unset() {
@@ -4914,9 +4964,8 @@ impl ArrayValue {
             if (*array_header).element_count == 0 {
                 self.write_shared_form(false);
             }
-            drop(old_item);
+            old_item
         }
-        Ok(())
     }
 
     /// Leaves a list of the caller's own that has a place with no element

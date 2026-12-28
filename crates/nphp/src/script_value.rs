@@ -645,6 +645,14 @@ impl Clone for TextValue {
 }
 
 impl TextValue {
+    /// So many uses more, or less, of the string: one stays at least.
+    #[inline(always)]
+    pub fn count_uses(&self, added_count: i32) {
+        // Safety: the block is live while this uses it.
+        let use_count = unsafe { &self.0.as_ref().use_count };
+        use_count.set(use_count.get().wrapping_add_signed(added_count));
+    }
+
     /// Ends this use of the string when it is not the last one: `false`,
     /// with nothing done, when it is. This is then no string any more, and
     /// is not dropped.
