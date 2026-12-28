@@ -3549,6 +3549,40 @@ Compiled, `script-epic-12.php` runs the same number of instructions as before
 (952.5 million), from a file of the same size: the 8 ms come from where the
 code stands, or from the machine.
 
+### Epic 20, story 3: measuring, comparing, searching and cutting a string (`comparison/parts-epic-20/`)
+
+Measured on Dec 28, 2026 on the Xeon at 2.10 GHz, PHP 8.5.13 as `php -n`,
+15 rounds, in turn. "Before" is the branch below this one, which refuses
+these functions.
+
+| Script | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| Searching: `strpos`, `str_contains`, `substr_count` and the like (`searched-texts.php`) | 289.9 ms, 24,092 KiB | 165.8 ms (**57.2%**), 2,980 KiB (12.4%) | 135.8 ms (**46.8%**), 496 KiB (2.1%) |
+| Cutting: `substr`, `strstr`, `substr_replace` and the like (`cut-texts.php`) | 444.2 ms, 24,092 KiB | 223.2 ms (**50.2%**), 3,312 KiB (13.7%) | 155.1 ms (**34.9%**), 560 KiB (2.3%) |
+| Comparing: `strcmp`, `strnatcmp`, `substr_compare` and the like (`compared-texts.php`) | 364.8 ms, 24,112 KiB | 164.4 ms (45.1%), 3,048 KiB (12.6%) | 153.1 ms (**42.0%**), 556 KiB (2.3%) |
+| `strtok`, `str_word_count`, `count_chars`, `ord`, `chr` (`split-texts.php`) | 314.7 ms, 24,220 KiB | 139.2 ms (44.2%), 3,436 KiB (14.2%) | 130.4 ms (**41.4%**), 496 KiB (2.0%) |
+| `version_compare` (`compared-versions.php`) | 395.4 ms, 24,060 KiB | 128.3 ms (32.4%), 3,096 KiB (12.9%) | 117.5 ms (**29.7%**), 428 KiB (1.8%) |
+| `script-epic-20.php` with them | 1,515.7 ms, 24,272 KiB | 676.5 ms (44.6%), 3,604 KiB (14.8%) | 369.4 ms (24.4%), 664 KiB (2.7%) |
+| `script-overall.php` with them | 4,616.0 ms, 23,416 KiB | 2,233.5 ms (48.4%), 4,404 KiB (18.8%) | 1,109.6 ms (24.0%), 1,244 KiB (5.3%) |
+
+Seven times are over their goal (50% interpreted, 25% compiled), all in the
+new parts; every part keeps to its memory goals. `script-overall.php` is at
+its goals, not safely under them: three rounds of measuring that day gave
+47.2%, 50.4% and 48.4% interpreted, and 22.8%, 26.5% and 24.0% compiled.
+
+A string of at most 16 bytes is searched with one read. That took
+`script-epic-20.php` from 25.1% to 24.4% compiled (4.6% fewer instructions).
+
+Scripts that don't use them, before and with them, 5 rounds, the middle value:
+
+| Script | PHP | Interpreter mode before | now | Compiler mode before | now |
+|---|---|---|---|---|---|
+| `script-epic-12.php` | 1,040 ms | 351 ms | 339 ms | 108 ms | 105 ms |
+| `script-epic-17.php` | 2,371 ms | 817 ms | 813 ms | 313 ms | 338 ms |
+| `script-epic-19.php` | 1,255 ms | 433 ms | 439 ms | 225 ms | 223 ms |
+| `script-epic-20.php` as it was | 1,330 ms | 567 ms | 577 ms | 324 ms | 326 ms |
+| `script-epic-21.php` | 6,195 ms | 1,599 ms | 1,575 ms | 1,063 ms | 1,089 ms |
+
 ### Epic 20, story 2: printing a value (`comparison/parts-epic-20/`)
 
 Measured on Dec 28, 2026 on the Xeon at 2.10 GHz, PHP 8.5.13 as `php -n`,
