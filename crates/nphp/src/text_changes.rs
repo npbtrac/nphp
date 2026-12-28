@@ -27,9 +27,6 @@ use core::mem::ManuallyDrop;
 const TRIMMED_BYTES: u64 = 1 << b' ' | 1 << b'\n' | 1 << b'\r' | 1 << b'\t' | 1 << 0x0B | 1;
 /// The bytes after which `ucwords` starts a word: `" \t\r\n\f\v"`.
 const WORD_ENDS: &[u8] = b" \t\r\n\x0C\x0B";
-/// The most bytes `str_pad` or `str_repeat` writes one by one or a block at
-/// a time.
-const SHORT_SIZE: usize = 32;
 
 /// `STR_PAD_LEFT`, `STR_PAD_RIGHT` and `STR_PAD_BOTH`.
 const PAD_LEFT: i64 = 0;

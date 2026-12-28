@@ -568,9 +568,10 @@ const _: () = assert!(find_class(LARGEST_CLASS_SIZE) == CLASS_COUNT - 1);
 const _: () = assert!(find_class_size(CLASS_COUNT - 1) == LARGEST_CLASS_SIZE);
 // Every size is a multiple of 8: `copy_whole_text` writes up to the next one.
 const _: () = {
+    assert!(TEXT_HEADER_SIZE.is_multiple_of(8));
     let mut class_index = 0;
     while class_index < CLASS_COUNT {
-        assert!(find_class_size(class_index) % 8 == 0 && TEXT_HEADER_SIZE % 8 == 0);
+        assert!(find_class_size(class_index).is_multiple_of(8));
         class_index += 1;
     }
 };
