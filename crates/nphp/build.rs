@@ -36,6 +36,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(nphp_takes_spares)");
     println!("cargo::rustc-check-cfg=cfg(nphp_shares_writers)");
     println!("cargo::rustc-check-cfg=cfg(nphp_lacks_arrays)");
+    println!("cargo::rustc-check-cfg=cfg(nphp_lacks_texts)");
     println!("cargo::rerun-if-changed=used_runtime_functions.txt");
     order_hot_functions();
     let output_folder = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
@@ -70,6 +71,11 @@ fn main() {
         (
             "arrays_runtime",
             native_layout::ARRAYS_RUNTIME_ADDRESS,
+            &[][..],
+        ),
+        (
+            "texts_runtime",
+            native_layout::TEXTS_RUNTIME_ADDRESS,
             &[][..],
         ),
         (
@@ -139,9 +145,11 @@ fn build_runtime_piece(
                 "--cfg",
                 "nphp_shares_writers",
             ][..],
-            "arrays_runtime" => &["--cfg", "nphp_takes_spares"],
-            // The other pieces have none of PHP's functions on arrays.
-            _ => &["--cfg", "nphp_lacks_arrays"],
+            "arrays_runtime" => &["--cfg", "nphp_takes_spares", "--cfg", "nphp_lacks_texts"],
+            "texts_runtime" => &["--cfg", "nphp_lacks_arrays"],
+            // The other pieces have none of PHP's functions on arrays, nor
+            // of those that print or format.
+            _ => &["--cfg", "nphp_lacks_arrays", "--cfg", "nphp_lacks_texts"],
         })
         .arg(format!("runtime/{source_name}.rs"))
         .arg(format!("--emit=link={}", library_path.display()))

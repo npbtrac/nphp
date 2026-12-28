@@ -47,7 +47,7 @@ use crate::value_rules::PICK_KEYS_FUNCTION;
 use crate::value_rules::float_power::convert_whole;
 use crate::value_rules::{
     CastKind, IS_FINITE_FUNCTION, IS_INFINITE_FUNCTION, IS_NAN_FUNCTION, MERSENNE_RAND_FUNCTION,
-    NumberValue, ValueView, cast_value, is_integer_range, read_first_digits,
+    NumberValue, ValueView, cast_value, is_integer_range, is_text_function, read_first_digits,
 };
 use crate::value_types::TypeSet;
 use alloc::boxed::Box;
@@ -2372,7 +2372,8 @@ fn is_aside_step(run_instruction: &RunInstruction) -> bool {
     }
     #[cfg(not(nphp_runtime))]
     if let RunInstruction::CallArray { function_place, .. } = *run_instruction {
-        return find_array_number(function_place) != PICK_KEYS_FUNCTION;
+        let function_number = find_array_number(function_place);
+        return function_number != PICK_KEYS_FUNCTION && !is_text_function(function_number);
     }
     matches!(
         run_instruction,

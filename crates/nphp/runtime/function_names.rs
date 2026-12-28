@@ -40,7 +40,7 @@ use crate::native_layout::{FUNCTION_ENTRIES_START, FUNCTION_ENTRY_SIZE, FUNCTION
 use crate::native_layout::{CALL_RULE_ADDRESS, SHARED_PARAMETER_FLAG, SHARED_REST_FLAG, SHARED_RESULT_FLAG, 
     ARRAY_TAG, ERROR_LEVEL_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_PLACE_ADDRESS, FAILED_CALL_TAG, FALSE_TAG, INTEGER_TAG,
     PENDING_ADDRESS,
-    NULL_TAG, ARRAY_CALL_ADDRESS, NUMBER_CALL_ADDRESS, SCRATCH_ADDRESS, STORE_TAG, TEXT_TAG, TRUE_TAG, UNSET_TAG,
+    NULL_TAG, ARRAY_CALL_ADDRESS, TEXT_CALL_ADDRESS, NUMBER_CALL_ADDRESS, SCRATCH_ADDRESS, STORE_TAG, TEXT_TAG, TRUE_TAG, UNSET_TAG,
 };
 use crate::php_messages::{
     E_ALL, E_DEPRECATED, E_USER_DEPRECATED, E_USER_ERROR, E_USER_NOTICE, E_USER_WARNING, E_WARNING, NoticeList, write_log_message,
@@ -60,7 +60,7 @@ use crate::value_cells::{
     write_failure, write_stop,
 };
 use crate::value_rules::{
-    ARRAY_CALL_FUNCTION, ArgumentSpot, CALLABLE_FUNCTION, CONFIG_VALUE_FUNCTION, CONSTANT_FUNCTION, COUNT_FUNCTION, CallFailure, DEFINED_CONSTANTS_FUNCTION, DEFINED_FUNCTION, DEFINED_FUNCTIONS_FUNCTION, DEFINE_FUNCTION, DIE_FUNCTION, ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION, EVAL_FUNCTION_BASE, EXISTS_FUNCTION, EXIT_FUNCTION, ExitRequest, FindKind, FunctionFailure, GET_HANDLER_FUNCTION, GIVEN_VALUE, INCLUDED_FILES_FUNCTION, INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, LOADED_FILE_FUNCTION, MEMORY_USAGE_FUNCTION, MISSING_FUNCTION, NAMED_ARGUMENT_FAILURE, NameFilter, OWN_FUNCTION_ITEMS, OWN_NAME_FILTER, OperationFailure, PARSE_QUANTITY_FUNCTION, PEAK_USAGE_FUNCTION, PointerUse, RAND_FUNCTION, REGISTER_SHUTDOWN_FUNCTION, REQUIRED_FILES_FUNCTION, RESET_PEAK_FUNCTION, RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION, SIZE_FUNCTION, SPREAD_ARRAY_CALL, SPREAD_CALL, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView, check_argument_position, check_own_count, convert_error_level, convert_exit_argument, convert_time_limit, convert_to_integer_argument, convert_to_text_argument, count_items, find_dynamic_refusal, find_log_target, find_named_function, find_own_name, find_usage_value, find_user_level, format_integer, format_value, has_php_function, is_number_function, is_same_function_name, refuse_call_values, refuse_own_argument, is_array_function,
+    ARRAY_CALL_FUNCTION, ArgumentSpot, CALLABLE_FUNCTION, CONFIG_VALUE_FUNCTION, CONSTANT_FUNCTION, COUNT_FUNCTION, CallFailure, DEFINED_CONSTANTS_FUNCTION, DEFINED_FUNCTION, DEFINED_FUNCTIONS_FUNCTION, DEFINE_FUNCTION, DIE_FUNCTION, ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION, EVAL_FUNCTION_BASE, EXISTS_FUNCTION, EXIT_FUNCTION, ExitRequest, FindKind, FunctionFailure, GET_HANDLER_FUNCTION, GIVEN_VALUE, INCLUDED_FILES_FUNCTION, INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, LOADED_FILE_FUNCTION, MEMORY_USAGE_FUNCTION, MISSING_FUNCTION, NAMED_ARGUMENT_FAILURE, NameFilter, OWN_FUNCTION_ITEMS, OWN_NAME_FILTER, OperationFailure, PARSE_QUANTITY_FUNCTION, PEAK_USAGE_FUNCTION, PointerUse, RAND_FUNCTION, REGISTER_SHUTDOWN_FUNCTION, REQUIRED_FILES_FUNCTION, RESET_PEAK_FUNCTION, RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION, SIZE_FUNCTION, SPREAD_ARRAY_CALL, SPREAD_CALL, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView, check_argument_position, check_own_count, convert_error_level, convert_exit_argument, convert_time_limit, convert_to_integer_argument, convert_to_text_argument, count_items, find_dynamic_refusal, find_log_target, find_named_function, find_own_name, find_usage_value, find_user_level, format_integer, format_value, has_php_function, is_number_function, is_same_function_name, refuse_call_values, refuse_own_argument, is_array_function, is_text_function,
 };
 
 /// More bytes than the longest name of PHP's functions has.
@@ -1026,17 +1026,22 @@ unsafe fn resolve_own_call(
 ) -> u64 {
     let argument_cells = call_state.argument_cells as *const ValueCell;
     let is_array = is_array_function(call_state.function_number);
-    if is_array || is_number_function(call_state.function_number, call_state.argument_count as u32)
+    let is_text = is_text_function(call_state.function_number);
+    if is_array || is_text || is_number_function(call_state.function_number, call_state.argument_count as u32)
     {
         // PHP's warnings of finding the function come first.
         keep_notices(notice_list);
         // Safety: a program that can call a function by a name the script
-        // works out carries the piece for numbers and the one for arrays,
+        // works out carries the pieces for numbers, arrays and formats,
         // whose routines it put in these fields when it started; the cells
         // are the call's.
         let given_pair = unsafe {
             let call_routine: NumberCallRoutine =
-                core::mem::transmute(*(if is_array { ARRAY_CALL_ADDRESS } else { NUMBER_CALL_ADDRESS } as *const u64));
+                core::mem::transmute(*(match (is_array, is_text) {
+                    (true, _) => ARRAY_CALL_ADDRESS,
+                    (_, true) => TEXT_CALL_ADDRESS,
+                    _ => NUMBER_CALL_ADDRESS,
+                } as *const u64));
             call_routine(argument_cells, call_state.argument_count, call_state.function_number)
         };
         if given_pair.second_number as u8 == FAILED_CALL_TAG {

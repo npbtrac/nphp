@@ -19,10 +19,10 @@ use super::{
     LevelJumps, PairOperation, SideRank, ValueOperand, cast_constant, create_pair_place,
     create_place, test_constant, turn_sides,
 };
-use crate::array_functions::takes_count;
 use crate::direct_lexer::{DirectKind, DirectToken, DirectTokens, read_direct_tokens};
 use crate::extension_registry::{find_constant, find_function_name};
 use crate::scope_names::ScopeNames;
+use crate::script_bytecode::takes_placed_count;
 use crate::script_program::{
     AssignTarget, CombineOperator, LogicOperator, PlainFinder, ScriptConstant, ScriptFile,
     ScriptFunction, ScriptProgram, UnsetScope,
@@ -2647,13 +2647,13 @@ impl DirectReader<'_, '_> {
             }
         }
         self.expect_mark(mark!(")"))?;
-        self.block_compiler
-            .settle_written_search(&mut call_operands, function_number);
+        let (call_instruction, call_place) = self.block_compiler.create_placed_call(
+            &mut call_operands,
+            function_number,
+            line_number,
+        );
         Some(PendingValue::create_called(
-            PendingKind::LastInstruction(
-                call_operands.create_array_call(function_number, 0),
-                create_place(line_number, call_operands.operand_lines),
-            ),
+            PendingKind::LastInstruction(call_instruction, call_place),
             line_number,
         ))
     }
@@ -2706,6 +2706,7 @@ impl DirectReader<'_, '_> {
             || word_kind == word!("reset")
             || word_kind == word!("end")
             || word_kind == word!("settype")
+            || (word_kind == word!("sscanf") && argument_count > 2)
         {
             return None;
         }
@@ -2761,7 +2762,7 @@ impl DirectReader<'_, '_> {
             ));
         }
         if let Some(function_number) = find_word_number(word_kind)
-            && takes_count(function_number, argument_count)
+            && takes_placed_count(function_number, argument_count)
         {
             return self.read_array_call(
                 find_named_number(function_number, argument_count),

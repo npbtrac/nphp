@@ -51,6 +51,7 @@ use crate::number_functions::{
     GivenNumber, NumberCall, call_number_function, convert_shown_value, pick_extreme,
     pick_plain_number, write_digits,
 };
+use crate::own_arguments::OwnCall;
 use crate::path_store::PathStore;
 use crate::php_messages::{
     E_DEPRECATED, E_ERROR, E_NOTICE, E_USER_ERROR, E_WARNING, FrameItem, NoticeList, ReportHead,
@@ -98,6 +99,9 @@ use crate::slot_paths::{
     describe_missing_key, find_unset_slot, give_read_value, read_slot_path,
 };
 use crate::source_files::{FileCheck, OpenedFile, read_file_second};
+use crate::text_functions::{
+    CallOutlet, call_text_function, convert_shown_text, count_shown_values, read_shown_value,
+};
 use crate::value_rules::MERSENNE_RAND_FUNCTION;
 use crate::value_rules::float_power::{choose_bits, convert_whole};
 use crate::value_rules::{
@@ -124,10 +128,10 @@ use crate::value_rules::{
     find_log_target, find_named_constant, find_named_function, find_own_default, find_own_name,
     find_own_place, find_rest_failure, find_text_offset, find_usage_value, find_user_level,
     format_float, format_integer, format_value, increment_text, is_array_function,
-    is_number_function, is_text_operation, is_unshown_call, measure_text_operation,
-    raise_whole_number, read_digit_text, read_plain_number, refuse_call_values,
-    refuse_own_argument, step_value, test_condition, warn_other_container, warn_other_source,
-    write_missing_argument, write_walk_warning,
+    is_number_function, is_text_function, is_text_operation, is_unshown_call,
+    measure_text_operation, raise_whole_number, read_digit_text, read_plain_number,
+    refuse_call_values, refuse_own_argument, step_value, test_condition, warn_other_container,
+    warn_other_source, write_missing_argument, write_walk_warning,
 };
 #[cfg(not(nphp_runtime))]
 use crate::value_rules::{
@@ -1310,6 +1314,7 @@ fn create_interpreter<'run>(
         notice_list: NoticeList::default(),
         pending_message_items: Vec::new(),
         user_message_text: None,
+        waiting_output: Vec::new(),
         late_result: None,
         running_block: 0,
         include_record_items: Vec::new(),
@@ -2361,6 +2366,20 @@ enum OutputTarget<'run> {
     /// What code from `eval` printed, until it goes to the interpreter
     /// that runs the `eval`: when that code ends, or calls back.
     OutputBuffer(Vec<u8>),
+}
+
+impl OutputTarget<'_> {
+    fn write_output(&mut self, output_bytes: &[u8]) -> Result<(), RunStop> {
+        match self {
+            OutputTarget::OutputSink(output_sink) => output_sink
+                .write_all_bytes(output_bytes)
+                .map_err(RunStop::OutputFailure),
+            OutputTarget::OutputBuffer(output_buffer) => {
+                output_buffer.extend_from_slice(output_bytes);
+                Ok(())
+            }
+        }
+    }
 }
 
 /// The interpreter that runs code from `eval` (or calls one of its
@@ -6164,6 +6183,9 @@ struct ScriptInterpreter<'run> {
     /// index), kept as the script's string: its handler takes it with no
     /// copy, and the message waiting is empty.
     user_message_text: Option<(usize, TextValue)>,
+    /// What a function prints after the messages that wait
+    /// ([`InterpreterOutlet`]).
+    waiting_output: Vec<u8>,
     /// The slot and the value of a call that gave messages: written once
     /// they are shown, as an error handler may read or write the variable
     /// before.
@@ -15632,18 +15654,33 @@ impl<'run> ScriptInterpreter<'run> {
         }
         let slot_cells = &self.slot_cells;
         let constant_values = &self.constant_values;
-        let given_value = give_array_value(
-            array_call,
-            &|argument_index| {
-                let argument_operand = &argument_items[argument_index as usize];
-                view_argument(match argument_operand.find_slot() {
-                    Some(slot_index) => &slot_cells[slot_index as usize],
-                    None => &constant_values[argument_operand.find_constant_index()],
-                })
-            },
-            self.random_source,
-            &mut self.pending_message_items,
-        )?;
+        let read_argument = |argument_index: u32| {
+            let argument_operand = &argument_items[argument_index as usize];
+            view_argument(match argument_operand.find_slot() {
+                Some(slot_index) => &slot_cells[slot_index as usize],
+                None => &constant_values[argument_operand.find_constant_index()],
+            })
+        };
+        let given_value = if is_text_function(array_call.function_number) {
+            give_text_value(
+                array_call,
+                &read_argument,
+                &mut InterpreterOutlet {
+                    message_items: &mut self.pending_message_items,
+                    notice_list: &self.notice_list,
+                    output_target: &mut self.output_target,
+                    waiting_output: &mut self.waiting_output,
+                    output_failure: None,
+                },
+            )?
+        } else {
+            give_array_value(
+                array_call,
+                &read_argument,
+                self.random_source,
+                &mut self.pending_message_items,
+            )?
+        };
         release_call_operands(&mut self.slot_cells, argument_items, call_bits);
         self.give_call_result(target_slot, given_value)
     }
@@ -16361,6 +16398,24 @@ impl<'run> ScriptInterpreter<'run> {
                 &|argument_index| view_argument(&argument_values[argument_index as usize]),
                 self.random_source,
                 &mut self.pending_message_items,
+            );
+        }
+        if is_text_function(function_number) {
+            let text_call = OwnCall {
+                function_number,
+                argument_count: argument_values.len() as u32,
+                is_strict,
+            };
+            return give_text_value(
+                text_call,
+                &|argument_index| view_argument(&argument_values[argument_index as usize]),
+                &mut InterpreterOutlet {
+                    message_items: &mut self.pending_message_items,
+                    notice_list: &self.notice_list,
+                    output_target: &mut self.output_target,
+                    waiting_output: &mut self.waiting_output,
+                    output_failure: None,
+                },
             );
         }
         let argument_view =
@@ -18391,6 +18446,7 @@ impl<'run> ScriptInterpreter<'run> {
         // given back for the next warnings.
         let mut message_items = core::mem::take(&mut self.pending_message_items);
         let mut user_message_text = self.user_message_text.take();
+        let waiting_output = core::mem::take(&mut self.waiting_output);
         for (message_index, (mut message_level, mut error_message)) in
             message_items.drain(..).enumerate()
         {
@@ -18436,6 +18492,9 @@ impl<'run> ScriptInterpreter<'run> {
         }
         if self.pending_message_items.is_empty() {
             self.pending_message_items = message_items;
+        }
+        if !waiting_output.is_empty() {
+            return self.write_output(&waiting_output);
         }
         Ok(())
     }
@@ -19088,15 +19147,7 @@ impl<'run> ScriptInterpreter<'run> {
     }
 
     fn write_output(&mut self, output_bytes: &[u8]) -> Result<(), RunStop> {
-        match &mut self.output_target {
-            OutputTarget::OutputSink(output_sink) => output_sink
-                .write_all_bytes(output_bytes)
-                .map_err(RunStop::OutputFailure),
-            OutputTarget::OutputBuffer(output_buffer) => {
-                output_buffer.extend_from_slice(output_bytes);
-                Ok(())
-            }
-        }
+        self.output_target.write_output(output_bytes)
     }
 
     /// Gives what code from `eval` printed so far to the interpreter that
@@ -27140,6 +27191,75 @@ impl HandlerValue {
             (Some(handler_name), _) => ScriptValue::TextString(handler_name),
             (None, Some(closure_value)) => ScriptValue::ClosureItem(closure_value),
             (None, None) => ScriptValue::NullValue,
+        }
+    }
+}
+
+/// Where a function of `text_functions.rs` prints and warns: what it prints
+/// goes out at once, or after the messages that wait.
+struct InterpreterOutlet<'run, 'target> {
+    message_items: &'run mut Vec<(i64, String)>,
+    notice_list: &'run NoticeList,
+    output_target: &'run mut OutputTarget<'target>,
+    waiting_output: &'run mut Vec<u8>,
+    /// Why the output could not be written.
+    output_failure: Option<RunStop>,
+}
+
+impl CallOutlet for InterpreterOutlet<'_, '_> {
+    fn give_notices(&mut self, notice_list: &NoticeList) {
+        for value_notice in notice_list.take_notices() {
+            let mut error_message = String::new();
+            let _ = value_notice.write_message(&mut error_message);
+            self.message_items
+                .push((value_notice.find_level(), error_message));
+        }
+    }
+
+    fn print_bytes(&mut self, printed_bytes: &[u8]) {
+        if !self.message_items.is_empty() || self.notice_list.has_notices() {
+            self.waiting_output.extend_from_slice(printed_bytes);
+        } else if self.output_failure.is_none() {
+            self.output_failure = self.output_target.write_output(printed_bytes).err();
+        }
+    }
+}
+
+/// What a function that prints or formats gives, whose values are looked at
+/// where they are.
+#[inline(never)]
+fn give_text_value<'value>(
+    text_call: OwnCall,
+    read_argument: &dyn Fn(u32) -> ValueView<'value>,
+    interpreter_outlet: &mut InterpreterOutlet<'_, '_>,
+) -> Result<ScriptValue, InstructionFailure> {
+    let given_result = call_text_function(text_call, read_argument, interpreter_outlet);
+    if let Some(run_stop) = interpreter_outlet.output_failure.take() {
+        return Err(InstructionFailure::RunStopped(run_stop));
+    }
+    match given_result {
+        Ok(given_item) => take_item(given_item).ok_or_else(|| {
+            InstructionFailure::OperationFailed(crate::script_memory::find_text_failure())
+        }),
+        Err(function_failure) => {
+            let shown_values: Vec<ScriptValue> = (0..count_shown_values(text_call, read_argument))
+                .map(|argument_index| {
+                    let value_view = read_shown_value(text_call, argument_index, read_argument);
+                    let mut value_buffer = ValueBuffer::default();
+                    let shown_view = convert_shown_text(
+                        text_call.function_number,
+                        &function_failure,
+                        argument_index,
+                        (value_view, &mut value_buffer),
+                    );
+                    create_view_value(shown_view.unwrap_or(value_view))
+                })
+                .collect();
+            Err(fail_function_call(
+                function_failure,
+                find_own_name(text_call.function_number).unwrap_or("?"),
+                &shown_values,
+            ))
         }
     }
 }

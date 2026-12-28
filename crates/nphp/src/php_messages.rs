@@ -259,9 +259,24 @@ pub enum ValueNotice {
     /// One of a function on arrays alone.
     #[cfg(not(nphp_lacks_arrays))]
     ArrayCall(ArrayNotice),
+    /// One of a function that formats a value.
+    #[cfg(not(nphp_lacks_texts))]
+    TextCall(TextNotice),
     /// `count($list, COUNT_RECURSIVE)` came to an array it is in: the
     /// function's name.
     FoundRecursion(&'static str),
+}
+
+/// What PHP's functions that format a value warn of (`text_functions.rs`),
+/// but for what others do too: [`ArrayNotice`]'s way.
+#[cfg(not(nphp_lacks_texts))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TextNotice {
+    /// More digits after the point than PHP works out: the function, and
+    /// how many were asked for.
+    LongPrecision(&'static str, i64),
+    /// `var_export` of an array inside itself.
+    CircularValue,
 }
 
 /// What PHP's functions on arrays warn of, but for what others do too. The
@@ -317,6 +332,8 @@ impl ValueNotice {
             | ValueNotice::NullArrayKey
             | ValueNotice::ZeroNegativePower => E_DEPRECATED,
             ValueNotice::ClosureText | ValueNotice::ClosureContainer => THROWN_LEVEL,
+            #[cfg(not(nphp_lacks_texts))]
+            ValueNotice::TextCall(TextNotice::LongPrecision(..)) => E_NOTICE,
             _ => E_WARNING,
         }
     }
@@ -430,6 +447,17 @@ impl ValueNotice {
             }
             #[cfg(not(nphp_lacks_arrays))]
             ValueNotice::ArrayCall(array_notice) => array_notice.write_text(message_writer),
+            #[cfg(not(nphp_lacks_texts))]
+            ValueNotice::TextCall(TextNotice::LongPrecision(function_name, given_precision)) => {
+                write!(
+                    message_writer,
+                    "{function_name}(): Requested precision of {given_precision} digits was truncated to PHP maximum of 53 digits"
+                )
+            }
+            #[cfg(not(nphp_lacks_texts))]
+            ValueNotice::TextCall(TextNotice::CircularValue) => {
+                message_writer.write_str("var_export does not handle circular references")
+            }
             ValueNotice::EmptyDecrement => {
                 message_writer.write_str("Decrement on empty string is deprecated as non-numeric")
             }
