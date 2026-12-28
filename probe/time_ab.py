@@ -7,12 +7,8 @@ def add(b,f,k,s):
     n='%s.%s.%s.%d'%(b,f,k,s); e=dict(os.environ,PROBE_MASK=str(k),PROBE_SHIFT=str(s))
     subprocess.run(['./nphp-'+b,'compile','-n','../comparison/%s.php'%f,'-o',n],stdout=subprocess.DEVNULL,env=e,check=True); P.append((n,b,f,k,s))
 add('main','script-epic-18',0,0)
-for k in (0,1,2,4,3,7):
-    for s in (0,7,18,29,45): add('new','script-epic-18',k,s)
-for f in ('script-epic-17','script-epic-21','script-overall'):
-    add('main',f,0,0)
-    for k in (0,1,3,7):
-        for s in (0,18,45): add('new',f,k,s)
+for k in (0,2,3):
+    for s in (0,3,7,11,18,22,29,34,40,45,51,58): add('new','script-epic-18',k,s)
 R={}
 for i in range(7):
     for p in P:
