@@ -1936,8 +1936,11 @@ impl TextValue {
     }
 }
 
-/// In a compiled program the code that arrives while it runs is never
-/// beside `&` (it is refused), so none of its variables is a reference.
+/// In a compiled program, code that arrives while it runs is refused where
+/// it would share a variable with the script. A function it declares may use
+/// `&`, and its slots may be references then, whose values aren't of this
+/// type: the steps of such variables look through them (`shared_steps.rs`),
+/// and no other step meets one.
 #[cfg(nphp_runtime)]
 impl ScriptValue {
     #[inline(always)]
@@ -1955,6 +1958,7 @@ impl ScriptValue {
         self.clone()
     }
 
+    /// The value as an array's element: never, in this program.
     #[inline(always)]
     pub fn find_item_mut(&mut self) -> Option<&mut crate::array_items::ItemValue> {
         None
@@ -1962,7 +1966,7 @@ impl ScriptValue {
 
     #[inline(always)]
     pub fn is_reference(&self) -> bool {
-        false
+        matches!(self, ScriptValue::SharedValue(_))
     }
 }
 

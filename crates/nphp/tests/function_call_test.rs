@@ -283,6 +283,33 @@ fn stop_where_php_stops() {
     );
 }
 
+/// A function that includes a file which calls it again, without end, runs
+/// out of memory as calls do, in both modes.
+#[test]
+fn stop_endless_includes() {
+    let run_answer = run_both_modes(
+        "endless-includes",
+        &[
+            (
+                "main.php",
+                "<?php\nfunction load_part() { include 'part.php'; return 1; }\necho 'before';\nload_part();\n",
+            ),
+            ("part.php", "<?php\nload_part();\n"),
+        ],
+    );
+    assert_eq!(
+        run_answer.exit_code,
+        Some(FAILURE_EXIT_CODE),
+        "{run_answer:?}"
+    );
+    assert!(
+        run_answer.output_text.starts_with(
+            "before\nFatal error: Allowed memory size of 134217728 bytes exhausted (tried to allocate 80 bytes) in "
+        ),
+        "{run_answer:?}"
+    );
+}
+
 /// Small functions are copied into their callers, and calls of plain
 /// variables run in one step: a failure still names the caller's
 /// variable and line, or the function's line, in both modes.

@@ -255,7 +255,10 @@ copy.
 Refused, with a message that names it:
 
 - `&` in a script with `eval`, or with an `include` whose name is worked
-  out, and in the code of those. In interpreter mode, which looks at a
+  out, and in the code of those, but for a function that code declares:
+  it may use `&` with its own variables, their elements and names, in
+  `foreach` and closures too, not for its parameters or what it gives. In
+  interpreter mode, which looks at a
   file again when its `include` runs, a script with `&`, `global` or
   `static` stops when a file changed since it was read;
 - `EXTR_REFS`;

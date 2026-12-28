@@ -2518,8 +2518,8 @@ impl ScopeVariables for FrameScope<'_, '_> {
     ) -> Result<(), ScopeFailure> {
         let new_value = read_item(item_value).ok_or(ScopeFailure::MemoryShortage)?;
         self.script_interpreter
-            .write_through(variable_place as u32, new_value);
-        Ok(())
+            .write_through(variable_place as u32, new_value)
+            .ok_or(ScopeFailure::MemoryShortage)
     }
 }
 
@@ -6046,6 +6046,11 @@ struct IncludeRecord {
     instruction_index: usize,
     file_index: usize,
     include_kind: IncludeKind,
+    /// Where the file's value goes.
+    target_slot: u32,
+    /// Whether the file's block runs: it does once the block with the
+    /// `include` was left.
+    is_started: bool,
 }
 
 struct ScriptInterpreter<'run> {
@@ -6489,6 +6494,7 @@ impl<'run> ScriptInterpreter<'run> {
     }
 
     fn run_calls_above(&mut self, mut block_index: usize, call_base: usize) -> Result<(), RunStop> {
+        let include_base = self.include_record_items.len();
         let mut run_instruction_items: &'run [RunInstruction] = &self.run_block_items[block_index];
         let mut start_index = 0;
         loop {
@@ -6497,6 +6503,13 @@ impl<'run> ScriptInterpreter<'run> {
                     block_index = function_block;
                     run_instruction_items = &self.run_block_items[function_block];
                     start_index = 0;
+                }
+                BlockExit::BlockEnded
+                    if self.include_record_items.len() > include_base
+                        && let Some(next_place) = self.turn_include() =>
+                {
+                    (block_index, start_index) = next_place;
+                    run_instruction_items = &self.run_block_items[block_index];
                 }
                 BlockExit::BlockEnded if self.call_record_items.len() == call_base => {
                     return Ok(());
@@ -6511,6 +6524,32 @@ impl<'run> ScriptInterpreter<'run> {
                 }
             }
         }
+    }
+
+    /// After a block ended: where the run goes on, when it ended to start
+    /// the file of an `include`, or was that file's.
+    #[cold]
+    #[inline(never)]
+    fn turn_include(&mut self) -> Option<(usize, usize)> {
+        let include_record = self.include_record_items.last_mut()?;
+        if !include_record.is_started {
+            include_record.is_started = true;
+            return Some((include_record.file_index, 0));
+        }
+        if include_record.call_count != self.call_record_items.len() {
+            return None;
+        }
+        let include_record = self.include_record_items.pop()?;
+        self.release_frame_memory(0);
+        let file_value = self
+            .file_return_value
+            .take()
+            .unwrap_or(ScriptValue::IntegerNumber(1));
+        self.write_slot(include_record.target_slot, file_value);
+        Some((
+            include_record.block_index,
+            include_record.instruction_index + 1,
+        ))
     }
 
     /// A call is ready (its record is on top): the caller goes on at
@@ -11846,24 +11885,24 @@ impl<'run> ScriptInterpreter<'run> {
                     .borrow_mut()
                     .included_store
                     .mark_included(canonical_path);
-                let file_value = if include_kind.is_once() && was_included {
-                    ScriptValue::BooleanValue(true)
+                if include_kind.is_once() && was_included {
+                    self.write_slot(target_slot, ScriptValue::BooleanValue(true));
                 } else {
+                    self.reserve_frame_memory(0)?;
                     self.include_record_items.push(IncludeRecord {
                         call_count: self.call_record_items.len(),
                         block_index: self.running_block,
                         instruction_index: code_index,
                         file_index: file_index as usize,
                         include_kind,
+                        target_slot,
+                        is_started: false,
                     });
-                    self.run_block(file_index as usize)
-                        .map_err(InstructionFailure::RunStopped)?;
-                    self.include_record_items.pop();
-                    self.file_return_value
-                        .take()
-                        .unwrap_or(ScriptValue::IntegerNumber(1))
-                };
-                self.write_slot(target_slot, file_value);
+                    // Past every block's end: [`Self::turn_include`] goes on
+                    // in the file, so files that include each other don't
+                    // nest here.
+                    *instruction_index = usize::MAX;
+                }
                 Ok(())
             }
             CodeInstruction::StartCall { function_index } => self.start_call(function_index),
@@ -12527,6 +12566,11 @@ impl<'run> ScriptInterpreter<'run> {
                 .variable_map
                 .get_at(item_index as usize)?,
         };
+        // The value of a reference is of another type in a compiled program:
+        // the long way copies it.
+        if cfg!(nphp_runtime) && found_value.is_reference() {
+            return None;
+        }
         (!matches!(found_value, ScriptValue::NoValue)).then_some(found_value.see_through())
     }
 
@@ -12625,7 +12669,7 @@ impl<'run> ScriptInterpreter<'run> {
         let source_value = self.slot_cells[source_slot as usize].clone();
         match variable_place {
             VariablePlace::FrameSlot(variable_slot) => {
-                self.write_through(variable_slot, source_value);
+                return self.write_through(variable_slot, source_value).is_some();
             }
             VariablePlace::NamedItem(item_index) => {
                 let call_depth = self.call_depth;
@@ -12675,6 +12719,10 @@ impl<'run> ScriptInterpreter<'run> {
         };
         match found_value {
             Some(ScriptValue::NoValue) | None => Ok(None),
+            #[cfg(nphp_runtime)]
+            Some(ScriptValue::SharedValue(shared_value)) => read_item(shared_value.find_value())
+                .map(Some)
+                .ok_or_else(create_text_failure),
             Some(found_value) => Ok(Some(found_value.see_through().clone())),
         }
     }
@@ -13296,12 +13344,18 @@ impl<'run> ScriptInterpreter<'run> {
     }
 
     /// Gives a variable of the frame a value, or its reference, when it has
-    /// one.
+    /// one. `None` past a memory limit.
     #[inline(always)]
-    fn write_through(&mut self, variable_slot: u32, new_value: ScriptValue) {
-        let variable_cell = self.slot_cells[variable_slot as usize].see_through_mut();
-        let old_value = core::mem::replace(variable_cell, new_value);
+    fn write_through(&mut self, variable_slot: u32, new_value: ScriptValue) -> Option<()> {
+        let variable_cell = &mut self.slot_cells[variable_slot as usize];
+        #[cfg(nphp_runtime)]
+        if let ScriptValue::SharedValue(shared_value) = variable_cell {
+            shared_value.replace_value(create_item(new_value)?);
+            return Some(());
+        }
+        let old_value = core::mem::replace(variable_cell.see_through_mut(), new_value);
         drop(old_value);
+        Some(())
     }
 
     /// Gives the variable named `name_bytes` in the frame that runs a
@@ -13318,8 +13372,9 @@ impl<'run> ScriptInterpreter<'run> {
             .find_frame_names(frame_index)
             .find_slot_by_key(name_bytes, name_key)
         {
-            self.write_through(variable_slot, source_value);
-            return Ok(());
+            return self
+                .write_through(variable_slot, source_value)
+                .ok_or_else(create_text_failure);
         }
         let call_depth = self.call_depth;
         if self
@@ -13719,6 +13774,12 @@ impl<'run> ScriptInterpreter<'run> {
                     6 => has_value,
                     _ => true,
                 };
+                #[cfg(nphp_runtime)]
+                if is_written && let ScriptValue::SharedValue(shared_value) = variable_cell {
+                    shared_value.replace_value(item_value.clone());
+                    variable_count += 1;
+                    continue;
+                }
                 if is_written && put_item(variable_cell.see_through_mut(), item_value) {
                     variable_count += 1;
                 }
@@ -14534,7 +14595,10 @@ impl<'run> ScriptInterpreter<'run> {
                 self.leave_function(ScriptValue::NullValue);
             }
             self.slot_cells.pop();
-            self.include_record_items.truncate(include_count);
+            while self.include_record_items.len() > include_count {
+                self.include_record_items.pop();
+                self.release_frame_memory(0);
+            }
             return Err(InstructionFailure::RunStopped(run_stop));
         }
         Ok(self.slot_cells.pop().expect("the slot added for the call"))

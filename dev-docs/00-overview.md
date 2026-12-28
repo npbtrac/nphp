@@ -2029,7 +2029,10 @@ references of variables found by their names (epic 19, story 4:
 `found_shared_values.php`, `global_elements.php`, `link_orders.php`; in
 loops and copied calls: `links_in_loops.php`, `links_in_copied_calls.php`,
 `linking_handlers.php`, `settled_references.php`; functions chosen by
-such variables: `linked_functions.php`), strings chosen by `?:`
+such variables: `linked_functions.php`), references in functions that
+`eval` declares (`references_in_eval.php`, `loops_in_eval.php`), a file
+that calls the function that included it (`deep_includes.php`), strings
+chosen by `?:`
 (`chosen_strings.php`),
 the functions that look into an array (epic 21, story 1:
 `array_lookups.php`; `array_lookup_rows.php` for rows, counts and keys of
