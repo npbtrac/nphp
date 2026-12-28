@@ -686,6 +686,7 @@ fn run_tool(tool_command: &mut Command) {
 fn order_hot_functions() {
     println!("cargo::rerun-if-changed=hot_functions.txt");
     println!("cargo::rerun-if-changed=used_functions.txt");
+    println!("cargo::rerun-if-changed=looped_functions.txt");
     let is_release = std::env::var("PROFILE").is_ok_and(|profile_name| profile_name == "release");
     let is_linux_x86 = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os_name| os_name == "linux")
         && std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|arch_name| arch_name == "x86_64");
@@ -697,10 +698,13 @@ fn order_hot_functions() {
         .lines()
         .filter(|list_line| !list_line.starts_with('#') && !list_line.trim().is_empty())
         .filter_map(|list_line| list_line.split_whitespace().nth(1));
+    let looped_text =
+        std::fs::read_to_string("looped_functions.txt").expect("looped_functions.txt");
     let used_text = std::fs::read_to_string("used_functions.txt").expect("used_functions.txt");
     // A name in both lists keeps its place in the first.
     let mut listed_names = std::collections::HashSet::new();
     let symbol_text: String = hot_names
+        .chain(list_used_functions(&looped_text))
         .chain(list_used_functions(&used_text))
         .filter(|symbol_name| listed_names.insert(*symbol_name))
         .map(|symbol_name| format!("{symbol_name}\n"))

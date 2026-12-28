@@ -8,7 +8,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
-      matrix: {include: [{name: main, ref: main}, {name: new, ref: scratch-amd-probe}]}
+      matrix: {include: [{name: main, ref: main}, {name: plain, ref: 4ee4a7f109212e3313528f3da28cc1663f11f8b5}, {name: split, ref: scratch-amd-probe}]}
     steps:
       - uses: actions/checkout@v4
         with: {ref: "${{ matrix.ref }}"}
