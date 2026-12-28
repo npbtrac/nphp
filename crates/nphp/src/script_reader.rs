@@ -2175,6 +2175,11 @@ impl<'reader> FileParser<'reader> {
     fn parse_return(&mut self) -> Result<ScriptStatement, ScriptError> {
         let return_value = match self.peek_token().token_kind {
             TokenKind::PunctuationMark(mark!(";")) | TokenKind::CloseTag => None,
+            _ if self.gives_reference
+                && let Some(open_count) = self.find_added_element() =>
+            {
+                Some(self.parse_added_element(open_count)?)
+            }
             _ => Some(self.parse_expression()?),
         };
         // PHP names the line of the value's last token.
@@ -2182,12 +2187,93 @@ impl<'reader> FileParser<'reader> {
         self.check_returned_type(return_value.as_ref(), line_number)?;
         self.expect_statement_end()?;
         let return_value = match self.gives_reference {
-            true => Some(self.share_returned(return_value, line_number)?),
-            false => return_value,
+            true if !return_value
+                .as_ref()
+                .is_some_and(ScriptExpression::is_shared_element) =>
+            {
+                Some(self.share_returned(return_value, line_number)?)
+            }
+            _ => return_value,
         };
         Ok(ScriptStatement::ReturnValue {
             return_value,
             line_number,
+        })
+    }
+
+    /// Whether the value of a `return` is an element it adds, and nothing
+    /// else (`$list[]`, `($list['name'][])`): how many `(` it starts with.
+    fn find_added_element(&self) -> Option<usize> {
+        let mut token_kinds = self.token_items[self.token_offset..]
+            .iter()
+            .map(|source_token| &source_token.token_kind)
+            .peekable();
+        let mut open_count = 0;
+        while token_kinds
+            .next_if(|token_kind| matches!(token_kind, TokenKind::PunctuationMark(mark!("("))))
+            .is_some()
+        {
+            open_count += 1;
+        }
+        while token_kinds
+            .next_if(|token_kind| matches!(token_kind, TokenKind::PunctuationMark(mark!("$"))))
+            .is_some()
+        {}
+        if !matches!(token_kinds.next(), Some(TokenKind::VariableName(_))) {
+            return None;
+        }
+        let mut adds_element = false;
+        while token_kinds
+            .next_if(|token_kind| matches!(token_kind, TokenKind::PunctuationMark(mark!("["))))
+            .is_some()
+        {
+            adds_element |= matches!(
+                token_kinds.peek(),
+                Some(TokenKind::PunctuationMark(mark!("]")))
+            );
+            let mut depth_count = 1usize;
+            while depth_count > 0 {
+                match token_kinds.next()? {
+                    TokenKind::PunctuationMark(mark!("[") | mark!("(") | mark!("{"))
+                    | TokenKind::TemplateCurly
+                    | TokenKind::TemplateDollar(_) => depth_count += 1,
+                    TokenKind::PunctuationMark(mark!("]") | mark!(")") | mark!("}")) => {
+                        depth_count -= 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for _ in 0..open_count {
+            token_kinds.next_if(|token_kind| {
+                matches!(token_kind, TokenKind::PunctuationMark(mark!(")")))
+            })?;
+        }
+        (adds_element
+            && matches!(
+                token_kinds.next(),
+                Some(TokenKind::PunctuationMark(mark!(";")) | TokenKind::CloseTag)
+            ))
+        .then_some(open_count)
+    }
+
+    /// The element [`Self::find_added_element`] found.
+    fn parse_added_element(&mut self, open_count: usize) -> Result<ScriptExpression, ScriptError> {
+        let line_number = self.peek_token().line_number;
+        for _ in 0..open_count {
+            self.expect_mark(mark!("("))?;
+        }
+        let shared_target = self.parse_shared_value(line_number)?;
+        for _ in 0..open_count {
+            self.expect_mark(mark!(")"))?;
+        }
+        let Ok(element_target) = shared_target else {
+            unreachable!("a variable with keys is no call");
+        };
+        self.program_reader.find_unset_scope().changes_in_place = true;
+        Ok(ScriptExpression::ShareElement {
+            element_target,
+            is_argument: false,
         })
     }
 
