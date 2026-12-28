@@ -3194,80 +3194,101 @@ in both.
   no faster on the EPYC (`script-epic-12.php` 9% slower), and 650 KiB more
   memory for every script.
 
-**On the Xeon** (the cloud machine of the sections above), `main` and this
-branch in turn, 3 rounds, then PHP and this branch, 5 rounds; the middle
-runs. Memory is that of a fresh copy of the program:
+The numbers above are from before `main` was merged in with its closures,
+references and `eval` (`de5a17a`).
+
+**On the Xeon** (the cloud machine of the sections above), after that merge
+and with every profile written again: `main` and this branch in turn, 3
+rounds, then PHP and this branch, 5 rounds; the middle runs. Memory is that
+of a fresh copy of the program:
 
 | Script | PHP | `main`, interpreted | now | `main`, compiled | now |
 |---|---|---|---|---|---|
-| `script-epic-12.php` | 922 ms | 303 ms, 2,176 KiB | 241 ms (26.1%), 2,268 KiB | 91 ms, 236 KiB | 92 ms (9.9%), 228 KiB |
-| `script-epic-13.php` | 2,587 ms | 627 ms, 2,816 KiB | 596 ms (23.0%), 2,908 KiB | 348 ms, 364 KiB | 334 ms (12.9%), 376 KiB |
-| `script-epic-14.php` | 1,368 ms | 358 ms, 2,952 KiB | 324 ms (23.8%), 2,980 KiB | 138 ms, 296 KiB | 128 ms (9.3%), 316 KiB |
-| `script-epic-15.php` | 3,160 ms | 785 ms, 3,104 KiB | 788 ms (24.8%), 3,192 KiB | 752 ms, 1,188 KiB | 733 ms (23.2%), 1,212 KiB |
-| `script-epic-16.php` | 3,286 ms | 1,106 ms, 2,868 KiB | 1,087 ms (33.1%), 3,016 KiB | 632 ms, 528 KiB | 505 ms (15.4%), 612 KiB |
-| `script-epic-17.php` | 1,987 ms | 687 ms, 3,228 KiB | 608 ms (30.6%), 3,256 KiB | 279 ms, 616 KiB | 265 ms (13.3%), 608 KiB |
-| `script-epic-18.php` | 1,642 ms | 641 ms, 3,344 KiB | 605 ms (36.8%), 3,436 KiB | 337 ms, 584 KiB | 332 ms (20.0%), 580 KiB |
-| `script-epic-19.php` | 888 ms | 280 ms, 3,424 KiB | 261 ms (29.3%), 3,452 KiB | 120 ms, 552 KiB | 117 ms (13.2%), 568 KiB |
-| `script-epic-20.php` | 1,004 ms | 380 ms, 2,796 KiB | 346 ms (34.4%), 2,824 KiB | 185 ms, 392 KiB | 177 ms (17.6%), 488 KiB |
-| `script-epic-21.php` | 5,266 ms | 1,348 ms, 3,120 KiB | 1,339 ms (25.4%), 3,148 KiB | 924 ms, 772 KiB | 870 ms (16.5%), 660 KiB |
-| `script-epic-34.php` | 1,119 ms | 486 ms, 2,724 KiB | 481 ms (42.9%), 2,744 KiB | 224 ms, 380 KiB | 214 ms (19.1%), 360 KiB |
-| `script-overall.php` | 3,525 ms | 1,673 ms, 3,780 KiB | 1,638 ms (45.1%), 3,804 KiB | 801 ms, 972 KiB | 739 ms (21.0%), 1,084 KiB |
+| `script-epic-12.php` | 922 ms | 304 ms, 2,680 KiB | 241 ms (26.1%), 2,328 KiB | 91 ms, 248 KiB | 90 ms (9.8%), 232 KiB |
+| `script-epic-13.php` | 2,588 ms | 624 ms, 3,388 KiB | 606 ms (23.4%), 3,028 KiB | 376 ms, 368 KiB | 341 ms (13.2%), 384 KiB |
+| `script-epic-14.php` | 1,377 ms | 356 ms, 3,468 KiB | 330 ms (23.9%), 3,236 KiB | 141 ms, 360 KiB | 129 ms (9.4%), 316 KiB |
+| `script-epic-15.php` | 3,153 ms | 834 ms, 3,892 KiB | 833 ms (26.3%), 3,660 KiB | 870 ms, 1,436 KiB | 835 ms (26.4%), 1,360 KiB |
+| `script-epic-16.php` | 3,286 ms | 1,103 ms, 3,508 KiB | 1,098 ms (33.3%), 3,212 KiB | 681 ms, 576 KiB | 532 ms (16.2%), 612 KiB |
+| `script-epic-17.php` | 1,990 ms | 685 ms, 3,856 KiB | 597 ms (29.9%), 3,564 KiB | 285 ms, 596 KiB | 260 ms (13.0%), 592 KiB |
+| `script-epic-18.php` | 1,644 ms | 642 ms, 3,988 KiB | 596 ms (36.3%), 3,564 KiB | 340 ms, 572 KiB | 328 ms (20.0%), 560 KiB |
+| `script-epic-19.php` | 1,111 ms | 368 ms, 4,004 KiB | 334 ms (30.1%), 3,708 KiB | 191 ms, 592 KiB | 165 ms (15.0%), 560 KiB |
+| `script-epic-20.php` | 1,005 ms | 382 ms, 3,116 KiB | 345 ms (34.4%), 2,892 KiB | 187 ms, 472 KiB | 175 ms (17.5%), 492 KiB |
+| `script-epic-21.php` | 5,268 ms | 1,371 ms, 3,756 KiB | 1,333 ms (25.2%), 3,528 KiB | 932 ms, 812 KiB | 864 ms (16.4%), 676 KiB |
+| `script-epic-34.php` | 1,117 ms | 488 ms, 2,980 KiB | 488 ms (44.0%), 2,752 KiB | 218 ms, 448 KiB | 212 ms (19.1%), 372 KiB |
+| `script-overall.php` | 3,790 ms | 1,818 ms, 4,328 KiB | 1,743 ms (45.9%), 4,036 KiB | 894 ms, 992 KiB | 795 ms (21.0%), 1,048 KiB |
 
-Interpreter mode holds 20 to 150 KiB more here: nphp's own code is 28 KiB
-larger, and other pages of it are used. In CI, where all of the program's
-file counts, that is 20 to 28 KiB more for each script. Compiled programs
-hold 48 KiB less to 4 KiB more there; here some of them hold up to 112 KiB
-more, as other pages of their runtime are used.
+Interpreter mode holds 176 to 424 KiB less here, as the lists of functions
+used together fit the code again. In CI, where all of the program's file
+counts, that is 40 KiB less to 32 KiB more. Compiled programs hold 136 KiB
+less to 96 KiB more here, and 40 KiB less to 12 KiB more in CI.
 
 The parts that gained the most:
 
 | Part | PHP | `main` | now |
 |---|---|---|---|
-| `whole-operators.php`, interpreted | 78 ms | 36 ms | 26 ms (33.2%) |
-| `plus-sums.php`, interpreted | 299 ms | 69 ms | 50 ms (16.6%) |
-| `script-messages.php`, compiled | 724 ms | 132 ms | 100 ms (13.8%) |
-| `value-choices.php`, interpreted | 134 ms | 60 ms | 47 ms (35.0%) |
-| `copied-parameters.php`, interpreted | 50 ms | 19 ms | 15 ms (29.9%) |
+| `echo-values.php`, compiled | 638 ms | 31 ms | 21 ms (3.3%) |
+| `script-messages.php`, compiled | 723 ms | 136 ms | 98 ms (13.6%) |
+| `whole-operators.php`, interpreted | 79 ms | 36 ms | 26 ms (33.1%) |
+| `plus-sums.php`, interpreted | 300 ms | 69 ms | 50 ms (16.6%) |
+| `echo-values.php`, compiled | 904 ms | 61 ms | 46 ms (5.1%) |
+| `echo-call.php`, compiled | 630 ms | 41 ms | 32 ms (5.0%) |
+| `value-choices.php`, interpreted | 134 ms | 60 ms | 47 ms (35.1%) |
+| `copied-parameters.php`, interpreted | 51 ms | 19 ms | 15 ms (30.0%) |
+| `key-arrays.php`, interpreted | 535 ms | 176 ms | 139 ms (25.9%) |
 | `call-names.php`, interpreted | 156 ms | 29 ms | 23 ms (14.8%) |
-| `chosen-functions.php`, interpreted | 103 ms | 45 ms | 36 ms (35.1%) |
-| `whole-calls.php`, interpreted | 116 ms | 25 ms | 20 ms (17.4%) |
-| `for-loops.php`, interpreted | 293 ms | 163 ms | 131 ms (44.7%) |
-| `static-variables.php`, interpreted | 107 ms | 21 ms | 17 ms (15.6%) |
-| `colon-forms.php`, interpreted | 109 ms | 54 ms | 44 ms (40.8%) |
-| `global-variables.php`, interpreted | 156 ms | 27 ms | 22 ms (14.0%) |
-| `number-forms.php`, interpreted | 150 ms | 54 ms | 44 ms (29.7%) |
-| `item-counts.php`, interpreted | 90 ms | 39 ms | 32 ms (35.5%) |
-| `error-reporting.php`, compiled | 413 ms | 79 ms | 65 ms (15.7%) |
-| `inner-returns.php`, interpreted | 133 ms | 70 ms | 58 ms (43.5%) |
-| `float-numbers.php`, interpreted | 126 ms | 47 ms | 39 ms (31.0%) |
-| `whole-division.php`, interpreted | 82 ms | 31 ms | 26 ms (32.3%) |
-| `setting-calls.php`, compiled | 749 ms | 165 ms | 139 ms (18.6%) |
-| `switch-match.php`, interpreted | 109 ms | 51 ms | 43 ms (39.4%) |
-| `typed-returns.php`, interpreted | 113 ms | 49 ms | 42 ms (37.5%) |
-| `loop-jumps.php`, interpreted | 156 ms | 92 ms | 79 ms (50.5%) |
-| `typed-returns.php`, interpreted | 176 ms | 44 ms | 38 ms (21.4%) |
-| `key-checks.php`, interpreted | 139 ms | 59 ms | 51 ms (36.7%) |
-| `assign-forms.php`, interpreted | 194 ms | 75 ms | 65 ms (33.8%) |
-| `echo-values.php`, compiled | 637 ms | 30 ms | 26 ms (4.2%) |
-| `while-loops.php`, interpreted | 110 ms | 47 ms | 41 ms (37.2%) |
-| `value-comparisons.php`, compiled | 234 ms | 50 ms | 44 ms (18.9%) |
-| `converted-values.php`, interpreted | 165 ms | 67 ms | 59 ms (35.7%) |
-| `handler-swaps.php`, compiled | 306 ms | 54 ms | 48 ms (15.8%) |
-| `variables-by-name.php`, compiled | 111 ms | 36 ms | 32 ms (28.8%) |
-| `named-arguments.php`, interpreted | 172 ms | 38 ms | 34 ms (19.7%) |
-| `own-warnings.php`, compiled | 413 ms | 57 ms | 51 ms (12.3%) |
+| `setting-calls.php`, compiled | 749 ms | 174 ms | 138 ms (18.5%) |
+| `chosen-functions.php`, interpreted | 103 ms | 45 ms | 36 ms (34.9%) |
+| `whole-calls.php`, interpreted | 116 ms | 25 ms | 20 ms (17.5%) |
+| `static-variables.php`, interpreted | 108 ms | 21 ms | 17 ms (15.7%) |
+| `echo-values.php`, compiled | 1,165 ms | 79 ms | 64 ms (5.5%) |
+| `handler-swaps.php`, compiled | 307 ms | 64 ms | 52 ms (17.1%) |
+| `error-reporting.php`, compiled | 413 ms | 86 ms | 70 ms (17.0%) |
+| `global-variables.php`, interpreted | 158 ms | 27 ms | 22 ms (14.2%) |
+| `number-forms.php`, interpreted | 151 ms | 54 ms | 44 ms (29.2%) |
+| `found-references.php`, compiled | 176 ms | 44 ms | 36 ms (20.5%) |
+| `own-warnings.php`, compiled | 417 ms | 66 ms | 54 ms (12.9%) |
+| `for-loops.php`, interpreted | 294 ms | 162 ms | 134 ms (45.5%) |
+| `colon-forms.php`, interpreted | 109 ms | 54 ms | 45 ms (40.7%) |
+| `foreach-tables.php`, compiled | 144 ms | 36 ms | 30 ms (21.1%) |
+| `inner-returns.php`, interpreted | 134 ms | 69 ms | 58 ms (43.0%) |
+| `switch-match.php`, interpreted | 109 ms | 51 ms | 43 ms (39.3%) |
+| `value-comparisons.php`, compiled | 234 ms | 53 ms | 45 ms (19.1%) |
+| `arrow-functions.php`, interpreted | 160 ms | 48 ms | 41 ms (25.7%) |
+| `typed-returns.php`, interpreted | 114 ms | 49 ms | 42 ms (37.1%) |
+| `column-values.php`, compiled | 472 ms | 113 ms | 97 ms (20.7%) |
+| `typed-returns.php`, interpreted | 177 ms | 44 ms | 38 ms (21.4%) |
+| `key-checks.php`, interpreted | 139 ms | 59 ms | 51 ms (36.4%) |
+| `assign-forms.php`, interpreted | 194 ms | 75 ms | 65 ms (33.7%) |
+| `least-greatest.php`, interpreted | 142 ms | 62 ms | 54 ms (38.5%) |
+| `loop-jumps.php`, interpreted | 157 ms | 93 ms | 81 ms (51.5%) |
+| `whole-division.php`, interpreted | 83 ms | 31 ms | 27 ms (31.9%) |
+| `float-numbers.php`, interpreted | 127 ms | 47 ms | 41 ms (32.2%) |
+| `while-loops.php`, interpreted | 111 ms | 48 ms | 42 ms (37.3%) |
+| `value-counts.php`, compiled | 1,027 ms | 185 ms | 163 ms (15.9%) |
+| `function-values.php`, interpreted | 187 ms | 71 ms | 63 ms (33.8%) |
+| `item-counts.php`, interpreted | 90 ms | 36 ms | 32 ms (35.6%) |
+| `value-casts.php`, interpreted | 242 ms | 74 ms | 66 ms (27.3%) |
+| `end-arrays.php`, interpreted | 202 ms | 84 ms | 75 ms (37.2%) |
+| `key-lookups.php`, interpreted | 134 ms | 56 ms | 50 ms (38.0%) |
+| `worked-defaults.php`, interpreted | 110 ms | 47 ms | 42 ms (38.6%) |
+| `converted-values.php`, interpreted | 165 ms | 67 ms | 60 ms (36.0%) |
+| `named-arguments.php`, interpreted | 173 ms | 39 ms | 35 ms (19.8%) |
 
 Of the parts that missed a goal `for-loops`, `inner-returns` and
-`colon-forms` now meet theirs. These still miss: interpreted
-`defined-constants` (56.3%), `function-checks` (54.6%) and `loop-jumps`
-(50.5%); compiled `defined-constants` (28.7%), `function-checks` (28.9%),
-`variables-by-name` (28.8%) and `calls-by-name` (25.9%). Compiled
-`nested-arrays` is at its limit: 24.8% in 21 runs, 24.2% on `main`.
+`colon-forms` now meet theirs, and so does `variables-by-name` with what
+`main` brought. These still miss, as they do on `main`: interpreted
+`defined-constants` (56.8%), `function-checks` (55.4%), `loop-jumps`
+(51.5%) and `shared-calls` (91.7%); compiled `defined-constants` (28.6%),
+`function-checks` (28.8%), `calls-by-name` (26.7%), `shared-calls` (143.7%),
+and of those with `eval` `eval-code` (34.0%) and `links-in-eval` (33.7%).
+Near their limit: compiled `nested-arrays` (24.3%), interpreted
+`made-closures` (48.8%).
 
-Slower than on `main`: compiled `nested-arrays` (43 to 44 ms),
-`numeric-strings` (20 to 22), `function-checks` (37 to 38) and
-`switch-match` (15 to 16); interpreted `setting-calls` (252 to 257),
-`own-warnings` (162 to 166) and `shared-values` (34 to 35).
+Slower than on `main`: interpreted `shared-values` (35 to 40 ms) and
+`array-literals` (76 to 80), by the order and the profile of the same code;
+compiled `function-checks` (36 to 38), `for-loops` (61 to 63), and by about
+1 ms `whole-division`, `float-numbers`, `switch-match`, `numeric-strings`,
+`list-items`, `number-forms` and `end-values`.
 
 #### Epic 19, stories 1 and 6, with story 3 of epic 18
 
