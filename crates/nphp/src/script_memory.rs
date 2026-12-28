@@ -411,11 +411,14 @@ mod program_memory {
         update_stack_limit();
     }
 
-    /// The memory the script holds now, and the most it held.
+    /// The memory the script holds now, and the most it held: never less
+    /// than what it was told before, though the stack where the next call
+    /// looks may be a few bytes shorter.
     pub fn find_memory_usage() -> (u64, u64) {
         let counted_bytes =
             find_text_bytes() + find_stack_bytes() + read_field(EVAL_FRAMES_ADDRESS);
         let peak_bytes = read_field(MEMORY_PEAK_ADDRESS).max(counted_bytes);
+        write_field(MEMORY_PEAK_ADDRESS, peak_bytes);
         (counted_bytes, peak_bytes)
     }
 

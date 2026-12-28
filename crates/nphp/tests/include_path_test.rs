@@ -426,3 +426,46 @@ fn keep_functions_of_eval_includes() {
         (0, "11 12 13 14 15 116 117", ""),
     );
 }
+
+/// PHP leaves the path out of an include that is the innermost frame of a
+/// stack trace, for each of the four words; one further out has its path.
+#[test]
+fn shorten_innermost_include() {
+    for include_word in ["include", "include_once", "require", "require_once"] {
+        for (test_name, include_code, frames_text) in [
+            (
+                "written",
+                "WORD __DIR__ . '/outer.inc';",
+                "#1 ROOT/main.php(3): WORD('/tmp/nphp-inclu...')\n#2 {main}\n",
+            ),
+            (
+                "worked-out",
+                "WORD __DIR__ . \"/$file_name.inc\";",
+                "#1 ROOT/main.php(3): WORD('/tmp/nphp-inclu...')\n#2 {main}\n",
+            ),
+            (
+                "in-eval",
+                "eval('WORD \"' . __DIR__ . '/outer.inc\";');",
+                "#1 ROOT/main.php(3) : eval()'d code(1): WORD('/tmp/nphp-inclu...')\n#2 ROOT/main.php(3): eval()\n#3 {main}\n",
+            ),
+        ] {
+            let main_text = format!("<?php\n$file_name = 'outer';\n{include_code}\n")
+                .replace("WORD", include_word);
+            let outer_text = "<?php\nWORD __DIR__ . '/inner.inc';\n".replace("WORD", include_word);
+            let run_answer = run_both_modes(
+                &format!("{include_word}-{test_name}"),
+                &[
+                    ("main.php", &main_text),
+                    ("outer.inc", &outer_text),
+                    ("inner.inc", "<?php\n\nmissing_one();\n"),
+                ],
+            );
+            let expected_text = format!(
+                "\nFatal error: Uncaught Error: Call to undefined function missing_one() in ROOT/inner.inc:3\nStack trace:\n#0 ROOT/outer.inc(2): WORD()\n{frames_text}  thrown in ROOT/inner.inc on line 3\n"
+            )
+            .replace("WORD", include_word);
+            assert_eq!(run_answer.exit_code, Some(FAILURE_EXIT_CODE));
+            assert_eq!(run_answer.output_text, expected_text);
+        }
+    }
+}

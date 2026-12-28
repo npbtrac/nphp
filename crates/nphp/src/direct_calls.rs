@@ -8,6 +8,7 @@
 use super::number_steps::replace_value;
 #[cfg(not(nphp_runtime))]
 use super::release_given_value;
+use super::step_slots::StepSlot;
 use super::{ScriptValue, ValueOperand, create_number_value, write_known_number};
 #[cfg(not(nphp_runtime))]
 use crate::array_blocks::TableKey;
@@ -73,8 +74,12 @@ impl PackedOperand {
 
     /// The slot whose value it is; `None` for a value written in the
     /// script.
-    pub(super) fn find_slot(self) -> Option<u16> {
-        (self.0 < CONSTANT_MARK).then_some(self.0)
+    pub(super) fn find_slot(self) -> Option<StepSlot> {
+        if self.0 < CONSTANT_MARK {
+            StepSlot::create_slot(u32::from(self.0))
+        } else {
+            None
+        }
     }
 
     /// The whole number of [`NUMBER_MARK`]: its 15 bits, with their sign.
@@ -234,7 +239,7 @@ impl PackedOperand {
 /// Where a call's values are, and where what it gives goes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct NumberPlace {
-    pub(super) target_slot: u16,
+    pub(super) target_slot: StepSlot,
     pub(super) operand_items: [PackedOperand; MOST_OPERANDS],
 }
 
@@ -309,13 +314,13 @@ impl NumberRoutine {
     pub(super) fn find_array_call(
         function_number: i64,
         argument_count: u32,
-        (target_slot, operand_items): (u16, &[PackedOperand; MOST_OPERANDS]),
+        (target_slot, operand_items): (StepSlot, &[PackedOperand; MOST_OPERANDS]),
     ) -> Option<NumberRoutine> {
         let given_operands = &operand_items[..(argument_count as usize).min(MOST_OPERANDS)];
         if gives_new_array(function_number)
-            && !given_operands
-                .iter()
-                .any(|packed_operand| packed_operand.0 & !MOVED_MARK == target_slot)
+            && !given_operands.iter().any(|packed_operand| {
+                u32::from(packed_operand.0 & !MOVED_MARK) == u32::from(target_slot)
+            })
         {
             return NumberRoutine::find_renewing_call(function_number, argument_count);
         }
@@ -749,9 +754,12 @@ fn call_directly<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32, const RE
 /// A slot whose value there is nothing to let go of; `None` for a string
 /// and an array.
 #[inline(always)]
-fn find_plain_cell(slot_cells: &mut [ScriptValue], slot_index: u16) -> Option<&mut ScriptValue> {
+fn find_plain_cell(
+    slot_cells: &mut [ScriptValue],
+    step_slot: StepSlot,
+) -> Option<&mut ScriptValue> {
     slot_cells
-        .get_mut(usize::from(slot_index))
+        .get_mut(usize::from(step_slot))
         .filter(|slot_cell| {
             !matches!(
                 slot_cell,
