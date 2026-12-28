@@ -36,6 +36,7 @@ Zend/tests/bug74947.phpt
 Zend/tests/bug78271.phpt
 Zend/tests/bug79790.phpt
 Zend/tests/bug79792.phpt
+Zend/tests/bug80184.phpt
 Zend/tests/bug80255.phpt
 Zend/tests/call_user_functions/bug43426.phpt
 Zend/tests/closures/bug53958.phpt
@@ -74,6 +75,8 @@ Zend/tests/foreach/foreach_006.phpt
 Zend/tests/foreach/foreach_007.phpt
 Zend/tests/foreach/foreach_008.phpt
 Zend/tests/foreach/foreach_009.phpt
+Zend/tests/foreach/foreach_013.phpt
+Zend/tests/foreach/foreach_014.phpt
 Zend/tests/foreach/foreach_over_null.phpt
 Zend/tests/foreach/foreach_undefined.phpt
 Zend/tests/foreach/gh11222.phpt
@@ -181,6 +184,7 @@ Zend/tests/unset/unset_cv01.phpt
 Zend/tests/unset/unset_cv02.phpt
 Zend/tests/unset/unset_cv03.phpt
 Zend/tests/unset/unset_cv04.phpt
+Zend/tests/unset/unset_cv08.phpt
 Zend/tests/unset/unset_cv12.phpt
 Zend/tests/variadic/by_ref_error.phpt
 Zend/tests/zend_ini/gh16886.phpt
@@ -209,6 +213,7 @@ ext/opcache/tests/ssa_bug_011.phpt
 ext/opcache/tests/switch_string_free_opt.phpt
 ext/opcache/tests/switch_with_coinciding_targets.phpt
 ext/opcache/tests/verify_return_dfg.phpt
+ext/standard/tests/array/bug31158.phpt
 ext/standard/tests/array/range/bug54459.phpt
 ext/standard/tests/array/range/range_bug71197.phpt
 ext/standard/tests/file/bug35740.phpt
@@ -273,6 +278,7 @@ tests/lang/bug55754.phpt
 tests/lang/comments.phpt
 tests/lang/comments2.phpt
 tests/lang/foreachLoop.005.phpt
+tests/lang/foreachLoop.009.phpt
 tests/lang/foreachLoop.017.phpt
 tests/lang/func_get_arg.001.phpt
 tests/lang/include_variation1.phpt
@@ -281,16 +287,20 @@ tests/lang/include_variation3.phpt
 tests/lang/operators/operator_equals_basic.phpt
 tests/lang/operators/operator_equals_variation_64bit.phpt
 tests/lang/operators/operator_gt_basic.phpt
+tests/lang/operators/operator_gt_or_equal_basic.phpt
 tests/lang/operators/operator_gt_or_equal_variation_64bit.phpt
 tests/lang/operators/operator_gt_variation.phpt
 tests/lang/operators/operator_gt_variation_64bit.phpt
+tests/lang/operators/operator_identical_basic.phpt
 tests/lang/operators/operator_identical_variation_64bit.phpt
 tests/lang/operators/operator_lt_basic.phpt
+tests/lang/operators/operator_lt_or_equal_basic.phpt
 tests/lang/operators/operator_lt_or_equal_variation_64bit.phpt
 tests/lang/operators/operator_lt_variation.phpt
 tests/lang/operators/operator_lt_variation_64bit.phpt
 tests/lang/operators/operator_notequals_basic.phpt
 tests/lang/operators/operator_notequals_variation_64bit.phpt
+tests/lang/operators/operator_notidentical_basic.phpt
 tests/lang/operators/operator_notidentical_variation_64bit.phpt
 tests/lang/operators/operator_spaceship_basic.phpt
 tests/lang/passByReference_009.phpt

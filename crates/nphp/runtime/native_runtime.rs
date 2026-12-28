@@ -1351,7 +1351,8 @@ pub unsafe extern "C" fn nphp_read_path(
 }
 
 /// `target = [...]`: an empty array, with room for as many elements as
-/// are written in it (`has_keys`: a table, for a key that is a string). 0,
+/// are written in it (`has_keys`: a table, for a key that is a string), or
+/// for none, when the first element makes the block (`[key => value]`). 0,
 /// or the length of the message of why it fails. `kept_cell`: the variable
 /// an array with keys goes to, whose own array's block it may take, or null.
 ///
@@ -1368,8 +1369,8 @@ pub unsafe extern "C" fn nphp_start_array(
     // Safety: the caller's promise; a cell is an item's.
     let kept_item = unsafe { (kept_cell as *mut ItemValue).as_mut() };
     let new_array = kept_item
-        .and_then(|kept_item| ArrayValue::create_over(kept_item, (true, room_count)))
-        .or_else(|| ArrayValue::create_with_room(has_keys != 0, room_count));
+        .and_then(|kept_item| ArrayValue::create_over(kept_item, (true, room_count.max(1))))
+        .or_else(|| ArrayValue::create_started((has_keys != 0, room_count)));
     match new_array {
         Some(array_value) => {
             // Safety: the caller's promise.

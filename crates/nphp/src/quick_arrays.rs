@@ -115,7 +115,8 @@ pub fn call_quick_array<'value>(
             read_item(1),
             (argument_count == 3).then(|| read_item(2)),
         ),
-        _ => build_quick_array(function_number, argument_count, read_item),
+        _ => build_quick_array(function_number, argument_count, read_item)
+            .map(ItemValue::create_array),
     }
 }
 

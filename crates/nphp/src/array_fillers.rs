@@ -1278,6 +1278,35 @@ impl<'array> ArrayView<'array> {
 }
 
 impl ArrayValue {
+    /// [`Self::add_plain_key`] in an array with no block of its own.
+    #[inline(never)]
+    fn add_first_key(
+        &mut self,
+        key_item: &ItemValue,
+        item_value: ItemValue,
+    ) -> Result<(), ItemValue> {
+        let next_key = self.find_view().find_header().next_key;
+        let (array_key, key_text) = match key_item.view_integer() {
+            // The keys 1 to 7 make a list: the usual way does.
+            Some(1..FIRST_PHP_KEY) => return Err(item_value),
+            Some(key_number) => (ArrayKey::WholeNumber(key_number), None),
+            None => match key_item.read_letter_word() {
+                // Its bytes are asked for no more: the word has them.
+                Some(key_word) => (ArrayKey::TextKey(b""), Some(KeyText::hold_packed(key_word))),
+                None => return Err(item_value),
+            },
+        };
+        if next_key != NO_NEXT_KEY {
+            return Err(item_value);
+        }
+        let hash_seed = find_hash_seed();
+        let key_hash = match (array_key, &key_text) {
+            (_, Some(key_text)) => TableKey::hash_word(hash_seed, key_text.read_word()).key_hash,
+            _ => hash_array_key(hash_seed, array_key),
+        };
+        self.insert_first((array_key, key_hash), key_text, item_value)
+    }
+
     /// `key => value` in a small table that is being written, with room for
     /// it: the key hashed once and the index walked once, with nothing
     /// asked about the rest of the array. The value back, with nothing
@@ -1302,6 +1331,9 @@ impl ArrayValue {
                 || used_count >= room_count
                 || room_count > MOST_BYTE_ROOM
             {
+                if room_count == 0 && (*array_header).block_form == LIST_FORM {
+                    return self.add_first_key(key_item, item_value);
+                }
                 return Err(item_value);
             }
             let hash_seed = find_hash_seed();

@@ -1,6 +1,7 @@
 <?php
 // Everything epic 21 built so far, in a loop of 1,000,000 turns: the
-// functions that look into an array (story 1). Every value comes from
+// functions that look into an array (story 1), and some of those that
+// build one of others or change one (story 2). Every value comes from
 // rand(), and each turn gives every list it looks into a new one. Totals
 // that must be the same are counted in two ways and printed in pairs.
 $total_list = [];
@@ -37,6 +38,10 @@ $row_items = [];
 for ($item_index = 0; $item_index < 20; $item_index++) {
     $row_items[] = ['id' => 'r' . $item_index, 'size' => rand(1, 1000), 'name' => 'n' . rand(1, 1000)];
 }
+$short_list = [];
+for ($item_index = 0; $item_index < 10; $item_index++) {
+    $short_list[] = rand(1, 1000);
+}
 $letter_items = ['a' => 1, 'b' => 2, 'c' => 3, 'd' => 4, 'e' => 5];
 $number_total = 0;
 $number_check = 0;
@@ -58,6 +63,10 @@ $pick_total = 0;
 $pick_check = 0;
 $range_total = 0;
 $range_check = 0;
+$build_total = 0;
+$build_check = 0;
+$change_total = 0;
+$change_check = 0;
 $turn_count = 0;
 for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $turn_count++;
@@ -167,6 +176,23 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $letter_range = range('a', 'j');
     $range_total += $letter_range[$first_number % 10] === 'abcdefghij'[$first_number % 10] ? 1 : 0;
     $range_check += 3 * $first_number + 49 + 50 + 5 + 0.5 + 1;
+
+    // Two lists joined, a part of a list, and each value of a list once.
+    $place_number = rand(0, 9);
+    $new_number = rand(1, 1000);
+    $short_list[$place_number] = $new_number;
+    $merged_list = array_merge($short_list, [$new_number, $turn_index]);
+    $build_total += $merged_list[$place_number] + $merged_list[11] + count($merged_list);
+    $part_list = array_slice($merged_list, $place_number, 3);
+    $build_total += $part_list[0] + count($part_list);
+    $unique_list = array_unique($repeated_list);
+    $build_total += count($unique_list) === count($number_counts) ? 1 : 0;
+    $build_check += 2 * $new_number + $turn_index + 12 + 3 + 1;
+
+    // Values put after the last one of a list, and taken off again.
+    $new_count = array_push($short_list, $new_number, $turn_index);
+    $change_total += $new_count + array_pop($short_list) + array_pop($short_list);
+    $change_check += 12 + $turn_index + $new_number;
 }
 echo "\ntotals\n";
 echo $number_total, ' ', $number_check, "\n";
@@ -179,4 +205,6 @@ echo $count_total, ' ', $count_check, "\n";
 echo $column_total, ' ', $column_check, "\n";
 echo $pick_total, ' ', $pick_check, "\n";
 echo $range_total, ' ', $range_check, "\n";
+echo $build_total, ' ', $build_check, "\n";
+echo $change_total, ' ', $change_check, "\n";
 echo $turn_count, ' ', $turn_index, "\n";

@@ -63,6 +63,8 @@ the file, the line and what is not supported.
 | Functions for a warning and for the end | `set_error_handler(name, levels)` with a function's name (or `null`) and the levels it takes, `restore_error_handler()`, `get_error_handler()`, and `register_shutdown_function(name, values...)`, as PHP runs them: the handler gets the level, the message, the file and the line, runs with no handler set, and PHP prints the warning too when it gives `false`; `E_USER_ERROR` ends the script unless a handler takes it; functions for the end run after the script ends, also after an error ends it, in the order they were given, and one can give another; a function the script declares, code from `eval` declares, or one of nphp's own | epic 16 (#126), story 3 |
 | Functions on numbers | `abs`, `ceil`, `floor`, `round(num, precision, mode)` (the mode as a number, `PHP_ROUND_HALF_UP` and the others; `RoundingMode` comes with enums), `sqrt`, `pow`, `fpow`, `intdiv`, `fmod`, `fdiv`, `exp`, `log(num, base)`, `log10`, `pi`, `hypot`, `deg2rad`, `rad2deg`, `min` and `max` of several values or of a list, `is_finite`, `is_infinite`, `is_nan`; `bindec`, `decbin`, `hexdec`, `dechex`, `octdec`, `decoct`, `base_convert`; `mt_rand`, `rand`, `mt_srand`, `srand`, `random_int`, `random_bytes`, `getrandmax`, `mt_getrandmax`, `lcg_value`; the constants `M_PI`, `M_E` and the other `M_` ones ([below](#functions-on-numbers)) | epic 20 (#130), story 6 |
 | Functions that look into an array | `in_array`, `array_search`, `array_key_exists` and `key_exists`, `array_keys`, `array_values`, `array_key_first` and `array_key_last`, `array_first` and `array_last`, `array_is_list`, `array_count_values`, `array_sum` and `array_product`, `array_column`, `array_rand` and `range`, with every parameter, given by name too, and PHP's rules for each kind of value ([below](#functions-that-look-into-an-array)); `array_column` of rows that are arrays: objects come with classes (epic 22) | epic 21 (#131), story 1 |
+| Functions that build an array | `array_merge` and `array_merge_recursive`, `array_replace` and `array_replace_recursive` (of any number of arrays, `...$lists` too), `array_combine`, `array_fill`, `array_fill_keys`, `array_pad`, `array_flip`, `array_slice`, `array_chunk`, `array_reverse`, `array_unique` with each of its `SORT_` flags, and `array_change_key_case`, with every parameter, given by name too ([below](#functions-that-build-or-change-an-array)) | epic 21 (#131), story 2 |
+| Functions that change an array | `array_push`, `array_pop`, `array_shift`, `array_unshift` and `array_splice` of a variable, of an element (`array_push($rows['new'], $row)`), of a parameter taken by reference and of a `global` one; given to `call_user_func` they warn and change a copy, as in PHP ([below](#functions-that-build-or-change-an-array)) | epic 21 (#131), story 2 |
 | Extensions | `get_loaded_extensions(zend_extensions)`, `extension_loaded(name)` and `get_extension_funcs(name)`, which say what nphp has: `Core`, `ctype`, `standard` and `random` ([the rule](10-extensions.md#names-php-knows-and-nphp-doesnt)). Every extension to come is added [in one way](10-extensions.md) | epic 34 (#155), story 1 |
 | `ctype` | `ctype_alnum`, `ctype_alpha`, `ctype_cntrl`, `ctype_digit`, `ctype_lower`, `ctype_graph`, `ctype_print`, `ctype_punct`, `ctype_space`, `ctype_upper` and `ctype_xdigit`, each with `$text`: whether a string has bytes and all are of that kind, as in the C locale; a value that is no string gives PHP's deprecation, a whole number from -128 to 255 being the code of a character | epic 34 (#155), story 3 |
 | Comments | `// ...` and `# ...` (to the end of the line or `?>`), `/* ... */` | epic 13 |
@@ -523,6 +525,39 @@ can call one, by its name or by a name worked out while it runs.
   for any other key. `array_rand` picks as PHP does after
   `mt_srand`, and from nphp's own random numbers with no seed.
 
+### Functions that build or change an array
+
+The functions of epic 21's story 2 (#131) are written once for both modes
+too, and are in the same runtime piece of a compiled program.
+
+- **Two ways through a call, as above.** `array_builders.rs` and
+  `array_edits.rs` do any call as PHP does. `quick_builds.rs` does those
+  that build an array of lists and of tables whose keys are all short
+  strings, and `quick_changes.rs` those that change a list or a small
+  table; each gives up with nothing done for any other array.
+- **Whole runs of values.** A new array gets its values two at a time and
+  its keys as they are (`array_copies.rs`), and then one use more is
+  counted for each string and array in it. A table of 2 to 64 keys that
+  are known to differ is left with no index
+  ([tables](06-memory-design.md#why-the-index-starts-at-one-element)).
+- **A result written over the one before it.** As for the functions that
+  look into an array, a loop that builds an array of the same size again
+  and again uses one block. `array_chunk` does so for the lists in its
+  list, and the recursive functions for the arrays inside the settings
+  they join (`array_renewals.rs`): what stays the same is not written.
+- **An array is changed where it is.** `array_push` and the others are an
+  instruction of their own, like `next` and `end`: the variable's array is
+  changed in place when nothing else uses it, and copied first when
+  something does. `array_shift` moves the values of a list down in one
+  pass, two at a time; PHP does the same.
+- **`array_push($list, $value)` as a statement** counts nothing: the number
+  it gives is only made when something reads it.
+- **`[<key> => <value>]`**, which `array_replace` and `array_merge` are
+  often given, makes its block once its key is known: before, it made one
+  for a list and then another for a table.
+
+Nothing is kept from one call to the next, so none of this is a cache.
+
 ## The two modes
 
 ```bash
@@ -797,7 +832,7 @@ long loop: the loop would show only how fast a file is the second time.
 | `script-epic-18.php` | what epic 18 has built, in many cases: arrays written with `[...]` and `array(...)`, a small array of labels written and read by its key, a list that grows, arrays in arrays made on the way, `isset`, `empty`, `??` and `unset` of a key, elements in a string, `count`, `sizeof`, an array as a condition, `(array)`, an array in a constant, an array given to a function that gives back a changed copy, `foreach` over the keys and values of a small array, `next`, `end` and `key`, and two values a function returns, taken apart, swapped and given to a function with `...$rest`, `compact` and `extract` once in each pass, and a total kept in `$GLOBALS`. Its 1,000,000 turns are 10,000 passes of a `foreach` over a list of 100 values from `rand()`, made anew for each pass. Its time and its memory meet the limits ([08-benchmarks.md](08-benchmarks.md)) |
 | `script-epic-19.php` | what epic 19 has built: a function with a default value, called with and without it, arguments given by name, out of order and with one left out, names given to a function found by its name, to `call_user_func` and to `count`, default values worked out at the call (a constant, and an array the function changes), a function declared inside `if (!function_exists(...))`, functions with a body in each branch, most with types of parameters and of the returned value, a loop by reference over a list, functions that change a list and a number they are given by reference, a counter in a `static` variable, a total of the script's own that a function adds into with `global`, and two totals whose names are worked out, reached with `global $$name` and given by reference |
 | `script-epic-20.php` | what epic 20 built so far, the functions on numbers (story 6), in many cases: whole division, rounding, the least and the greatest value, functions on floats, numbers in other bases, and a row of numbers made twice from one seed |
-| `script-epic-21.php` | what epic 21 built so far, the functions that look into an array (story 1), in many cases: sums, the least and the greatest value, searches of whole numbers and of strings, keys that are there or not, all keys and values, first and last ones, counts, columns, keys at random and ranges |
+| `script-epic-21.php` | what epic 21 built so far, the functions that look into an array (story 1), in many cases: sums, the least and the greatest value, searches of whole numbers and of strings, keys that are there or not, all keys and values, first and last ones, counts, columns, keys at random and ranges; and some of the functions that build or change one (story 2): two lists joined, a part of a list, each value once, and values put after the last one and taken off again |
 | `script-epic-34.php` | what epic 34 has built: the 11 functions of `ctype`, each on a string of its own put together from two random pieces (digits, letters, both, spaces, punctuation, control characters, or nothing) |
 | `script-overall.php` | some of what each epic built, together; each epic adds its lines |
 | `parts-epic-N/*.php` | each part of `script-epic-N.php` alone (epics 12 to 20, and 34), in its loop, with the values the other parts give it; measured by hand with `compare_parts.py` (not by the test); the numbers are in [08-benchmarks.md](08-benchmarks.md) |
@@ -1995,7 +2030,8 @@ beside epics 19 and 20.
 1. **Looking into an array.** *(done, but for `array_column` of objects,
    which waits for epic 22: [functions that look into an
    array](#functions-that-look-into-an-array))*
-2. **Building and changing an array.**
+2. **Building and changing an array.** *(done: [functions that build or
+   change an array](#functions-that-build-or-change-an-array))*
 3. **Functions that take a function.**
 4. **Sorting.**
 5. **Comparing arrays with each other.**
@@ -2100,7 +2136,10 @@ for keys looked for, then added after other elements came or went;
 reference; `reference_sums.php` for sums of references;
 `array_index_numbers.php` for ranges from `-0.0` and columns whose index
 is a float or a boolean; and `array_joined_steps.php` for the steps that
-join a call with what comes after it),
+join a call with what comes after it; story 2: `array_builders.php` for
+the functions that build an array, `array_changers.php` for those that
+change one, and `array_renewals.php` for settings joined again and again
+over the result before, and `single_keys.php` for `[<key> => <value>]`),
 and every form of `if`, `while`, `for`, comments and `echo`. A test runs
 each with `php -n` 8.5.13 and with nphp in both modes, and nphp must
 print the same bytes, on the output and on the error output, PHP's
@@ -2122,15 +2161,15 @@ A script added to the folder is checked from then on.
 
 From epic 17 on, PHP's own tests (the `.phpt` files of php-src at the
 tag of 8.5.13) say how much of PHP nphp matches. Of the 14,078 tests of
-the core's folders and of `ctype`, PHP 8.5.13 passes **13,015** here, and
-nphp passes **301** of them in both modes (60 after epic 17, story 1; 131
+the core's folders and of `ctype`, PHP 8.5.13 passes **13,019** here, and
+nphp passes **311** of them in both modes (60 after epic 17, story 1; 131
 at its end; 146 after epic 18, stories 2 and 3; 150 after epic 19, stories 1 and 6;
 214 after its story 2 and epic 18's story 4; 217 after epic 18's story
 5; 229 after epic 20's story 6; 262 after epic 19's story 3, 271 after
 its story 4, 297 after its story 5, 299 with epic 21's story 1, 301 after
-the rest of its story 4). Most of the others it refuses
+the rest of its story 4, 311 after epic 21's story 2). Most of the others it refuses
 (`not supported`): they use classes or functions nphp doesn't have yet.
-Every later epic makes the 301
+Every later epic makes the 311
 more.
 [PHP's own tests](07-php-tests.md) says how they run, how each ends,
 and the counts for each folder; CI fails when a test of the list of

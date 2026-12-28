@@ -996,10 +996,28 @@ impl Clone for KeyBlock {
 }
 
 impl Drop for KeyBlock {
+    #[inline(always)]
     fn drop(&mut self) {
         // Safety: this use of the block ends.
-        unsafe { text_heap::release_text(find_heap_state(), self.0) };
+        unsafe {
+            match (*self.0).reference_count {
+                STATIC_COUNT => {}
+                2.. => (*self.0).reference_count -= 1,
+                _ => free_key_block(self.0),
+            }
+        }
     }
+}
+
+/// Frees the block of a string nothing uses any more: once in the runtime,
+/// as nearly every function on arrays may let go of a key.
+///
+/// # Safety
+/// The block has its last use, which ends here.
+#[inline(never)]
+unsafe fn free_key_block(text_block: *mut TextBlock) {
+    // Safety: the caller's promise.
+    unsafe { text_heap::release_text(find_heap_state(), text_block) };
 }
 
 /// The string an array keeps of a key; `None` past a memory limit.

@@ -41,6 +41,9 @@ mod array_copies;
 mod array_edits;
 #[path = "array_fillers.rs"]
 mod array_fillers;
+#[path = "array_renewals.rs"]
+#[allow(dead_code)]
+mod array_renewals;
 #[path = "row_keys.rs"]
 mod row_keys;
 #[allow(unused_imports)]
@@ -53,6 +56,8 @@ pub use array_fillers::{
 };
 #[allow(unused_imports)]
 use array_fillers::{MOST_COMPARED_KEYS, find_key_word};
+#[allow(unused_imports)]
+pub use array_renewals::is_flat_array;
 #[allow(unused_imports)]
 pub use row_keys::{LikeRows, RowKey, WIDE_ROWS, find_last_row, find_row_places, read_plain_key};
 
@@ -2896,6 +2901,17 @@ impl ArrayValue {
         }
     }
 
+    /// The array a script's `[...]` adds its elements to, whether it is a
+    /// table from the start and how many there are; 0 for one element with
+    /// a key, whose key says what the block is.
+    #[inline(always)]
+    pub fn create_started((is_table, element_count): (bool, usize)) -> Option<ArrayValue> {
+        if element_count == 0 {
+            return Some(ArrayValue::create_empty());
+        }
+        ArrayValue::create_with_room(is_table, element_count)
+    }
+
     /// The array of one element with a whole number as its key, as
     /// [`Self::insert_item`] makes it of an array with none; `None` past
     /// a memory limit.
@@ -5102,9 +5118,20 @@ impl ArrayValue {
         let array_header = self.find_view().find_header();
         if array_header.room_count == 0 && array_header.block_form == LIST_FORM {
             // The keys 1 to 7 make a list too, with places before them
-            // that hold nothing: the long way makes it.
-            if !matches!(array_key, ArrayKey::WholeNumber(1..FIRST_PHP_KEY)) {
-                return self.insert_first((array_key, key_hash), key_text, item_value);
+            // that hold nothing: the long way makes it in an array that
+            // had elements, whose next key may be another.
+            match array_key {
+                ArrayKey::WholeNumber(key_number @ 1..FIRST_PHP_KEY) => {
+                    if array_header.next_key == NO_NEXT_KEY {
+                        return self.insert_first_later(key_number as usize, item_value);
+                    }
+                }
+                _ => {
+                    return self
+                        .insert_first((array_key, key_hash), key_text, item_value)
+                        .map(|()| 0)
+                        .map_err(|_| ArrayFailure::MemoryShortage);
+                }
             }
         } else {
             self.renew_shared_empty()?;
@@ -5166,14 +5193,16 @@ impl ArrayValue {
     /// [`Self::insert_item`] for a list with no room, so with no element:
     /// a block of the first room is made with the element in it, a list
     /// for the key 0 and a table for any other, as the long way makes
-    /// them.
-    #[inline(always)]
+    /// them. The value back past a memory limit. Once in a compiled
+    /// program's runtime: it is long.
+    #[cfg_attr(nphp_runtime, inline(never))]
+    #[cfg_attr(not(nphp_runtime), inline(always))]
     fn insert_first(
         &mut self,
         (array_key, key_hash): (ArrayKey<'_>, u32),
         key_text: Option<KeyText>,
         item_value: ItemValue,
-    ) -> Result<usize, ArrayFailure> {
+    ) -> Result<(), ItemValue> {
         let old_key = self.find_view().find_header().next_key;
         let is_table = !matches!(array_key, ArrayKey::WholeNumber(0));
         let next_key = match array_key {
@@ -5184,15 +5213,17 @@ impl ArrayValue {
             }
             _ => old_key,
         };
+        // A string has its text here: callers see to it.
+        let is_text = key_text.is_some();
+        let key_word = match (&key_text, array_key) {
+            (Some(key_text), _) => key_text.read_word(),
+            (None, ArrayKey::WholeNumber(key_number)) => key_number as u64,
+            (None, ArrayKey::TextKey(_)) => 0,
+        };
         // Safety: what is kept are blocks kept for this; a kept table is
         // taken for its very key.
         unsafe {
             let kept_header = if is_table {
-                let (key_word, is_text) = match (array_key, &key_text) {
-                    (ArrayKey::WholeNumber(key_number), _) => (key_number as u64, false),
-                    (_, Some(key_text)) => (key_text.read_word(), true),
-                    (_, None) => (0, true),
-                };
                 take_kept_table(key_word, is_text)
             } else {
                 swap_kept_block(KEPT_LIST_PLACE, core::ptr::null_mut()) as *mut ArrayHeader
@@ -5201,11 +5232,12 @@ impl ArrayValue {
                 // The block has its key: the one given is let go of.
                 drop(key_text);
                 *self = fill_kept_block(kept_header, (is_table, next_key), item_value);
-                return Ok(0);
+                return Ok(());
             }
         }
-        let new_array =
-            ArrayValue::create_first_room(is_table).ok_or(ArrayFailure::MemoryShortage)?;
+        let Some(new_array) = ArrayValue::create_first_room(is_table) else {
+            return Err(item_value);
+        };
         // Safety: a block of ours with room for four places.
         unsafe {
             let new_header = new_array.header_address.as_ptr();
@@ -5215,16 +5247,14 @@ impl ArrayValue {
             (*new_header).element_count = 1;
             (*new_header).next_key = next_key;
             if is_table {
-                (*new_header).key_marks = match (array_key, &key_text) {
-                    (ArrayKey::WholeNumber(_), _) => NUMBER_KEYS_MARK,
-                    (_, Some(_)) => TEXT_KEYS_MARK,
-                    (_, None) => 0,
+                (*new_header).key_marks = if is_text {
+                    TEXT_KEYS_MARK
+                } else {
+                    NUMBER_KEYS_MARK
                 };
-                *new_view.find_keys() = match (array_key, key_text) {
-                    (ArrayKey::WholeNumber(key_number), _) => key_number as u64,
-                    (_, Some(key_text)) => key_text.into_word(),
-                    (_, None) => 0,
-                };
+                // The table has the use of the string's block now.
+                core::mem::forget(key_text);
+                *new_view.find_keys() = key_word;
                 *new_view.find_hashes() = key_hash;
                 let index_mask = find_index_count(FIRST_ROOM) - 1;
                 *new_view
@@ -5233,7 +5263,26 @@ impl ArrayValue {
             }
         }
         *self = new_array;
-        Ok(0)
+        Ok(())
+    }
+
+    /// [`Self::insert_first`] for a whole number whose place in a list is
+    /// after others, which hold nothing.
+    #[inline(never)]
+    fn insert_first_later(
+        &mut self,
+        place_index: usize,
+        item_value: ItemValue,
+    ) -> Result<usize, ArrayFailure> {
+        let new_list = if place_index < FIRST_ROOM as usize {
+            ArrayValue::create_list_room()
+        } else {
+            ArrayValue::create_with_room(false, FIRST_PHP_ROOM as usize)
+        };
+        *self = new_list.ok_or(ArrayFailure::MemoryShortage)?;
+        // Safety: a list of ours with room for the place.
+        unsafe { self.write_list_place(place_index, item_value) };
+        Ok(place_index)
     }
 
     /// An array with no element and the first room, as

@@ -329,7 +329,7 @@ macro_rules! create_change_entries {
                     if call_facts & CHANGE_SPREAD_FACT == 0
                         && let Some(changed_array) =
                             (*(changed_cell as *mut ItemValue)).find_array_mut()
-                        && let Some(given_item) = quick_changes::change_quick_array(
+                        && let Some((cell_payload, cell_tag)) = quick_changes::change_quick_array(
                             value_rules::$function_number,
                             changed_array,
                             core::slice::from_raw_parts_mut(
@@ -337,13 +337,13 @@ macro_rules! create_change_entries {
                                 call_facts as u32 as usize,
                             ),
                             call_facts & CHANGE_RESULT_FACT != 0,
+                            |given_item| {
+                                let given_cell = given_item.into_cell();
+                                (given_cell.cell_payload, given_cell.cell_tag as u8)
+                            },
                         )
                     {
-                        let given_cell = given_item.into_cell();
-                        return number_cells::give_pair(
-                            given_cell.cell_payload,
-                            given_cell.cell_tag as u8,
-                        );
+                        return number_cells::give_pair(cell_payload, cell_tag);
                     }
                     nphp_change_array(changed_cell, argument_cells, call_facts, function_number)
                 }

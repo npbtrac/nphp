@@ -11,14 +11,17 @@ use crate::value_rules::*;
 
 /// A call with the values after the array in cells of its own, which have
 /// none after it. `wants_result`: whether anything looks at what the
-/// function gives.
+/// function gives. That is handed over by `give_item`, in each way of its
+/// own: put together in memory from several ways, the processor would wait
+/// for it.
 #[inline(always)]
-pub fn change_quick_array(
+pub fn change_quick_array<GivenItem>(
     function_number: i64,
     changed_array: &mut ArrayValue,
     argument_items: &mut [ItemValue],
     wants_result: bool,
-) -> Option<ItemValue> {
+    give_item: impl FnOnce(ItemValue) -> GivenItem,
+) -> Option<GivenItem> {
     let is_plain = |item_value: &ItemValue| !item_value.is_unset() && !item_value.is_reference();
     let count_changed = |changed_array: &ArrayValue| {
         if wants_result {
@@ -39,10 +42,14 @@ pub fn change_quick_array(
                 // There is room for each.
                 changed_array.append_quickly(item_value);
             }
-            Some(count_changed(changed_array))
+            Some(give_item(count_changed(changed_array)))
         }
-        POP_VALUE_FUNCTION if argument_items.is_empty() => changed_array.take_last_quickly(),
-        SHIFT_VALUE_FUNCTION if argument_items.is_empty() => changed_array.take_first_quickly(),
+        POP_VALUE_FUNCTION if argument_items.is_empty() => {
+            changed_array.take_last_quickly().map(give_item)
+        }
+        SHIFT_VALUE_FUNCTION if argument_items.is_empty() => {
+            changed_array.take_first_quickly().map(give_item)
+        }
         UNSHIFT_VALUES_FUNCTION => {
             if !argument_items.iter().all(is_plain)
                 || !changed_array.open_front(argument_items.len())
@@ -50,9 +57,11 @@ pub fn change_quick_array(
                 return None;
             }
             changed_array.write_front(argument_items);
-            Some(count_changed(changed_array))
+            Some(give_item(count_changed(changed_array)))
         }
-        SPLICE_ARRAY_FUNCTION => splice_quickly(changed_array, argument_items, wants_result),
+        SPLICE_ARRAY_FUNCTION => {
+            splice_quickly(changed_array, argument_items, wants_result).map(give_item)
+        }
         _ => None,
     }
 }

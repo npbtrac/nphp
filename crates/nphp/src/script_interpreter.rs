@@ -11631,7 +11631,7 @@ impl<'run> ScriptInterpreter<'run> {
                 element_count,
                 has_keys,
             } => {
-                let array_value = ArrayValue::create_with_room(has_keys, element_count as usize)
+                let array_value = ArrayValue::create_started((has_keys, element_count as usize))
                     .ok_or_else(create_text_failure)?;
                 self.write_array(target_slot, array_value);
                 Ok(())
@@ -15770,21 +15770,6 @@ impl<'run> ScriptInterpreter<'run> {
             .get_disjoint_mut([first_changed..first_changed + 1, argument_range.clone()])
             .expect("the array and the values are in slots of their own");
         let function_number = find_array_number(function_place);
-        #[cfg(not(nphp_runtime))]
-        if call_bits & SPREAD_CHANGE_BIT == 0
-            && let ScriptValue::ArrayItems(changed_array) = &mut changed_cells[0]
-            && let Some(given_value) = crate::quick_changes::change_quick_array(
-                function_number,
-                changed_array,
-                argument_cells,
-                target_slot != NO_RESULT_SLOT,
-            )
-        {
-            if target_slot != NO_RESULT_SLOT {
-                self.write_slot(target_slot, given_value);
-            }
-            return Ok(());
-        }
         if call_bits & SPREAD_CHANGE_BIT != 0
             && let [ScriptValue::ArrayItems(listed_values)] = &mut *argument_cells
         {
@@ -27384,6 +27369,7 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
         | CodeInstruction::CountItems { .. }
         | CodeInstruction::StartWalk { .. }
         | CodeInstruction::UsePointer { .. }
+        | CodeInstruction::ChangeArray { .. }
         | CodeInstruction::CastValue {
             cast_kind: CastKind::ArrayItems | CastKind::IntegerNumber,
             ..

@@ -11,6 +11,7 @@
 use super::array_fillers::has_apart_words;
 use super::*;
 use crate::array_items::{INTEGER_MARK, MARK_OFFSET};
+use crate::item_scans::copy_marked_items;
 use crate::value_rules::float_power::has_fused_path;
 use core::arch::x86_64::*;
 use core::mem::MaybeUninit;
@@ -58,8 +59,9 @@ impl NewItems<'_> {
             match self {
                 NewItems::CopiedItems(place_items) => {
                     let place_items = place_items.get_unchecked(..item_count);
-                    copy_item_bytes(place_items, first_place);
-                    count_item_uses(place_items);
+                    if copy_marked_items(place_items, first_place) {
+                        count_block_uses(place_items);
+                    }
                 }
                 NewItems::ReversedItems(place_items) => {
                     let place_items = place_items.get_unchecked(place_items.len() - item_count..);
@@ -121,11 +123,17 @@ impl NewItems<'_> {
 #[inline(always)]
 fn count_item_uses(place_items: &[ItemValue]) {
     if has_block_items(place_items) {
-        place_items
-            .iter()
-            .filter(|item_value| item_value.is_block())
-            .for_each(ItemValue::count_use);
+        count_block_uses(place_items);
     }
+}
+
+/// [`count_item_uses`] of values one of which has a block.
+#[inline(always)]
+fn count_block_uses(place_items: &[ItemValue]) {
+    place_items
+        .iter()
+        .filter(|item_value| item_value.is_block())
+        .for_each(ItemValue::count_use);
 }
 
 /// Writes a copy of a value where there is none.
@@ -308,6 +316,12 @@ unsafe fn find_later_key(key_start: *const u64, key_count: usize) -> i64 {
 }
 
 impl<'array> ArrayView<'array> {
+    /// Whether it is a list whose next element goes after its last one.
+    #[inline(always)]
+    pub fn ends_as_list(self) -> bool {
+        self.is_list() && self.find_next_key() == self.count_places() as i64
+    }
+
     /// Its values, one at least, when each place has one and none is a
     /// reference.
     #[inline(always)]
@@ -699,7 +713,7 @@ impl ArrayValue {
         if most_count > MOST_COMPARED_KEYS || !has_fused_path() {
             return None;
         }
-        let mut table_filler = TableFiller::create_filler(most_count)?;
+        let table_filler = TableFiller::create_filler(most_count)?;
         let (item_start, key_start) = (table_filler.item_start, table_filler.key_start);
         let mut key_count = first_keys.len();
         // Safety: room for the keys of all; the processor has AVX2.

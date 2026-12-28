@@ -599,6 +599,62 @@ unsafe fn find_mark_widely(place_items: &[ItemValue]) -> u8 {
     }
 }
 
+/// [`copy_item_bytes`] of eight values at least, eight a step, and the
+/// greatest of their types ([`find_most_mark`]).
+///
+/// # Safety
+/// As its own; the processor has AVX2.
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+unsafe fn copy_items_widely(place_items: &[ItemValue], target_start: *mut ItemValue) -> u8 {
+    let last_index = place_items.len() - 8;
+    // Safety: the caller's promise; each step is inside the places.
+    unsafe {
+        let copy_eight = |first_index: usize| {
+            let item_start = place_items.as_ptr().add(first_index).cast::<__m256i>();
+            let target_start = target_start.add(first_index).cast::<__m256i>();
+            let copy_pair = |pair_index: usize| {
+                let item_pair = _mm256_loadu_si256(item_start.add(pair_index));
+                _mm256_storeu_si256(target_start.add(pair_index), item_pair);
+                item_pair
+            };
+            let first_marks = _mm256_max_epu8(copy_pair(0), copy_pair(1));
+            let last_marks = _mm256_max_epu8(copy_pair(2), copy_pair(3));
+            _mm256_max_epu8(first_marks, last_marks)
+        };
+        // The last eight on their own, as in [`find_mark_widely`].
+        let mut most_marks = copy_eight(last_index);
+        let mut first_index = 0;
+        while first_index < last_index {
+            most_marks = _mm256_max_epu8(most_marks, copy_eight(first_index));
+            first_index += 8;
+        }
+        let pair_marks = _mm_max_epu8(
+            _mm256_castsi256_si128(most_marks),
+            _mm256_extracti128_si256::<1>(most_marks),
+        );
+        _mm_extract_epi8::<{ MARK_OFFSET as i32 }>(pair_marks) as u8
+    }
+}
+
+/// [`copy_item_bytes`], and whether one of the values is a string, an array
+/// or another block, whose uses are the caller's to count.
+///
+/// # Safety
+/// As its own.
+#[allow(dead_code)]
+#[inline(always)]
+pub unsafe fn copy_marked_items(place_items: &[ItemValue], target_start: *mut ItemValue) -> bool {
+    // Safety: the caller's promise.
+    unsafe {
+        if place_items.len() >= 8 && has_fused_path() {
+            return copy_items_widely(place_items, target_start) >= FIRST_BLOCK_MARK;
+        }
+        copy_item_bytes(place_items, target_start);
+    }
+    join_marks(0, place_items) >= FIRST_BLOCK_MARK
+}
+
 /// Writes `place_count` whole numbers from `first_number` on, each
 /// `number_step` more than the one before, in places that have no value.
 ///

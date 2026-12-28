@@ -1824,6 +1824,43 @@ pub(super) fn count_slot_items(
     true
 }
 
+/// `target = array_push(<variable>, ...)` and the others
+/// ([`CodeInstruction::ChangeArray`]) that need no message: `false`, with
+/// nothing done, for any other call.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn change_item_array(
+    slot_cells: &mut [ScriptValue],
+    [target_slot, changed_slot]: [u32; 2],
+    (argument_slot, argument_count): (u32, u32),
+    function_place: u8,
+) -> bool {
+    let first_changed = changed_slot as usize;
+    let first_argument = argument_slot as usize;
+    let argument_range = first_argument..first_argument + argument_count as usize;
+    let Ok([changed_cells, argument_cells]) =
+        slot_cells.get_disjoint_mut([first_changed..first_changed + 1, argument_range])
+    else {
+        return false;
+    };
+    let ScriptValue::ArrayItems(changed_array) = &mut changed_cells[0] else {
+        return false;
+    };
+    let Some(given_value) = crate::quick_changes::change_quick_array(
+        super::find_array_number(function_place),
+        changed_array,
+        argument_cells,
+        target_slot != NO_RESULT_SLOT,
+        SplitValue::create_split,
+    ) else {
+        return false;
+    };
+    if target_slot != NO_RESULT_SLOT {
+        slot_cells[target_slot as usize].write_split(given_value);
+    }
+    true
+}
+
 /// `target = next(<array>)` and the others ([`CodeInstruction::UsePointer`]):
 /// `false`, with nothing done, for a value that is no array, and past a
 /// memory limit.
@@ -2484,8 +2521,8 @@ pub(super) fn run_item_quickly(
                 // The piece for `eval` holds its values otherwise.
                 #[cfg(nphp_runtime)]
                 let remade_array = None;
-                let array_value = remade_array
-                    .or_else(|| ArrayValue::create_with_room(has_keys, element_count as usize))?;
+                let array_value =
+                    remade_array.or_else(|| ArrayValue::create_started(array_shape))?;
                 return Some(make_array(
                     slot_cells,
                     constant_values,
@@ -2536,6 +2573,20 @@ pub(super) fn run_item_quickly(
                 constant_values,
                 (target_slot, source_operand, is_moved),
                 pointer_use,
+            ),
+            #[cfg(not(nphp_runtime))]
+            CodeInstruction::ChangeArray {
+                target_slot,
+                changed_slot,
+                argument_slot,
+                argument_count,
+                function_place,
+                call_bits,
+            } if call_bits & super::SPREAD_CHANGE_BIT == 0 => change_item_array(
+                slot_cells,
+                [target_slot, changed_slot],
+                (argument_slot, argument_count),
+                function_place,
             ),
             CodeInstruction::StartWalk {
                 list_slot,
@@ -2755,7 +2806,10 @@ fn remake_array(
     if reads_kept {
         return None;
     }
-    ArrayValue::create_over(&mut slot_cells[kept_slot as usize], array_shape)
+    // `[key => value]` has room for its one element here.
+    let (is_table, room_count) = array_shape;
+    let kept_item = &mut slot_cells[kept_slot as usize];
+    ArrayValue::create_over(kept_item, (is_table, room_count.max(1)))
 }
 
 /// Adds the elements of the steps that follow [`CodeInstruction::StartArray`]

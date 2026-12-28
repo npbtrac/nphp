@@ -415,6 +415,7 @@ pub enum CodeInstruction {
     /// `target = []`, with room for `element_count` elements: a table
     /// when `has_keys` (one of the keys written is a string that is no
     /// whole number), a list to start with otherwise, as PHP's array is.
+    /// 0 elements: one with a key, which makes the array's block.
     /// What [`CodeInstruction::AddElement`] adds to.
     StartArray {
         target_slot: u32,
@@ -16257,10 +16258,19 @@ impl BlockCompiler {
             return;
         }
         let has_keys = self.has_text_key(element_items);
+        // `[key => value]`: its key says what its block is.
+        let room_count = match element_items {
+            [
+                ArrayElement {
+                    key_value: Some(_), ..
+                },
+            ] => 0,
+            _ => element_items.len(),
+        };
         self.emit_array_start(
             array_slot,
             element_items[0].is_spread,
-            (element_items.len(), has_keys),
+            (room_count, has_keys),
             line_number,
         );
         for (element_index, array_element) in element_items.iter().enumerate() {

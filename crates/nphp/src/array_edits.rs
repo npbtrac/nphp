@@ -685,7 +685,7 @@ impl ArrayValue {
     }
 
     #[inline(always)]
-    fn has_quick_form(&self, block_form: u8) -> bool {
+    pub(super) fn has_quick_form(&self, block_form: u8) -> bool {
         let array_header = self.find_view().find_header();
         array_header.use_count == 1
             && array_header.block_form == block_form
@@ -710,7 +710,7 @@ impl ArrayValue {
     /// # Safety
     /// A list of the caller's own with a value in each of these places.
     #[inline(always)]
-    unsafe fn write_list_end(&mut self, new_count: u32, key_marks: u8) {
+    pub(super) unsafe fn write_list_end(&mut self, new_count: u32, key_marks: u8) {
         // Safety: the caller's promise.
         unsafe {
             let array_header = self.header_address.as_ptr();

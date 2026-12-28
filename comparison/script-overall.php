@@ -228,6 +228,15 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $look_total += in_array($step_number, $look_list) + array_key_exists($form_number % 3, $look_list);
     $look_total += array_key_last($look_list) + array_sum($look_list);
     $look_check += $math_part + $form_kind + $step_number + 4;
+
+    // Epic 21: functions that build an array and that change one: a list
+    // joined with another, its last two values, and one put after them and
+    // taken off again.
+    $joined_list = array_merge($look_list, [$math_number, $form_number]);
+    $last_values = array_slice($joined_list, 3);
+    $look_total += array_push($last_values, $math_part) + array_pop($last_values);
+    $look_total += $last_values[0] + $last_values[1] + count($joined_list);
+    $look_check += 3 + $math_part + $math_number + $form_number + 5;
 }
 
 function change_item($given_list, $new_number) {
