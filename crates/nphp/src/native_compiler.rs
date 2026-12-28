@@ -1466,6 +1466,7 @@ pub fn compile_native_program(
         place_hint_field: place_hint_field as u32,
         place_hint_count,
         used_hint_count: 0,
+        number_search_labels: None,
         carried_extensions: CarriedExtensions::create_items(
             &carried_indexes,
             DATA_ADDRESS + extension_field,
@@ -1552,6 +1553,7 @@ pub fn compile_native_program(
     if native_compiler.call_found_label.is_some() {
         native_compiler.emit_call_found(&bytecode_program, &block_labels);
     }
+    native_compiler.emit_number_search();
     native_compiler.emit_handler_call();
     if native_compiler.eval_labels.is_some() {
         native_compiler.emit_eval_routines(&bytecode_program);
@@ -2052,6 +2054,7 @@ struct NativeCompiler<'program> {
     place_hint_field: u32,
     place_hint_count: u32,
     used_hint_count: u32,
+    number_search_labels: Option<(CodeLabel, CodeLabel)>,
     /// The block of each string in the constant data.
     static_text_map: HashMap<Vec<u8>, u32>,
     name_site_map: HashMap<(usize, usize), u32>,

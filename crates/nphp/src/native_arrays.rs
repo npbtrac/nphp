@@ -1723,7 +1723,6 @@ impl NativeCompiler<'_> {
     ) {
         let found_label = self.code_assembler.create_label();
         let table_label = self.code_assembler.create_label();
-        let makes_references = self.makes_references;
         match item_key {
             ItemKey::WrittenText(cell_offset) => {
                 self.emit_hinted_search(cell_offset, (found_label, missing_label), is_opening);
@@ -1745,7 +1744,8 @@ impl NativeCompiler<'_> {
                 assembler.begin_cold_code();
                 assembler.place_label(table_label);
                 assembler.emit_load_constant(RSI_REGISTER, key_number);
-                emit_hint_search(assembler, Some(key_number), found_label, makes_references);
+                self.emit_hint_search(Some(key_number), found_label);
+                let assembler = &mut self.code_assembler;
                 if is_opening {
                     assembler.emit_jump(missing_label);
                 }
@@ -1779,7 +1779,8 @@ impl NativeCompiler<'_> {
                 assembler.emit_bytes(&[0x48, 0x8D, 0x54, 0x30, ARRAY_HEADER_SIZE as u8]); // lea rdx, [rax+rsi+32]
                 assembler.begin_cold_code();
                 assembler.place_label(table_label);
-                emit_hint_search(assembler, None, found_label, makes_references);
+                self.emit_hint_search(None, found_label);
+                let assembler = &mut self.code_assembler;
                 if is_opening {
                     assembler.emit_jump(missing_label);
                 }
@@ -1810,6 +1811,89 @@ impl NativeCompiler<'_> {
         emit_tag_compare(assembler, RDX_REGISTER, UNSET_TAG);
         assembler.emit_jump_if(EQUAL_CONDITION, missing_label);
         assembler.place_label(found_label);
+    }
+
+    fn emit_hint_search(&mut self, known_key: Option<i64>, found_label: CodeLabel) {
+        let assembler = &mut self.code_assembler;
+        let (mixing_label, mixed_label) = *self
+            .number_search_labels
+            .get_or_insert_with(|| (assembler.create_label(), assembler.create_label()));
+        match known_key {
+            // All that is left of the key once mixed, worked out here.
+            Some(key_number) => {
+                let mixed_number = (key_number << 5 ^ key_number) & (NUMBER_HINT_COUNT as i64 - 1);
+                assembler.emit_load_constant(RDI_REGISTER, mixed_number);
+                assembler.emit_call(mixed_label);
+            }
+            None => assembler.emit_call(mixing_label),
+        }
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, found_label);
+    }
+
+    pub(super) fn emit_number_search(&mut self) {
+        let Some((mixing_label, mixed_label)) = self.number_search_labels else {
+            return;
+        };
+        let makes_references = self.makes_references;
+        let assembler = &mut self.code_assembler;
+        let other_label = assembler.create_label();
+        assembler.place_label(mixing_label);
+        assembler.emit_bytes(&[0x89, 0xF7, 0xC1, 0xE7, 0x05, 0x31, 0xF7]);
+        assembler.place_label(mixed_label);
+        if makes_references {
+            emit_form_compare(assembler);
+            assembler.emit_jump_if(SIGN_CONDITION, other_label);
+        }
+        assembler.emit_bytes(&[0x81, 0x78, USED_COUNT_OFFSET as u8]);
+        assembler.emit_bytes(&(MOST_HINTED_PLACES + 1).to_le_bytes());
+        assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, other_label);
+        assembler.emit_bytes(&[0x89, 0xC1, 0xC1, 0xE9, 0x04, 0x31, 0xF9]);
+        assembler.emit_bytes(&[0x81, 0xE1, 0xFF, 0x07, 0x00, 0x00, 0x0F, 0xB7, 0x8C, 0x4B]);
+        assembler.emit_bytes(&NUMBER_HINTS_FIELD.to_le_bytes());
+        assembler.emit_base_operation(
+            COMPARE_HALF,
+            RCX_REGISTER,
+            RAX_REGISTER,
+            USED_COUNT_OFFSET as u8,
+        );
+        assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, other_label);
+        assembler.emit_base_operation(
+            LOAD_HALF,
+            RDI_REGISTER,
+            RAX_REGISTER,
+            ROOM_COUNT_OFFSET as u8,
+        );
+        assembler.emit_bytes(&[0x89, 0xFA, 0x48, 0xC1, 0xE2, 0x04]);
+        assembler.emit_bytes(&[
+            0x48,
+            0x8D,
+            0x54,
+            0x10,
+            ARRAY_HEADER_SIZE as u8,
+            0x48,
+            0x3B,
+            0x34,
+            0xCA,
+        ]);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
+        assembler.emit_bytes(&[0x48, 0x8D, 0x14, 0xFA, 0x83, 0x3C, 0x8A, 0x00]);
+        assembler.emit_jump_if(SIGN_CONDITION, other_label);
+        assembler.emit_bytes(&[
+            0x48,
+            0xC1,
+            0xE1,
+            0x04,
+            0x48,
+            0x8D,
+            0x54,
+            0x08,
+            ARRAY_HEADER_SIZE as u8,
+        ]);
+        emit_tag_compare(assembler, RDX_REGISTER, UNSET_TAG);
+        assembler.emit_return();
+        assembler.place_label(other_label);
+        assembler.emit_bytes(&[0x31, 0xD2]);
+        assembler.emit_return();
     }
 
     /// [`Self::emit_item_search`] for a key written in the script: looked at
@@ -2678,84 +2762,6 @@ fn emit_block_use(
         assembler.emit_jump(ready_label);
     }
     assembler.end_cold_code();
-}
-
-/// rdx = the element of the table rax whose key is the whole number rsi,
-/// and on to `found_label`, when it is at the place kept for such a key
-/// of this table (`ArrayView::find_place_hint`, which the runtime's
-/// searches write); the code goes on here otherwise, with rax and rsi as
-/// they were. rcx and rdi are used. A key written in the script is
-/// `known_key` too.
-fn emit_hint_search(
-    assembler: &mut CodeAssembler,
-    known_key: Option<i64>,
-    found_label: CodeLabel,
-    makes_references: bool,
-) {
-    const _: () = assert!(NUMBER_HINT_COUNT == 2048);
-    let other_label = assembler.create_label();
-    // An array with references, which may be a list, is looked in by the
-    // runtime.
-    if makes_references {
-        emit_form_compare(assembler);
-        assembler.emit_jump_if(SIGN_CONDITION, other_label);
-    }
-    // A table that uses more places than the kept places are looked at
-    // for (`MOST_HINTED_PLACES`) is searched by the runtime.
-    // cmp dword [rax+disp8], imm32
-    assembler.emit_bytes(&[0x81, 0x78, USED_COUNT_OFFSET as u8]);
-    assembler.emit_bytes(&(MOST_HINTED_PLACES + 1).to_le_bytes());
-    assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, other_label);
-    assembler.emit_register_operation(MOV_OPCODE, RCX_REGISTER, RAX_REGISTER);
-    // The place of the block and the key, mixed as `find_place_hint`
-    // mixes them.
-    assembler.emit_bytes(&[0x48, 0xC1, 0xE9, 0x04]); // shr rcx, 4
-    match known_key {
-        // All that is left of the key once mixed, worked out here.
-        Some(key_number) => {
-            let mixed_number =
-                (key_number << 5 ^ key_number) as u32 & (NUMBER_HINT_COUNT as u32 - 1);
-            assembler.emit_bytes(&[0x81, 0xF1]); // xor ecx, imm32
-            assembler.emit_bytes(&mixed_number.to_le_bytes());
-        }
-        None => {
-            assembler.emit_bytes(&[0x48, 0x89, 0xF7]); // mov rdi, rsi
-            assembler.emit_bytes(&[0x48, 0xC1, 0xE7, 0x05]); // shl rdi, 5
-            assembler.emit_bytes(&[0x48, 0x31, 0xF7]); // xor rdi, rsi
-            assembler.emit_bytes(&[0x48, 0x31, 0xF9]); // xor rcx, rdi
-        }
-    }
-    assembler.emit_bytes(&[0x81, 0xE1, 0xFF, 0x07, 0x00, 0x00]); // and ecx, 2047
-    assembler.emit_bytes(&[0x0F, 0xB7, 0x8C, 0x4B]); // movzx ecx, word [rbx+rcx*2+disp32]
-    assembler.emit_bytes(&NUMBER_HINTS_FIELD.to_le_bytes());
-    assembler.emit_base_operation(
-        COMPARE_HALF,
-        RCX_REGISTER,
-        RAX_REGISTER,
-        USED_COUNT_OFFSET as u8,
-    );
-    assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, other_label);
-    assembler.emit_base_operation(
-        LOAD_HALF,
-        RDI_REGISTER,
-        RAX_REGISTER,
-        ROOM_COUNT_OFFSET as u8,
-    );
-    assembler.emit_register_operation(MOV_OPCODE, RDX_REGISTER, RDI_REGISTER);
-    assembler.emit_bytes(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4
-    assembler.emit_bytes(&[0x48, 0x8D, 0x54, 0x10, ARRAY_HEADER_SIZE as u8]); // lea rdx, [rax+rdx+32]
-    assembler.emit_bytes(&[0x48, 0x3B, 0x34, 0xCA]); // cmp rsi, [rdx+rcx*8]
-    assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
-    // A string whose block is at that number has the first bit of its
-    // hash.
-    assembler.emit_bytes(&[0x48, 0x8D, 0x14, 0xFA]); // lea rdx, [rdx+rdi*8]
-    assembler.emit_bytes(&[0x83, 0x3C, 0x8A, 0x00]); // cmp dword [rdx+rcx*4], 0
-    assembler.emit_jump_if(SIGN_CONDITION, other_label);
-    assembler.emit_bytes(&[0x48, 0xC1, 0xE1, 0x04]); // shl rcx, 4
-    assembler.emit_bytes(&[0x48, 0x8D, 0x54, 0x08, ARRAY_HEADER_SIZE as u8]); // lea rdx, [rax+rcx+32]
-    emit_tag_compare(assembler, RDX_REGISTER, UNSET_TAG);
-    assembler.emit_jump_if(NOT_EQUAL_CONDITION, found_label);
-    assembler.place_label(other_label);
 }
 
 /// Calls a search of the runtime for the array rax and what rsi and rdx
