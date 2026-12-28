@@ -238,6 +238,9 @@ pub fn add_to_array(
         *left_array = add_arrays(left_array.find_view(), right_view)?;
         return Ok(());
     }
+    // PHP's copy of an array whose pointer is past its end starts again,
+    // also when nothing is added to it.
+    left_array.leave_end()?;
     left_array.add_missing(right_view)?;
     left_array.split_unequal_copy()
 }

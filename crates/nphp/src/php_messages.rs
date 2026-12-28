@@ -795,7 +795,7 @@ pub fn write_fatal_report<'frame>(
         writeln!(report_writer, " on line {line_number}")?;
     }
     report_writer.write_str("Stack trace:\n")?;
-    let mut frame_count = 0;
+    let mut frame_count: usize = 0;
     // With no memory left, PHP shows only the call that ran.
     let frame_limit =
         if thrown_class.is_none() && crate::value_rules::check_exhausted_message(message_bytes) {
@@ -812,7 +812,7 @@ pub fn write_fatal_report<'frame>(
             }
             None => report_writer.write_str("[internal function]: ")?,
         }
-        write_lossy_path(call_text, report_writer)?;
+        write_lossy_path(shorten_first_frame(frame_count, call_text), report_writer)?;
         report_writer.write_char('\n')?;
         frame_count += 1;
     }
@@ -823,6 +823,26 @@ pub fn write_fatal_report<'frame>(
         writeln!(report_writer, " on line {line_number}")?;
     }
     Ok(())
+}
+
+/// The call of a frame as a stack trace shows it at its place: PHP leaves
+/// the path out of an include that is the innermost frame, when the
+/// file's own code stops the script.
+pub fn shorten_first_frame(frame_index: usize, call_text: &[u8]) -> &[u8] {
+    if frame_index != 0 {
+        return call_text;
+    }
+    let short_texts: [&[u8]; 4] = [
+        b"include()",
+        b"include_once()",
+        b"require()",
+        b"require_once()",
+    ];
+    // No function has such a name.
+    short_texts
+        .into_iter()
+        .find(|short_text| call_text.starts_with(&short_text[..short_text.len() - 1]))
+        .unwrap_or(call_text)
 }
 
 /// A call as a stack trace shows it: `name(value, value)`.

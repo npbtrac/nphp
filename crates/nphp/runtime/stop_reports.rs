@@ -1156,7 +1156,8 @@ unsafe fn write_frames(
     frame_count
 }
 
-/// `include('/path')`, at the include's place.
+/// `include('/path')`, at the include's place; `include()` for the
+/// innermost frame.
 ///
 /// # Safety
 /// `include_data` is the record of an include nphp wrote.
@@ -1172,6 +1173,12 @@ unsafe fn write_include_frame(output_writer: &mut OutputWriter, frame_count: u32
         let (include_line, include_part, _) = read_place(place_record);
         write_frame_head(output_writer, frame_count, Some((include_part, include_line)));
         output_writer.write_bytes(include_word);
+        // PHP leaves the path out when the file's own code stops the
+        // script (`shorten_first_frame`).
+        if frame_count == 0 {
+            output_writer.write_bytes(b"()\n");
+            return;
+        }
         output_writer.write_bytes(b"(");
         // The path as a stack trace shows a string: quoted, cut after 15
         // bytes.
