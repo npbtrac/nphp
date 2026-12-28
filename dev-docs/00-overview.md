@@ -63,6 +63,7 @@ the file, the line and what is not supported.
 | Functions for a warning and for the end | `set_error_handler(name, levels)` with a function's name (or `null`) and the levels it takes, `restore_error_handler()`, `get_error_handler()`, and `register_shutdown_function(name, values...)`, as PHP runs them: the handler gets the level, the message, the file and the line, runs with no handler set, and PHP prints the warning too when it gives `false`; `E_USER_ERROR` ends the script unless a handler takes it; functions for the end run after the script ends, also after an error ends it, in the order they were given, and one can give another; a function the script declares, code from `eval` declares, or one of nphp's own | epic 16 (#126), story 3 |
 | Functions on numbers | `abs`, `ceil`, `floor`, `round(num, precision, mode)` (the mode as a number, `PHP_ROUND_HALF_UP` and the others; `RoundingMode` comes with enums), `sqrt`, `pow`, `fpow`, `intdiv`, `fmod`, `fdiv`, `exp`, `log(num, base)`, `log10`, `pi`, `hypot`, `deg2rad`, `rad2deg`, `min` and `max` of several values or of a list, `is_finite`, `is_infinite`, `is_nan`; `bindec`, `decbin`, `hexdec`, `dechex`, `octdec`, `decoct`, `base_convert`; `mt_rand`, `rand`, `mt_srand`, `srand`, `random_int`, `random_bytes`, `getrandmax`, `mt_getrandmax`, `lcg_value`; the constants `M_PI`, `M_E` and the other `M_` ones ([below](#functions-on-numbers)) | epic 20 (#130), story 6 |
 | Types of values | `is_array`, `is_bool`, `is_int`, `is_integer`, `is_long`, `is_float`, `is_double`, `is_string`, `is_null`, `is_object`, `is_resource`, `is_numeric`, `is_scalar`, `is_countable`, `is_iterable`; `gettype`, `get_debug_type`; `intval(value, base)`, `floatval`, `doubleval`, `boolval`, `strval`; `settype` of a variable or an element of one, to every type but `"object"` ([below](#types-of-values)) | epic 20 (#130), story 1 |
+| Printing a value | `var_dump` of one or more values, `print_r(value, return)`, `var_export(value, return)`; `printf`, `sprintf`, `vprintf`, `vsprintf` with every conversion, width, precision, padding and place (`%2$s`); `number_format`; `sscanf`, as a list and into variables and elements ([below](#printing-a-value)) | epic 20 (#130), story 2 |
 | Functions that look into an array | `in_array`, `array_search`, `array_key_exists` and `key_exists`, `array_keys`, `array_values`, `array_key_first` and `array_key_last`, `array_first` and `array_last`, `array_is_list`, `array_count_values`, `array_sum` and `array_product`, `array_column`, `array_rand` and `range`, with every parameter, given by name too, and PHP's rules for each kind of value ([below](#functions-that-look-into-an-array)); `array_column` of rows that are arrays: objects come with classes (epic 22) | epic 21 (#131), story 1 |
 | Extensions | `get_loaded_extensions(zend_extensions)`, `extension_loaded(name)` and `get_extension_funcs(name)`, which say what nphp has: `Core`, `ctype`, `standard` and `random` ([the rule](10-extensions.md#names-php-knows-and-nphp-doesnt)). Every extension to come is added [in one way](10-extensions.md) | epic 34 (#155), story 1 |
 | `ctype` | `ctype_alnum`, `ctype_alpha`, `ctype_cntrl`, `ctype_digit`, `ctype_lower`, `ctype_graph`, `ctype_print`, `ctype_punct`, `ctype_space`, `ctype_upper` and `ctype_xdigit`, each with `$text`: whether a string has bytes and all are of that kind, as in the C locale; a value that is no string gives PHP's deprecation, a whole number from -128 to 255 being the code of a character | epic 34 (#155), story 3 |
@@ -442,6 +443,37 @@ modes.
   resource. The functions that find a function by a name in a variable
   call these too, by the ways of the functions on numbers.
 
+### Printing a value
+
+The functions that print a value, format values as a string or read values
+from one (epic 20, #130, story 2) are written once, for both modes:
+`text_functions.rs` (which function a call is), `value_printers.rs`
+(`var_dump`, `print_r`, `var_export`), `text_formats.rs` (`printf` and the
+others, `number_format`), `text_scans.rs` (`sscanf`) and `text_maker.rs`
+(where the bytes go). A compiled program carries them as a runtime piece
+of its own (`runtime/texts_runtime.rs`), only when its script can call
+one.
+
+- **Short strings need one copy.** A string is made in 512 bytes on the
+  stack and copied once, into a block of the right size; only a longer
+  one grows in the script's memory, counted by `memory_limit`. What is
+  printed goes to the output as it is made.
+- **No recursion.** An array in arrays is printed with a list of the
+  arrays that are open, so its depth can't crash nphp.
+- **A format of only `%s`, `%d` and `%%`** written in the script, with as
+  many values, is joined as a string with variables in it, with no call,
+  as PHP does; its variables are read when it is joined.
+- **`sscanf` with variables** is an assignment: the call gives how many
+  fields it read and the values, and the script's code writes them to the
+  variables or elements in turn. nphp refuses what that can't do: the
+  same variable twice, `$list[]`, `$$name`, a key that isn't written or a
+  plain variable, `...`, values given by name, and the call by a name in a
+  variable. `sscanf` into one character of a string writes that
+  character, where PHP throws.
+- **Not there yet.** `debug_zval_dump` shows how often PHP's own engine
+  uses each value, which nphp doesn't count the same way. Objects can't be
+  printed: a closure stops the script with nphp's message.
+
 ### Functions that look into an array
 
 The functions that look into an array (epic 21, #131, story 1) are
@@ -811,7 +843,7 @@ long loop: the loop would show only how fast a file is the second time.
 | `script-epic-17.php` | everything epic 17 built, in many cases: numbers in hex, binary, octal and with `_`, the operators on bits, `**`, every way to give a value, `? :`, `?:`, `??`, `<=>`, `xor`, strings with variables in them, heredoc, one character of a string read and changed, casts, `isset`, `empty`, `unset`, `switch`, `match`, `do ... while`, `break 2`, `continue 2`, `goto`, the forms with a colon, `print`, `<?=`, `const` and `__FUNCTION__` |
 | `script-epic-18.php` | what epic 18 has built, in many cases: arrays written with `[...]` and `array(...)`, a small array of labels written and read by its key, a list that grows, arrays in arrays made on the way, `isset`, `empty`, `??` and `unset` of a key, elements in a string, `count`, `sizeof`, an array as a condition, `(array)`, an array in a constant, an array given to a function that gives back a changed copy, `foreach` over the keys and values of a small array, `next`, `end` and `key`, and two values a function returns, taken apart, swapped and given to a function with `...$rest`, `compact` and `extract` once in each pass, and a total kept in `$GLOBALS`. Its 1,000,000 turns are 10,000 passes of a `foreach` over a list of 100 values from `rand()`, made anew for each pass. Its time and its memory meet the limits ([08-benchmarks.md](08-benchmarks.md)) |
 | `script-epic-19.php` | what epic 19 has built: a function with a default value, called with and without it, arguments given by name, out of order and with one left out, names given to a function found by its name, to `call_user_func` and to `count`, default values worked out at the call (a constant, and an array the function changes), a function declared inside `if (!function_exists(...))`, functions with a body in each branch, most with types of parameters and of the returned value, a loop by reference over a list, functions that change a list and a number they are given by reference, a counter in a `static` variable, a total of the script's own that a function adds into with `global`, and two totals whose names are worked out, reached with `global $$name` and given by reference |
-| `script-epic-20.php` | what epic 20 built so far, the functions on types (story 1): tests of a value's type and `intval` in each turn, and the functions on numbers (story 6), in many cases: whole division, rounding, the least and the greatest value, functions on floats, numbers in other bases, and a row of numbers made twice from one seed |
+| `script-epic-20.php` | what epic 20 built so far, the functions on types (story 1): tests of a value's type and `intval` in each turn; `sprintf` in each turn and `number_format` (story 2); and the functions on numbers (story 6), in many cases: whole division, rounding, the least and the greatest value, functions on floats, numbers in other bases, and a row of numbers made twice from one seed |
 | `script-epic-21.php` | what epic 21 built so far, the functions that look into an array (story 1), in many cases: sums, the least and the greatest value, searches of whole numbers and of strings, keys that are there or not, all keys and values, first and last ones, counts, columns, keys at random and ranges |
 | `script-epic-34.php` | what epic 34 has built: the 11 functions of `ctype`, each on a string of its own put together from two random pieces (digits, letters, both, spaces, punctuation, control characters, or nothing) |
 | `script-overall.php` | some of what each epic built, together; each epic adds its lines |
@@ -2056,7 +2088,9 @@ declared only in some runs, `strict_numbers.php` for calls under
 `strict_types`, and `number_global_writes.php` for variables that
 functions and an error handler write through `$GLOBALS` meanwhile),
 types of values (epic 20, story 1: `type_functions.php`,
-`changed_types.php` and `type_choices.php`),
+`changed_types.php` and `type_choices.php`), printed, formatted and read
+values (epic 20, story 2: `printed_values.php`, `formatted_texts.php` and
+`scanned_texts.php`),
 references of variables found by their names (epic 19, story 4:
 `found_references.php`, `found_globals.php`, `found_plain_names.php`,
 `found_shared_values.php`, `global_elements.php`, `link_orders.php`; in
@@ -2299,6 +2333,12 @@ crates/nphp/               the nphp program
   src/number_functions.rs  both modes: PHP's functions on numbers
   src/type_functions.rs    both modes: is_int, gettype, intval, settype
                            and the others on types
+  src/text_functions.rs    both modes: var_dump, sprintf, sscanf and the
+                           others that print or format
+                           (value_printers.rs, text_formats.rs,
+                           text_scans.rs; text_maker.rs: where the bytes
+                           go; in a compiled program the piece
+                           runtime/texts_runtime.rs, with text_cells.rs)
   src/array_functions.rs   both modes: PHP's functions that look into an
                            array (quick_arrays.rs: the calls with nothing
                            to convert; item_scans.rs: loops over the

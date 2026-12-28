@@ -186,7 +186,22 @@ fn build_runtime_piece(
             };
             format!("{symbol_name},{attribute_name}\n")
         });
-        let size_lines: String = rare_lines.chain(measured_lines).collect();
+        // Nor are rare functions copied into others, unless that is no larger
+        // than the call: 50 KiB less in the piece for `eval`.
+        let copied_lines = list_used_functions(rare_text)
+            .filter(|_| piece_name == "eval_runtime")
+            .filter(|symbol_name| {
+                !COPIED_NAMES
+                    .iter()
+                    .any(|copied_name| symbol_name.contains(copied_name))
+            })
+            .map(|symbol_name| {
+                format!("{symbol_name},function-inline-threshold={RARE_COPY_COST}\n")
+            });
+        let size_lines: String = rare_lines
+            .chain(measured_lines)
+            .chain(copied_lines)
+            .collect();
         std::fs::write(&size_path, size_lines).expect("OUT_DIR is writable");
         library_command.arg("-C").arg(format!(
             "llvm-args=-forceattrs-csv-path={}",
@@ -341,6 +356,23 @@ const SMALL_PIECE_FLAGS: [&str; 4] = [
     "-Cllvm-args=-machine-outliner-reruns=2",
     "-Cllvm-args=-inline-cold-callsite-threshold=0",
     "-Cllvm-args=-align-loops=1",
+];
+
+/// The most a rare function may cost, as the compiler counts it, to be
+/// copied into another function of the piece for `eval`: its own limit where
+/// it makes code small, which `-inline-threshold` puts out of use.
+const RARE_COPY_COST: u32 = 5;
+
+/// The small functions that count as rare only because the measured loops
+/// have copies of them, as the names in the compiled code have them: an
+/// `eval` of new code takes 8% longer when it calls them.
+const COPIED_NAMES: [&str; 6] = [
+    "15try_allocate_in",
+    "7dealloc",
+    "9view_cell",
+    "7RefCell",
+    "9drop_glue",
+    "20copy_from_slice_impl",
 ];
 
 /// The lists of PHP's names the piece for names has (`src/name_lists.rs`).
