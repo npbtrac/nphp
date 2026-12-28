@@ -335,11 +335,11 @@ impl CodeAssembler {
     }
 
     /// From here, the code of a block of the script or of a function: the
-    /// stack is 8 bytes from being aligned to 16 there, as the `call` of
-    /// an aligned caller leaves it. The script's own block is called from
-    /// the top of its stack, a function's frame and what a call keeps are
-    /// multiples of 16 bytes, and what else moves the stack does so for a
-    /// few instructions, which are counted.
+    /// stack is aligned to 16 bytes there, so its calls of the runtime move
+    /// nothing. The script's own block is called 8 bytes below the top of its
+    /// stack, a function's frame and what a call keeps are multiples of 16
+    /// bytes, and what else moves the stack does so for a few instructions,
+    /// which are counted.
     pub fn begin_body(&mut self) {
         self.body_depth = Some(0);
     }
@@ -363,6 +363,18 @@ impl CodeAssembler {
     /// without it.
     pub fn drop_push(&mut self) {
         self.move_body_depth(-8);
+    }
+
+    /// An operation of the group `81 /n` with a constant, by the byte that
+    /// names it and its register: `83 /n`, 3 bytes shorter, for a small one.
+    fn emit_constant_operation(&mut self, operand_byte: u8, constant_value: i32) {
+        match i8::try_from(constant_value) {
+            Ok(small_value) => self.emit_bytes(&[0x48, 0x83, operand_byte, small_value as u8]),
+            Err(_) => {
+                self.emit_bytes(&[0x48, 0x81, operand_byte]);
+                self.emit_bytes(&constant_value.to_le_bytes());
+            }
+        }
     }
 
     fn move_body_depth(&mut self, byte_count: i64) {
@@ -638,8 +650,7 @@ impl CodeAssembler {
     ) {
         let start_position = self.code_bytes.len();
         let operation_code = if is_subtracting { 0xE8 } else { 0xC0 };
-        self.emit_bytes(&[0x48, 0x81, operation_code | register_code]);
-        self.emit_bytes(&constant_value.to_le_bytes());
+        self.emit_constant_operation(operation_code | register_code, constant_value);
         self.joined_range = (start_position, self.code_bytes.len());
     }
 
@@ -651,9 +662,19 @@ impl CodeAssembler {
     /// `cmp reg, simm32`.
     pub fn emit_compare_constant(&mut self, register_code: RegisterCode, constant_value: i32) {
         let start_position = self.code_bytes.len();
-        self.emit_bytes(&[0x48, 0x81, 0xF8 | register_code]);
-        self.emit_bytes(&constant_value.to_le_bytes());
+        self.emit_constant_operation(0xF8 | register_code, constant_value);
         self.joined_range = (start_position, self.code_bytes.len());
+    }
+
+    /// `imul rax, rax, simm32`: the overflow flag as `imul rax, reg` sets it.
+    pub fn emit_multiply_constant(&mut self, constant_value: i32) {
+        match i8::try_from(constant_value) {
+            Ok(small_value) => self.emit_bytes(&[0x48, 0x6B, 0xC0, small_value as u8]),
+            Err(_) => {
+                self.emit_bytes(&[0x48, 0x69, 0xC0]);
+                self.emit_bytes(&constant_value.to_le_bytes());
+            }
+        }
     }
 
     /// `mul reg`: rdx:rax = rax * reg, unsigned.
@@ -926,20 +947,24 @@ impl CodeAssembler {
     /// `call` to an absolute address (a routine of the runtime), with the
     /// stack aligned to 16 bytes as the System V convention wants:
     /// `push rbp; mov rbp, rsp; and rsp, -16; call; mov rsp, rbp; pop rbp`,
-    /// or `push rbp; call; pop rbp` where the 8 bytes of the push are what
-    /// it takes ([`CodeAssembler::begin_body`]).
+    /// only `call` in a block, where it is aligned
+    /// ([`CodeAssembler::begin_body`]), and `push rbp; call; pop rbp` where 8
+    /// more bytes are on the stack.
     /// rax, rcx, rdx, rsi, rdi and r8 to r11 may change; rbx does not.
     pub fn emit_call_address(&mut self, target_address: u64) {
-        if self
-            .body_depth
-            .is_some_and(|body_depth| body_depth.rem_euclid(16) == 0)
-        {
-            self.emit_bytes(&[0x55]); // push rbp
+        if let Some(body_depth) = self.body_depth {
+            let is_aligned = body_depth.rem_euclid(16) == 0;
+            if !is_aligned {
+                debug_assert_eq!(body_depth.rem_euclid(16), 8);
+                self.emit_bytes(&[0x55]); // push rbp
+            }
             self.emit_bytes(&[0xE8]);
             self.runtime_fixups
                 .push((self.find_position(), target_address));
             self.emit_bytes(&[0; 4]);
-            self.emit_bytes(&[0x5D]); // pop rbp
+            if !is_aligned {
+                self.emit_bytes(&[0x5D]); // pop rbp
+            }
             return;
         }
         self.emit_bytes(&[0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xE4, 0xF0, 0xE8]);
