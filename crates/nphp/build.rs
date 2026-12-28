@@ -4,7 +4,9 @@
 //! or functions by name carries (`runtime/names_runtime.rs`, with its
 //! modules, at `NAMES_RUNTIME_ADDRESS`), the one only a program that can
 //! call a function on numbers carries (`runtime/numbers_runtime.rs`, at
-//! `NUMBERS_RUNTIME_ADDRESS`), and the one only a program that
+//! `NUMBERS_RUNTIME_ADDRESS`), the one only a program that can call a
+//! function on arrays carries (`runtime/arrays_runtime.rs`, at
+//! `ARRAYS_RUNTIME_ADDRESS`), and the one only a program that
 //! uses `eval` carries (`runtime/eval_runtime.rs`: nphp's reader and
 //! interpreter, at `EVAL_RUNTIME_ADDRESS`). Each is compiled with the
 //! Rust compiler that builds nphp, with no standard library (and
@@ -31,6 +33,9 @@ mod native_layout;
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(nphp_runtime)");
     println!("cargo::rustc-check-cfg=cfg(nphp_borrows_lists)");
+    println!("cargo::rustc-check-cfg=cfg(nphp_takes_spares)");
+    println!("cargo::rustc-check-cfg=cfg(nphp_shares_writers)");
+    println!("cargo::rustc-check-cfg=cfg(nphp_lacks_arrays)");
     println!("cargo::rerun-if-changed=used_runtime_functions.txt");
     order_hot_functions();
     let output_folder = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
@@ -60,6 +65,11 @@ fn main() {
         (
             "numbers_runtime",
             native_layout::NUMBERS_RUNTIME_ADDRESS,
+            &[][..],
+        ),
+        (
+            "arrays_runtime",
+            native_layout::ARRAYS_RUNTIME_ADDRESS,
             &[][..],
         ),
         (
@@ -122,10 +132,16 @@ fn build_runtime_piece(
         .args(["--crate-name", piece_name])
         .args(library_builds::RUNTIME_OPTIONS)
         .args(["-C", "lto=fat"])
-        .args(if borrows_lists {
-            &["--cfg", "nphp_borrows_lists"][..]
-        } else {
-            &[]
+        .args(match piece_name {
+            "eval_runtime" => &[
+                "--cfg",
+                "nphp_borrows_lists",
+                "--cfg",
+                "nphp_shares_writers",
+            ][..],
+            "arrays_runtime" => &["--cfg", "nphp_takes_spares"],
+            // The other pieces have none of PHP's functions on arrays.
+            _ => &["--cfg", "nphp_lacks_arrays"],
         })
         .arg(format!("runtime/{source_name}.rs"))
         .arg(format!("--emit=link={}", library_path.display()))
@@ -255,7 +271,7 @@ fn watch_source_files(source_list_path: &Path, output_folder: &Path) {
 
 /// The modules and functions of the piece for `eval` that read and compile
 /// code, as the names in the compiled code have them.
-const READING_NAMES: [&str; 13] = [
+const READING_NAMES: [&str; 14] = [
     "eval_runtime12source_lexer",
     "eval_runtime12direct_lexer",
     "eval_runtime13script_reader",
@@ -270,6 +286,8 @@ const READING_NAMES: [&str; 13] = [
     "16find_number_step",
     "17add_light_program",
     "9PartialEq2eq",
+    // And what it left in variables, once it ran.
+    "17split_left_values",
 ];
 
 /// More for the pieces for `eval` and for names, which are most of a

@@ -221,6 +221,18 @@ table with no index was measured: looking at each hash in turn.
 
 The index wins at every size, and 1-byte places make it 4 to 16 bytes.
 
+**Two functions make tables with no index** (epic 21, story 1).
+`array_column` with an index column and `array_count_values` make a table
+in every call, and a script often looks for nothing in it. When it has 2
+to 64 keys, all whole numbers or all packed strings, the first byte of
+its index says that there is none (`UNMADE_INDEX` in `array_blocks.rs`)
+and its hashes only say of which kind its keys are. A search in such a
+table compares the key with all of its keys, four at a time with AVX2.
+Whatever needs a hash or the index (an element added or taken out, more
+room, a spread, a search on another processor or for a key that isn't
+there) makes both first, once, in `make_index`. The room for them is
+there from the start, so the table takes no more memory and no less.
+
 ### Large tables
 
 What improvement 18.3 changed, for tables whose keys no longer fit what

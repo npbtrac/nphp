@@ -264,6 +264,7 @@ pub struct SlotChange {
 /// Changes what is at the end of a path from the slot `container_slot`,
 /// and gives the value it has, when it is asked for. The slot's value is
 /// taken out of it while it changes: nothing else reads it then.
+#[cfg_attr(nphp_borrows_lists, inline(never))]
 pub fn change_slot_path(
     slot_cells: &mut [ScriptValue],
     (constant_values, key_items): (&[ScriptValue], &[CodeInstruction]),

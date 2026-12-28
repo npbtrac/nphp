@@ -545,13 +545,32 @@ pub(super) fn change_shared_number(
     }
 }
 
+/// Adds a whole number to the one a slot has: `false`, with nothing done,
+/// for any other value and for a sum that is no whole number.
+#[inline(always)]
+pub(super) fn add_to_total(
+    slot_cells: &mut [ScriptValue],
+    total_slot: u32,
+    added_number: i64,
+) -> bool {
+    if let Some(ScriptValue::IntegerNumber(total_number)) = slot_cells.get_mut(total_slot as usize)
+        && let Some(new_number) = total_number.checked_add(added_number)
+    {
+        *total_number = new_number;
+        return true;
+    }
+    false
+}
+
 /// `$result = &$container[<key>]` of an element that is a reference:
-/// `false`, with nothing done, for any other.
+/// `false`, with nothing done, for any other. With `ends_key` the slot of
+/// the key, a whole number then, has no value after.
 #[inline(always)]
 pub(super) fn take_shared_element(
     slot_cells: &mut [ScriptValue],
     [result_slot, container_slot, key_slot]: [u32; 3],
     key_number: i64,
+    ends_key: bool,
 ) -> bool {
     let key_number = if key_slot == NO_RESULT_SLOT {
         key_number
@@ -569,6 +588,9 @@ pub(super) fn take_shared_element(
         return false;
     };
     slot_cells[result_slot as usize] = ScriptValue::SharedValue(shared_value);
+    if ends_key && let Some(key_cell) = slot_cells.get_mut(key_slot as usize) {
+        key_cell.put_unset();
+    }
     true
 }
 
@@ -600,7 +622,7 @@ fn choose_shared_steps(run_instruction_items: &mut [RunInstruction], joined_rang
                 RunInstruction::GeneralStep(CodeInstruction::PathKey {
                     key_operand: Some(key_operand),
                 }),
-                ..,
+                ref later_steps @ ..,
             ] if result_slot != NO_RESULT_SLOT => {
                 let (key_slot, key_number) = match key_operand {
                     ValueOperand::SlotValue(key_slot) => (key_slot, 0),
@@ -612,6 +634,11 @@ fn choose_shared_steps(run_instruction_items: &mut [RunInstruction], joined_rang
                     container_slot,
                     key_slot,
                     key_number,
+                    ends_key: step_index + 2 < joined_range.end
+                        && ![result_slot, container_slot, NO_RESULT_SLOT].contains(&key_slot)
+                        && later_steps
+                            .first()
+                            .is_some_and(|later_step| ends_slot(later_step, key_slot)),
                 }
             }
             [
@@ -645,11 +672,37 @@ fn choose_shared_steps(run_instruction_items: &mut [RunInstruction], joined_rang
                 {
                     continue;
                 }
+                // `$total += $left + $right`: the total's step comes next.
+                let total_slot = match later_steps.get(1) {
+                    Some(&RunInstruction::AddSlots {
+                        target_slot: total_slot,
+                        left_slot: added_slot,
+                        right_slot: sum_slot,
+                    }) if total_slot == added_slot
+                        && sum_slot == target_slot
+                        && step_index + 3 < joined_range.end
+                        && ![target_slot, first_target, second_target].contains(&total_slot) =>
+                    {
+                        total_slot
+                    }
+                    _ => NO_RESULT_SLOT,
+                };
+                // The two values were not made: nothing ends them.
+                let mut after_index = step_index + 3 + usize::from(total_slot != NO_RESULT_SLOT);
+                for ended_slot in [first_target, second_target] {
+                    if after_index < joined_range.end
+                        && ends_slot(&run_instruction_items[after_index], ended_slot)
+                    {
+                        after_index += 1;
+                    }
+                }
                 RunInstruction::ComputeShared {
                     arithmetic_operator,
                     target_slot,
                     left_slot,
                     right_slot,
+                    total_slot,
+                    after_index: after_index as u32,
                 }
             }
             _ => continue,
@@ -678,6 +731,15 @@ fn read_slot_sum(run_instruction: RunInstruction) -> Option<(ArithmeticOperator,
         } => Some((arithmetic_operator, target_slot, [left_slot, right_slot])),
         _ => None,
     }
+}
+
+/// Whether a step only ends the value of this slot.
+fn ends_slot(run_instruction: &RunInstruction, ended_slot: u32) -> bool {
+    matches!(
+        run_instruction,
+        RunInstruction::GeneralStep(CodeInstruction::UnsetSlot { variable_slot, .. })
+            if *variable_slot == ended_slot
+    )
 }
 
 /// Whether both temporary values end soon, with sums of others only before
