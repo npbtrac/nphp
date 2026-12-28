@@ -18,17 +18,21 @@ mod array_functions;
 mod array_items;
 mod array_looks;
 mod array_paths;
+#[allow(dead_code)]
+mod closure_blocks;
+mod closure_sources;
 mod direct_lexer;
 mod extension_calls;
 mod extension_needs;
 mod extension_pieces;
 mod extension_place;
 mod joined_globals;
+mod known_functions;
 mod linked_variables;
 mod looked_results;
 mod program_walk;
-#[allow(dead_code)]
 mod reference_blocks;
+mod settled_paths;
 mod shared_arguments;
 mod shared_variables;
 // Shared with the runtime, which uses other parts of it.

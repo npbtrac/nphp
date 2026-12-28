@@ -217,9 +217,8 @@ impl ScriptInterpreter<'_> {
             let walked_view =
                 view_value(&self.slot_cells[walked_slot as usize]).unwrap_or(ValueView::NullValue);
             if !matches!(walked_view, ValueView::ArrayItems(_)) {
-                let mut warning_text = String::new();
-                let _ = write_walk_warning(walked_view, &mut warning_text);
-                self.add_message(E_WARNING, warning_text);
+                let warning_text = create_walk_warning(walked_view);
+                self.add_walk_warning(warning_text);
                 return self.check_messages();
             }
             let record_address =
@@ -236,9 +235,8 @@ impl ScriptInterpreter<'_> {
         let walked_value = if walked_value.find_value().view_array().is_some() {
             walked_value
         } else {
-            let mut warning_text = String::new();
-            let _ = write_walk_warning(walked_value.view_value(), &mut warning_text);
-            self.add_message(E_WARNING, warning_text);
+            let warning_text = create_walk_warning(walked_value.view_value());
+            self.add_walk_warning(warning_text);
             ReferenceValue::create_reference(ItemValue::create_array(ArrayValue::create_empty()))
                 .ok_or_else(create_text_failure)?
         };
@@ -348,11 +346,10 @@ impl ScriptInterpreter<'_> {
             Ok(found_element) => found_element,
             Err(crate::walk_records::WalkEnd::LastElement) => return Ok(false),
             Err(crate::walk_records::WalkEnd::OtherValue) => {
-                let mut warning_text = String::new();
                 let walked_view =
                     view_argument(self.slot_cells[walked_slot as usize].see_through());
-                let _ = write_walk_warning(walked_view, &mut warning_text);
-                self.add_message(E_WARNING, warning_text);
+                let warning_text = create_walk_warning(walked_view);
+                self.add_walk_warning(warning_text);
                 return Ok(false);
             }
             Err(crate::walk_records::WalkEnd::ArrayFailed(array_failure)) => {
@@ -427,7 +424,7 @@ pub(super) fn turn_shared_loop(
 
 /// The reference of a variable, which is made when it has none: `null`
 /// is in that of one with no value.
-fn share_cell(source_cell: &mut ScriptValue) -> Result<ScriptValue, InstructionFailure> {
+pub(super) fn share_cell(source_cell: &mut ScriptValue) -> Result<ScriptValue, InstructionFailure> {
     if let ScriptValue::SharedValue(shared_value) = source_cell {
         return Ok(ScriptValue::SharedValue(shared_value.clone()));
     }

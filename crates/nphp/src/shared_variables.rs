@@ -11,6 +11,8 @@ use crate::program_walk::{
     TreePart, visit_expression_parts, visit_statement_parts, visit_target_parts,
 };
 use crate::script_error::{ErrorKind, ScriptError};
+#[cfg(not(nphp_runtime))]
+use crate::script_program::FunctionBody;
 use crate::script_program::{
     AssignTarget, FunctionParameter, ScriptExpression, ScriptProgram, ScriptStatement,
 };
@@ -277,6 +279,11 @@ impl SharedScope {
                 .any(|sharing_call| sharing_call.given_slots.contains(&variable_slot))
     }
 
+    /// Whether it gives variables to calls that may be copied.
+    pub fn gives_variables(&self) -> bool {
+        !self.call_items.is_empty()
+    }
+
     /// Whether these parameters' variables are the only ones, and the
     /// scope gives none to a call, or only to calls that are copied
     /// (`copies_calls`, once [`Self::settle_calls`] has settled them).
@@ -404,6 +411,13 @@ pub fn list_shared_variables(script_program: &mut ScriptProgram) -> SharedSlotMa
                 .filter(|(_, function_parameter)| function_parameter.is_reference)
                 .map(|(parameter_slot, _)| parameter_slot),
         );
+        shared_scope.shared_slots.insert_items(
+            function_body
+                .captured_items
+                .iter()
+                .filter(|captured_variable| captured_variable.is_reference)
+                .map(|captured_variable| captured_variable.variable_slot),
+        );
         let is_first_file = function_body.file_index == 0;
         visit_statement_parts(&mut function_body.statement_list, &mut |tree_part| {
             collect_shared_slots(tree_part, is_first_file, &mut shared_scope);
@@ -511,6 +525,24 @@ pub fn mark_shared_variables(script_program: &mut ScriptProgram, shared_slot_map
             change_uses(Some(function_index), &mut function_body.statement_list);
         }
     }
+}
+
+/// The function's body with the uses of its variables that have a
+/// reference changed, as [`mark_shared_variables`] does: for a copy of it.
+#[cfg(not(nphp_runtime))]
+pub(crate) fn mark_body_variables(
+    function_body: &FunctionBody,
+    shared_scope: &SharedScope,
+) -> FunctionBody {
+    let mut marked_body = function_body.clone();
+    visit_statement_parts(&mut marked_body.statement_list, &mut |tree_part| {
+        change_variable_uses(tree_part, &|variable_slot| {
+            shared_scope
+                .is_shared(variable_slot)
+                .then_some(ScriptExpression::SharedName { variable_slot })
+        });
+    });
+    marked_body
 }
 
 /// Adds the variables used with `&`. `copies_calls`: the code is of a file

@@ -99,14 +99,16 @@ impl ValueType {
     pub const TEXT_TYPE: ValueType = ValueType(1 << 5);
     /// `array`.
     pub const ARRAY_TYPE: ValueType = ValueType(1 << 6);
+    /// `Closure`.
+    pub const CLOSURE_TYPE: ValueType = ValueType(1 << 8);
     /// `callable`: the name of a function the script can call
     /// ([`FunctionCall::call_function`]). Not beside another type but
     /// `null`.
-    pub const CALLABLE_TYPE: ValueType = ValueType(1 << 7);
+    pub const CALLABLE_TYPE: ValueType = ValueType(1 << 9);
     /// `void`, for what a function gives: it gives `null`.
-    pub const VOID_TYPE: ValueType = ValueType(1 << 9);
+    pub const VOID_TYPE: ValueType = ValueType(1 << 11);
     /// `mixed`: any value, as it is.
-    pub const MIXED_TYPE: ValueType = ValueType(((1 << 7) - 1) | (1 << 11));
+    pub const MIXED_TYPE: ValueType = ValueType(((1 << 7) - 1) | (1 << 8) | (1 << 13));
 
     /// The types of both: `ValueType::INTEGER_TYPE.join_type(ValueType::TEXT_TYPE)`
     /// is `string|int`.

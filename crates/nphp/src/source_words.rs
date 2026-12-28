@@ -80,6 +80,7 @@ define_marks! {
     TildeMark "~",
     AndMark "&",
     OrMark "|",
+    PipeMark "|>",
     CaretMark "^",
     OpenSquare "[",
     CloseSquare "]",
@@ -241,6 +242,9 @@ macro_rules! mark {
     };
     ("&") => {
         $crate::source_words::MarkKind::AndMark
+    };
+    ("|>") => {
+        $crate::source_words::MarkKind::PipeMark
     };
     ("|") => {
         $crate::source_words::MarkKind::OrMark

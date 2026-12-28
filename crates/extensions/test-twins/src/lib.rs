@@ -298,6 +298,7 @@ fn is_true_value(argument_value: ArgumentValue<'_>) -> bool {
         ArgumentValue::FloatNumber(float_value) => float_value != 0.0,
         ArgumentValue::TextBytes(text_bytes) => !matches!(text_bytes, b"" | b"0"),
         ArgumentValue::ArrayItems(array_reader) => array_reader.count_items() > 0,
+        ArgumentValue::ClosureItem => true,
     }
 }
 
@@ -331,6 +332,8 @@ fn copy_value(
             }
             new_array.into()
         }
+        // Only the engine can count a closure's uses.
+        ArgumentValue::ClosureItem => GivenValue::NullValue,
     })
 }
 

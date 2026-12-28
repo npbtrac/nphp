@@ -55,6 +55,9 @@ mod error_handlers;
 #[path = "../src/array_blocks.rs"]
 #[allow(dead_code)]
 mod array_blocks;
+#[path = "../src/closure_blocks.rs"]
+#[allow(dead_code)]
+mod closure_blocks;
 #[path = "../src/item_scans.rs"]
 #[allow(dead_code)]
 mod item_scans;
@@ -96,6 +99,9 @@ mod runtime_support;
 mod variable_names;
 #[path = "scope_uses.rs"]
 mod scope_uses;
+#[path = "closure_calls.rs"]
+#[allow(dead_code)]
+mod closure_calls;
 #[path = "function_names.rs"]
 mod function_names;
 #[path = "named_arguments.rs"]

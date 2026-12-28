@@ -31,6 +31,7 @@ use crate::array_items::{
 };
 use crate::array_items::{KeyText, create_text_key};
 use crate::array_paths::{PathAction, add_arrays, add_to_array, cast_to_array, find_read_item};
+use crate::closure_blocks::ClosureValue;
 use crate::eval_code_store::{EvalCodeStore, EvalSpot, KeptCode, StepNumbers};
 #[cfg(not(nphp_runtime))]
 use crate::extension_place::PlaceData;
@@ -52,9 +53,9 @@ use crate::number_functions::{
 use crate::path_store::PathStore;
 use crate::php_messages::{
     E_DEPRECATED, E_ERROR, E_NOTICE, E_USER_ERROR, E_WARNING, FrameItem, NoticeList, ReportHead,
-    SILENCE_MASK, ShowRule, ThrownClass, UNHANDLED_LEVELS, ValueNotice, write_call_frame,
-    write_error_stream, write_fatal_report, write_log_message, write_message_line,
-    write_named_frame, write_trace_value, write_unmatched_message,
+    SILENCE_MASK, ShowRule, THROWN_LEVEL, ThrownClass, UNHANDLED_LEVELS, ValueNotice,
+    write_call_frame, write_error_stream, write_fatal_report, write_log_message,
+    write_message_line, write_named_frame, write_trace_value, write_unmatched_message,
 };
 use crate::php_settings::{
     OwnSetting, SettingChange, SettingPlace, change_setting, find_setting_value, read_quantity,
@@ -144,6 +145,11 @@ use crate::value_types::{
     convert_typed_value, find_plain_conversion, write_type_refusal,
 };
 
+#[path = "closure_steps.rs"]
+mod closure_steps;
+pub(crate) use closure_steps::is_hidden_name;
+#[cfg(nphp_runtime)]
+pub(crate) use closure_steps::read_number_name;
 #[path = "direct_calls.rs"]
 mod direct_calls;
 
@@ -599,6 +605,12 @@ impl PreparedProgram {
             code_block.place_items.shrink_to_fit();
         }
         self.constant_values.shrink_to_fit();
+        // A list's first item makes room for four.
+        self.bytecode_program.block_items.shrink_to_fit();
+        self.bytecode_program.frame_items.shrink_to_fit();
+        self.bytecode_program.inline_site_items.shrink_to_fit();
+        self.bytecode_program.constant_items.shrink_to_fit();
+        self.bytecode_program.text_items.shrink_to_fit();
     }
 
     /// Frees the steps of its files' own code, which ran and won't again:
@@ -1278,6 +1290,7 @@ fn create_interpreter<'run>(
         shared_world,
         outside_function_map: NameMap::default(),
         outside_name_items: Vec::new(),
+        kept_callee: None,
         is_script_scope,
         given_slot_items: Vec::new(),
     }
@@ -1344,6 +1357,12 @@ pub(crate) struct SharedWorld {
     /// The functions code from `eval` declared, by name in lower case:
     /// their program, and their index in it.
     eval_function_map: NameMap<Box<[u8]>, EvalFunction>,
+    /// The names of the functions that closures with a program's mark
+    /// call, by the mark less one (epic 19, story 5).
+    closure_name_items: Vec<Box<[u8]>>,
+    /// The address of the closure called last.
+    #[cfg(not(nphp_runtime))]
+    called_closure: u64,
     /// Whether a function of the script, or of code that arrived, may
     /// reach the script's own variables through `$GLOBALS`.
     reaches_globals: bool,
@@ -1481,14 +1500,15 @@ pub(crate) fn find_show_rule(
     }
 }
 
-/// The function `set_error_handler` set: its name, as the script gave
-/// it (the script's own string, shared: no copy is made), the levels it is called for, and its number, as a call by name
+/// The function `set_error_handler` set: its name (or a closure), as the
+/// script gave it (the script's own string, shared: no copy is made), the levels it is called for, and its number, as a call by name
 /// finds it in the interpreter numbered `program_key` (another numbers
 /// the functions code from `eval` declares its own way, and finds it by
 /// its name).
 #[derive(Debug, Clone)]
 pub(crate) struct ErrorHandler {
-    pub(crate) handler_name: TextValue,
+    /// Its name, or a closure.
+    pub(crate) handler_value: HandlerValue,
     pub(crate) level_mask: i64,
     pub(crate) function_number: i64,
     pub(crate) program_key: usize,
@@ -1500,14 +1520,15 @@ pub(crate) struct ErrorHandler {
 #[cfg(not(nphp_runtime))]
 static INTERPRETER_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
 
-/// A handler's name, number and program ([`ErrorHandler`]).
+/// A handler's value, number and program ([`ErrorHandler`]).
 #[cfg(not(nphp_runtime))]
-type HandlerName = (TextValue, i64, usize);
+type KeptHandler = (HandlerValue, i64, usize);
 
 /// A function `register_shutdown_function` set, with its values.
 #[derive(Debug, Clone)]
 pub(crate) struct ShutdownCall {
-    pub(crate) function_name: Box<[u8]>,
+    /// Its name, or a closure.
+    pub(crate) function_value: ScriptValue,
     pub(crate) argument_values: Vec<ScriptValue>,
 }
 
@@ -1519,9 +1540,9 @@ pub(crate) struct ShutdownCall {
 #[cfg(not(nphp_runtime))]
 #[derive(Debug, Default)]
 pub(crate) struct HandlerStore {
-    current_handler: Option<HandlerName>,
+    current_handler: Option<KeptHandler>,
     level_mask: i64,
-    handler_stack: Vec<(Option<HandlerName>, i64)>,
+    handler_stack: Vec<(Option<KeptHandler>, i64)>,
     shutdown_items: Vec<ShutdownCall>,
 }
 
@@ -1540,6 +1561,9 @@ impl SharedWorld {
             included_code: IncludedCode::default(),
             eval_code: EvalCodeStore::default(),
             eval_function_map: NameMap::default(),
+            closure_name_items: Vec::new(),
+            #[cfg(not(nphp_runtime))]
+            called_closure: 0,
             nesting_depth: 0,
             handler_depth: 0,
             #[cfg(not(nphp_runtime))]
@@ -1615,8 +1639,8 @@ impl SharedWorld {
     pub(crate) fn read_error_handler(&self) -> Option<ErrorHandler> {
         let handler_store = &self.handler_store;
         handler_store.current_handler.as_ref().map(
-            |(handler_name, function_number, program_key)| ErrorHandler {
-                handler_name: handler_name.clone(),
+            |(handler_value, function_number, program_key)| ErrorHandler {
+                handler_value: handler_value.clone(),
                 level_mask: handler_store.level_mask,
                 function_number: *function_number,
                 program_key: *program_key,
@@ -1624,13 +1648,13 @@ impl SharedWorld {
         )
     }
 
-    /// The name of the handler of the moment, as the script gave it.
+    /// The handler of the moment, as the script gave it.
     #[cfg(not(nphp_runtime))]
-    pub(crate) fn read_handler_name(&self) -> Option<TextValue> {
+    pub(crate) fn read_handler_value(&self) -> Option<ScriptValue> {
         self.handler_store
             .current_handler
             .as_ref()
-            .map(|(handler_name, ..)| handler_name.clone())
+            .map(|(handler_value, ..)| handler_value.clone().give_value())
     }
 
     /// The levels the handler of the moment takes; none for no handler.
@@ -1665,7 +1689,7 @@ impl SharedWorld {
         if let Some(error_handler) = error_handler {
             handler_store.level_mask = error_handler.level_mask;
             handler_store.current_handler = Some((
-                error_handler.handler_name,
+                error_handler.handler_value,
                 error_handler.function_number,
                 error_handler.program_key,
             ));
@@ -1681,8 +1705,8 @@ impl SharedWorld {
             .current_handler
             .take()
             .map(
-                |(handler_name, function_number, program_key)| ErrorHandler {
-                    handler_name,
+                |(handler_value, function_number, program_key)| ErrorHandler {
+                    handler_value,
                     level_mask: handler_store.level_mask,
                     function_number,
                     program_key,
@@ -1696,7 +1720,7 @@ impl SharedWorld {
         let handler_store = &mut self.handler_store;
         if handler_store.current_handler.is_none() {
             handler_store.current_handler = Some((
-                error_handler.handler_name,
+                error_handler.handler_value,
                 error_handler.function_number,
                 error_handler.program_key,
             ));
@@ -1739,7 +1763,10 @@ impl SharedWorld {
             .shutdown_items
             .get_mut(call_index)
             .map(|shutdown_call| ShutdownCall {
-                function_name: core::mem::take(&mut shutdown_call.function_name),
+                function_value: core::mem::replace(
+                    &mut shutdown_call.function_value,
+                    ScriptValue::NullValue,
+                ),
                 argument_values: core::mem::take(&mut shutdown_call.argument_values),
             })
     }
@@ -1757,14 +1784,15 @@ impl SharedWorld {
         error_handler: Option<ErrorHandler>,
     ) -> Option<Option<ErrorHandler>> {
         let is_eval_function = error_handler.as_ref().is_some_and(|error_handler| {
-            self.is_eval_name(error_handler.handler_name.find_bytes())
+            self.is_eval_name(&error_handler.handler_value.clone().give_value())
         });
         crate::eval_glue::push_error_handler(error_handler, is_eval_function)
     }
 
     #[cfg(nphp_runtime)]
-    pub(crate) fn read_handler_name(&self) -> Option<TextValue> {
-        crate::eval_glue::read_error_handler().map(|error_handler| error_handler.handler_name)
+    pub(crate) fn read_handler_value(&self) -> Option<ScriptValue> {
+        crate::eval_glue::read_error_handler()
+            .map(|error_handler| error_handler.handler_value.give_value())
     }
 
     #[cfg(nphp_runtime)]
@@ -1792,14 +1820,18 @@ impl SharedWorld {
     #[cfg(nphp_runtime)]
     /// Gives false when there is no memory for it.
     pub(crate) fn add_shutdown_call(&mut self, shutdown_call: ShutdownCall) -> bool {
-        let is_eval_function = self.is_eval_name(&shutdown_call.function_name);
+        let is_eval_function = self.is_eval_name(&shutdown_call.function_value);
         crate::eval_glue::add_shutdown_call(shutdown_call, is_eval_function)
     }
 
     /// Whether code from `eval` declared the function this name (as the
     /// script wrote it) calls.
     #[cfg(nphp_runtime)]
-    fn is_eval_name(&self, function_name: &[u8]) -> bool {
+    fn is_eval_name(&self, function_value: &ScriptValue) -> bool {
+        let ScriptValue::TextString(function_name) = function_value else {
+            return false;
+        };
+        let function_name = function_name.find_bytes();
         let bare_name = function_name.strip_prefix(b"\\").unwrap_or(function_name);
         self.has_eval_function(&bare_name.to_ascii_lowercase())
     }
@@ -1881,6 +1913,7 @@ impl SharedWorld {
         function_items
             .into_iter()
             .map(|(lower_name, _)| lower_name.clone())
+            .filter(|lower_name| !is_hidden_name(lower_name))
             .collect()
     }
 
@@ -2741,11 +2774,23 @@ fn describe_named_call(
     )
 }
 
+/// PHP's warning for a `foreach` over a value that is no array; a closure
+/// is an object with nothing to walk, and no warning.
+#[cold]
+fn create_walk_warning(walked_view: ValueView<'_>) -> Option<String> {
+    if matches!(walked_view, ValueView::ClosureItem(_)) {
+        return None;
+    }
+    let mut warning_text = String::new();
+    let _ = write_walk_warning(walked_view, &mut warning_text);
+    Some(warning_text)
+}
+
 /// What `set_error_handler` and `get_error_handler` give: the handler's
-/// name, or `null`.
+/// name, a closure, or `null`.
 fn view_handler(error_handler: Option<ErrorHandler>) -> ScriptValue {
     match error_handler {
-        Some(error_handler) => ScriptValue::TextString(error_handler.handler_name),
+        Some(error_handler) => error_handler.handler_value.give_value(),
         None => ScriptValue::NullValue,
     }
 }
@@ -3306,8 +3351,11 @@ fn create_function_name_map(
             continue;
         }
         let lower_name = script_function.function_name.to_ascii_lowercase();
-        // One whose name PHP has can't be declared: the name is PHP's.
-        if script_function.is_contested && is_php_function(&lower_name) {
+        // One whose name PHP has can't be declared: the name is PHP's. No
+        // name finds a closure's.
+        if script_function.is_unnamed
+            || script_function.is_contested && is_php_function(&lower_name)
+        {
             continue;
         }
         // Of several declarations of a name, the one that ran.
@@ -3651,6 +3699,16 @@ enum RunInstruction {
     /// usual cases are done with no other step's work
     /// ([`run_item_quickly`]).
     ItemStep(CodeInstruction),
+    /// [`CodeInstruction::JumpUnlessClosure`] with many steps of
+    /// [`run_number_steps`]'s kinds after it: a closure of the function
+    /// goes on there ([`mark_number_loops`]).
+    #[cfg(not(nphp_runtime))]
+    LookThenTurn {
+        checked_slot: u32,
+        function_index: u32,
+        is_named: bool,
+        target_index: u32,
+    },
     /// A key of the path of the step before it, a string written in the
     /// script.
     KnownPathKey(KnownKey),
@@ -3737,7 +3795,8 @@ enum RunInstruction {
     /// ([`join_shared_changes`]), in place of the step that reads it into
     /// `target_slot`; the steps after it stay, for other values than whole
     /// numbers. The right number is written in the script when
-    /// `right_slot` is [`NO_RESULT_SLOT`].
+    /// `right_slot` is [`NO_RESULT_SLOT`]; what it gives goes into
+    /// `given_slot` too, but for [`NO_RESULT_SLOT`].
     #[cfg(not(nphp_runtime))]
     ChangeShared {
         arithmetic_operator: ArithmeticOperator,
@@ -3746,6 +3805,7 @@ enum RunInstruction {
         right_number: i64,
         target_slot: u32,
         frame_index: u32,
+        given_slot: u32,
         after_index: u32,
     },
     /// `echo $variable`.
@@ -5538,6 +5598,7 @@ impl TurningEnd {
 /// Runs a [`RunInstruction::JumpLoopEnd`], at `own_index`: see
 /// [`TurningEnd::turn_loop`]. Out of the interpreter's loop, so the turns
 /// keep what they read in registers.
+#[cfg(not(nphp_runtime))]
 #[inline(never)]
 fn turn_compare_loop(
     slot_cells: &mut [ScriptValue],
@@ -5610,6 +5671,7 @@ fn turn_compare_loop(
 
 /// Runs a [`RunInstruction::JumpTwiceLoopEnd`], at `own_index`, as
 /// [`turn_compare_loop`].
+#[cfg(not(nphp_runtime))]
 #[inline(never)]
 fn turn_twice_loop(
     slot_cells: &mut [ScriptValue],
@@ -5902,6 +5964,9 @@ struct ScriptInterpreter<'run> {
     outside_function_map: NameMap<Box<[u8]>, i64>,
     /// Their names, by number.
     outside_name_items: Vec<Box<[u8]>>,
+    /// The value `call_user_func` was given last to find its function by:
+    /// a closure stays until its function has its values.
+    kept_callee: Option<ScriptValue>,
     bytecode_program: &'run BytecodeProgram,
     /// The [`RunInstruction`]s of each block, by the block's index.
     run_block_items: &'run [Box<[RunInstruction]>],
@@ -6546,6 +6611,7 @@ impl<'run> ScriptInterpreter<'run> {
         function_number: i64,
         argument_values: &mut [ScriptValue; 4],
     ) -> bool {
+        let function_number = self.enter_closure(function_number);
         if !(0..OUTSIDE_FUNCTION_BASE).contains(&function_number) {
             return false;
         }
@@ -6606,6 +6672,7 @@ impl<'run> ScriptInterpreter<'run> {
         else {
             return None;
         };
+        let function_number = self.enter_closure(function_number);
         if !(0..OUTSIDE_FUNCTION_BASE).contains(&function_number) {
             if matches!(function_number, SPREAD_CALL | SPREAD_ARRAY_CALL) {
                 return self.start_spread_call(
@@ -6688,6 +6755,7 @@ impl<'run> ScriptInterpreter<'run> {
         else {
             return None;
         };
+        let function_number = self.enter_closure(function_number);
         // One of nphp's own or of code that arrived has none.
         let function_index = usize::try_from(function_number).ok()?;
         let direct_call = (*self.direct_call_items.get(function_index)?)?;
@@ -8813,21 +8881,29 @@ impl<'run> ScriptInterpreter<'run> {
                     // The jump as it is; the copy runs next.
                     None => go_to_found!(self.run_first_step(block_index, find_next_index!())),
                 },
+                #[cfg(nphp_runtime)]
+                RunInstruction::JumpLoopEnd { .. }
+                | RunInstruction::JumpTwiceLoopEnd { .. }
+                | RunInstruction::JumpTwice { .. } => {
+                    go_to_found!(self.run_first_step(block_index, find_next_index!()))
+                }
+                #[cfg(not(nphp_runtime))]
                 RunInstruction::JumpLoopEnd {
                     is_turning: true, ..
                 } => {
                     let next_index = find_next_index!();
-                    match turn_compare_loop(
+                    if let Some(found_index) = turn_compare_loop(
                         &mut self.slot_cells,
                         self.constant_values,
                         run_instruction_items,
                         next_index - 1,
                     ) {
-                        Some(found_index) => go_to!(found_index),
-                        // Values of other types: the comparison alone.
-                        None => go_to_found!(self.run_first_step(block_index, next_index)),
+                        go_to!(found_index);
                     }
+                    // Values of other types: the comparison alone.
+                    go_to_found!(self.run_first_step(block_index, next_index))
                 }
+                #[cfg(not(nphp_runtime))]
                 RunInstruction::JumpLoopEnd {
                     compare_test,
                     is_turning: false,
@@ -8882,18 +8958,20 @@ impl<'run> ScriptInterpreter<'run> {
                         go_to!(loop_end_index)
                     }
                 }
+                #[cfg(not(nphp_runtime))]
                 RunInstruction::JumpTwiceLoopEnd { .. } => {
                     let next_index = find_next_index!();
-                    match turn_twice_loop(
+                    if let Some(found_index) = turn_twice_loop(
                         &mut self.slot_cells,
                         self.constant_values,
                         run_instruction_items,
                         next_index - 1,
                     ) {
-                        Some(found_index) => go_to!(found_index),
-                        None => go_to_found!(self.run_first_step(block_index, next_index)),
+                        go_to!(found_index);
                     }
+                    go_to_found!(self.run_first_step(block_index, next_index))
                 }
+                #[cfg(not(nphp_runtime))]
                 RunInstruction::JumpTwice {
                     first_test,
                     second_test,
@@ -9899,6 +9977,7 @@ impl<'run> ScriptInterpreter<'run> {
                     right_number,
                     target_slot,
                     frame_index,
+                    given_slot,
                     after_index,
                 } => {
                     if change_shared_number(
@@ -9907,6 +9986,12 @@ impl<'run> ScriptInterpreter<'run> {
                         [shared_slot, right_slot],
                         right_number,
                     ) {
+                        if given_slot != NO_RESULT_SLOT
+                            && let Some(given_number) =
+                                read_shared_number(&self.slot_cells, shared_slot)
+                        {
+                            self.write_integer(given_slot, given_number);
+                        }
                         go_to!(after_index)
                     }
                     self.read_shared(target_slot, (shared_slot, frame_index), (false, false))
@@ -10048,11 +10133,8 @@ impl<'run> ScriptInterpreter<'run> {
                     }
                 }
                 RunInstruction::ReadHandlerInto { target_slot } => {
-                    let handler_name = self.shared_world.borrow().read_handler_name();
-                    self.write_slot(
-                        target_slot,
-                        handler_name.map_or(ScriptValue::NullValue, ScriptValue::TextString),
-                    );
+                    let handler_value = self.shared_world.borrow().read_handler_value();
+                    self.write_slot(target_slot, handler_value.unwrap_or(ScriptValue::NullValue));
                     go_next!()
                 }
                 RunInstruction::RestoreHandlerInto { target_slot } => {
@@ -10209,6 +10291,21 @@ impl<'run> ScriptInterpreter<'run> {
                 }) => {
                     unset_slot_value(&mut self.slot_cells[variable_slot as usize], keeps_room);
                     go_next!()
+                }
+                #[cfg(not(nphp_runtime))]
+                RunInstruction::LookThenTurn {
+                    checked_slot,
+                    function_index,
+                    is_named,
+                    target_index,
+                } => {
+                    if !closure_steps::calls_function(
+                        &self.slot_cells[checked_slot as usize],
+                        (function_index, is_named),
+                    ) {
+                        go_to!(target_index)
+                    }
+                    turn_loop!(find_next_index!() as u32, true)
                 }
                 RunInstruction::GeneralStep(code_instruction) => {
                     go_to_found!(self.run_general_step(code_instruction, find_next_index!()))
@@ -10863,6 +10960,21 @@ impl<'run> ScriptInterpreter<'run> {
                 }
                 Ok(())
             }
+            #[cfg(not(nphp_runtime))]
+            CodeInstruction::JumpUnlessClosure {
+                checked_slot,
+                function_index,
+                is_named,
+                target_index,
+            } => {
+                if !closure_steps::calls_function(
+                    &self.slot_cells[checked_slot as usize],
+                    (function_index, is_named),
+                ) {
+                    *instruction_index = target_index as usize;
+                }
+                Ok(())
+            }
             CodeInstruction::CheckDeclared { function_index } => {
                 if self.function_switch_items[function_index as usize] {
                     Ok(())
@@ -11161,9 +11273,8 @@ impl<'run> ScriptInterpreter<'run> {
                 let walked_value = match self.view_operand(source_operand) {
                     Some(ValueView::ArrayItems(_)) => self.read_operand_value(source_operand)?,
                     Some(other_view) => {
-                        let mut warning_text = String::new();
-                        let _ = write_walk_warning(other_view, &mut warning_text);
-                        self.add_message(E_WARNING, warning_text);
+                        let warning_text = create_walk_warning(other_view);
+                        self.add_walk_warning(warning_text);
                         ScriptValue::ArrayItems(ArrayValue::create_empty())
                     }
                     None => return Err(InstructionFailure::UnsetOperand(0)),
@@ -11565,6 +11676,10 @@ impl<'run> ScriptInterpreter<'run> {
                 self.write_integer(target_slot, function_number);
                 Ok(())
             }
+            CodeInstruction::UseClosure {
+                target_slot,
+                closure_step,
+            } => self.use_closure(target_slot, closure_step),
             CodeInstruction::CheckFunction {
                 target_slot,
                 checked_operand,
@@ -12997,7 +13112,9 @@ impl<'run> ScriptInterpreter<'run> {
         mut visit_value: impl FnMut(&[u8], &ScriptValue) -> Result<(), InstructionFailure>,
     ) -> Result<(), InstructionFailure> {
         for (variable_name, slot_value) in variable_names.list_names().zip(frame_cells) {
-            if !matches!(slot_value, ScriptValue::NoValue) {
+            if !matches!(slot_value, ScriptValue::NoValue)
+                && crate::value_rules::is_listed_name(variable_name.as_bytes())
+            {
                 visit_value(variable_name.as_bytes(), slot_value)?;
             }
         }
@@ -13739,6 +13856,9 @@ impl<'run> ScriptInterpreter<'run> {
         {
             return None;
         }
+        if is_hidden_name(bare_name) {
+            return None;
+        }
         let mut lower_store = [0; SHORT_NAME_LENGTH];
         let lower_name = create_lower_name(bare_name, &mut lower_store);
         if let Some(&function_number) = self.outside_function_map.get(&*lower_name) {
@@ -13759,11 +13879,16 @@ impl<'run> ScriptInterpreter<'run> {
         if !is_found {
             return None;
         }
+        Some(self.add_outside_function(&lower_name))
+    }
+
+    /// A number for a function the program doesn't have.
+    fn add_outside_function(&mut self, lower_name: &[u8]) -> i64 {
         let function_number = OUTSIDE_FUNCTION_BASE + self.outside_name_items.len() as i64;
-        self.outside_name_items.push((&*lower_name).into());
+        self.outside_name_items.push(lower_name.into());
         self.outside_function_map
-            .insert((&*lower_name).into(), function_number);
-        Some(function_number)
+            .insert(lower_name.into(), function_number);
+        function_number
     }
 
     /// Calls a function the program doesn't have, by its name in lower
@@ -14339,7 +14464,10 @@ impl<'run> ScriptInterpreter<'run> {
                     return false;
                 };
                 let error_handler = ErrorHandler {
-                    handler_name: handler_name.clone(),
+                    handler_value: HandlerValue {
+                        handler_name: Some(handler_name.clone()),
+                        handler_closure: None,
+                    },
                     // PHP keeps it in a C `int`.
                     level_mask: i64::from(level_mask as i32),
                     function_number,
@@ -14452,6 +14580,7 @@ impl<'run> ScriptInterpreter<'run> {
         else {
             unreachable!("a call by name has found its function")
         };
+        function_number = self.enter_closure(function_number);
         let is_user_call = function_number == USER_CALL_FUNCTION;
         if matches!(function_number, SPREAD_CALL | SPREAD_ARRAY_CALL) {
             return self.call_spread(
@@ -14493,7 +14622,7 @@ impl<'run> ScriptInterpreter<'run> {
                     let found_number =
                         self.find_function_by_view(view_argument(&name_cell), FindKind::UserCall)?;
                     self.keep_found_function(name_cell, FindKind::UserCall, found_number);
-                    found_number
+                    self.enter_closure(found_number)
                 }
             };
             argument_slot += 1;
@@ -14963,6 +15092,7 @@ impl<'run> ScriptInterpreter<'run> {
         else {
             unreachable!("a call by name has found its function")
         };
+        let function_number = self.enter_closure(function_number);
         let values_value = if is_script_number(function_number) {
             self.take_slot(number_slot + 1)
         } else {
@@ -15040,6 +15170,7 @@ impl<'run> ScriptInterpreter<'run> {
         mut function_number: i64,
         mut argument_values: Vec<ScriptValue>,
     ) -> Result<(i64, Vec<ScriptValue>), InstructionFailure> {
+        function_number = self.enter_closure(function_number);
         while matches!(function_number, USER_CALL_FUNCTION | ARRAY_CALL_FUNCTION) {
             if let Err(function_failure) =
                 check_own_count(function_number, argument_values.len() as u32)
@@ -15054,6 +15185,8 @@ impl<'run> ScriptInterpreter<'run> {
                 let name_value = argument_values.remove(0);
                 function_number =
                     self.find_function_by_view(view_argument(&name_value), FindKind::UserCall)?;
+                function_number = self.enter_closure(function_number);
+                self.kept_callee = Some(name_value);
                 continue;
             }
             function_number = self
@@ -15061,6 +15194,8 @@ impl<'run> ScriptInterpreter<'run> {
                 .map_err(|call_failure| {
                     add_call_frame(call_failure, "call_user_func_array", &argument_values)
                 })?;
+            function_number = self.enter_closure(function_number);
+            self.kept_callee = Some(argument_values[0].clone());
             argument_values = match &argument_values[1] {
                 ScriptValue::ArrayItems(value_array) if value_array.find_view().has_text_keys() => {
                     return Err(describe_function_failure(NAMED_ARGUMENT_FAILURE));
@@ -15185,6 +15320,7 @@ impl<'run> ScriptInterpreter<'run> {
         function_number: i64,
         argument_name: &[u8],
     ) -> Option<ParameterPlace> {
+        let function_number = self.resolve_closure(function_number);
         if function_number < 0 {
             return find_own_place(function_number, argument_name);
         }
@@ -15252,6 +15388,7 @@ impl<'run> ScriptInterpreter<'run> {
         else {
             unreachable!("a call by name has found its function")
         };
+        function_number = self.enter_closure(function_number);
         let named_arguments = &self.bytecode_program.named_call_items[named_index as usize];
         let argument_names = &named_arguments.argument_names;
         let first_slot = argument_slot as usize;
@@ -15306,6 +15443,7 @@ impl<'run> ScriptInterpreter<'run> {
                 FindKind::UserCall,
                 function_number,
             );
+            function_number = self.enter_closure(function_number);
             // Each name is one of that function's parameters, before it is
             // called.
             for (name_index, _) in &named_values {
@@ -15328,7 +15466,8 @@ impl<'run> ScriptInterpreter<'run> {
                 };
                 return Err(fail_user_call(describe_function_failure(name_failure)));
             }
-            positional_values.remove(0);
+            // A closure's values are taken when its function starts.
+            self.kept_callee = Some(positional_values.remove(0));
         }
         let mut argument_values = positional_values;
         let mut rest_values = Vec::new();
@@ -15797,16 +15936,16 @@ impl<'run> ScriptInterpreter<'run> {
                     })?,
                     None => crate::php_messages::E_ALL,
                 };
-                let error_handler = match &argument_values[0] {
-                    ScriptValue::TextString(handler_name) => Some(ErrorHandler {
-                        handler_name: handler_name.clone(),
-                        // PHP keeps it in a C `int`.
-                        level_mask: i64::from(level_mask as i32),
-                        function_number: function_number.expect("a handler is a function"),
-                        program_key: self.find_program_key(),
-                    }),
-                    _ => None,
-                };
+                let error_handler =
+                    HandlerValue::find_handler(&argument_values[0]).map(|handler_value| {
+                        ErrorHandler {
+                            handler_value,
+                            // PHP keeps it in a C `int`.
+                            level_mask: i64::from(level_mask as i32),
+                            function_number: function_number.expect("a handler is a function"),
+                            program_key: self.find_program_key(),
+                        }
+                    });
                 let old_handler = self
                     .shared_world
                     .borrow_mut()
@@ -15835,14 +15974,11 @@ impl<'run> ScriptInterpreter<'run> {
                     .map_err(|instruction_failure| {
                         add_call_frame(instruction_failure, own_name, argument_values)
                     })?;
-                let ScriptValue::TextString(function_name) = function_value else {
-                    unreachable!("a function found is a name");
-                };
                 let is_added = self
                     .shared_world
                     .borrow_mut()
                     .add_shutdown_call(ShutdownCall {
-                        function_name: function_name.find_bytes().into(),
+                        function_value: function_value.clone(),
                         argument_values: argument_values[1..].to_vec(),
                     });
                 if !is_added {
@@ -16680,6 +16816,9 @@ impl<'run> ScriptInterpreter<'run> {
             StepOutcome::RefusedArray => {
                 return Err(OperationFailure::ArrayStep(step_direction).into());
             }
+            StepOutcome::RefusedClosure => {
+                return Err(OperationFailure::ClosureStep(step_direction).into());
+            }
             StepOutcome::IncrementedText => {
                 let ValueView::TextBytes(old_bytes) = old_view else {
                     unreachable!("only a string is incremented as text")
@@ -17250,6 +17389,12 @@ impl<'run> ScriptInterpreter<'run> {
         self.interpreter_key
     }
 
+    fn add_walk_warning(&mut self, warning_text: Option<String>) {
+        if let Some(warning_text) = warning_text {
+            self.add_message(E_WARNING, warning_text);
+        }
+    }
+
     /// Calls the error handler for a warning of `message_level` at this
     /// place, when one is set for its level, as PHP does: with no handler
     /// while it runs, and `false` from it to print PHP's line too. Gives
@@ -17284,6 +17429,8 @@ impl<'run> ScriptInterpreter<'run> {
         let Some(error_handler) = self.shared_world.borrow_mut().take_error_handler() else {
             return Ok(false);
         };
+        // A closure whose function starts gets its values after this.
+        let called_closure = self.read_called_closure();
         // The file's path, made once for the warnings of a file.
         let path_value = match &self.handler_path_value {
             Some((kept_path, path_value)) if **kept_path == *file_path => path_value.clone(),
@@ -17308,7 +17455,7 @@ impl<'run> ScriptInterpreter<'run> {
             Ok(error_handler.function_number)
         } else {
             self.find_any_function(
-                ValueView::TextBytes(error_handler.handler_name.find_bytes()),
+                view_argument(&error_handler.handler_value.clone().give_value()),
                 FindKind::HandlerCheck,
             )
             .map(|function_number| function_number.expect("a handler is a function"))
@@ -17342,6 +17489,7 @@ impl<'run> ScriptInterpreter<'run> {
         self.shared_world
             .borrow_mut()
             .give_back_handler(error_handler);
+        self.write_called_closure(called_closure);
         match call_result {
             Ok(handler_value) => Ok(!matches!(handler_value, ScriptValue::BooleanValue(false))),
             Err(InstructionFailure::RunStopped(run_stop)) => Err(run_stop),
@@ -17409,7 +17557,7 @@ impl<'run> ScriptInterpreter<'run> {
         let mut is_own_call = false;
         let call_result = self
             .find_any_function(
-                ValueView::TextBytes(&shutdown_call.function_name),
+                view_argument(&shutdown_call.function_value),
                 FindKind::ShutdownCheck,
             )
             .and_then(|function_number| {
@@ -17526,6 +17674,14 @@ impl<'run> ScriptInterpreter<'run> {
         for (message_index, (mut message_level, mut error_message)) in
             message_items.drain(..).enumerate()
         {
+            if message_level == THROWN_LEVEL {
+                let (block_index, instruction_index) = instruction_item;
+                return Err(self.create_failure(
+                    block_index,
+                    instruction_index,
+                    describe_failure(Some(Some(ThrownClass::Error)), error_message, None),
+                ));
+            }
             if let Some(slot_index) = find_unset_slot(message_level) {
                 let (block_index, instruction_index) = instruction_item;
                 let inline_site = self.bytecode_program.block_items[block_index].place_items
@@ -19247,34 +19403,26 @@ impl EvalHost for ScriptInterpreter<'_> {
             return eval_host.list_host_functions(add_name);
         }
         for function_index in self.script_program.list_declared_order() {
-            if self.function_switch_items[function_index] {
-                let function_name =
-                    &self.script_program.function_items[function_index].function_name;
-                add_name(function_name.to_ascii_lowercase().as_bytes());
+            let script_function = &self.script_program.function_items[function_index];
+            if self.function_switch_items[function_index] && !script_function.is_unnamed {
+                add_name(
+                    script_function
+                        .function_name
+                        .to_ascii_lowercase()
+                        .as_bytes(),
+                );
             }
         }
     }
 
     fn find_host_function(&mut self, lower_name: &[u8]) -> bool {
-        let function_name_map = self.function_name_map.get_or_insert_with(|| {
-            Box::new(create_function_name_map(
-                self.script_program,
-                &self.function_switch_items,
-            ))
-        });
-        find_switched_function(function_name_map, &self.function_switch_items, lower_name)
+        self.find_own_number(lower_name)
             .is_some_and(|function_number| function_number >= 0)
             || self.find_outside_function(lower_name).is_some()
     }
 
     fn find_host_parameter(&mut self, lower_name: &[u8], parameter_name: &[u8]) -> Option<usize> {
-        let function_name_map = self.function_name_map.get_or_insert_with(|| {
-            Box::new(create_function_name_map(
-                self.script_program,
-                &self.function_switch_items,
-            ))
-        });
-        match find_switched_function(function_name_map, &self.function_switch_items, lower_name) {
+        match self.find_own_number(lower_name) {
             Some(function_number) if function_number >= 0 => self.script_program.function_items
                 [function_number as usize]
                 .function_body
@@ -19290,13 +19438,7 @@ impl EvalHost for ScriptInterpreter<'_> {
     }
 
     fn find_host_place(&mut self, lower_name: &[u8]) -> Option<(String, u32)> {
-        let function_name_map = self.function_name_map.get_or_insert_with(|| {
-            Box::new(create_function_name_map(
-                self.script_program,
-                &self.function_switch_items,
-            ))
-        });
-        match find_switched_function(function_name_map, &self.function_switch_items, lower_name) {
+        match self.find_own_number(lower_name) {
             Some(function_number) if function_number >= 0 => {
                 find_declared_place(self.script_program, function_number as usize)
             }
@@ -19310,13 +19452,7 @@ impl EvalHost for ScriptInterpreter<'_> {
         argument_values: Vec<ScriptValue>,
         call_rule: CallRule,
     ) -> Result<ScriptValue, InstructionFailure> {
-        let function_name_map = self.function_name_map.get_or_insert_with(|| {
-            Box::new(create_function_name_map(
-                self.script_program,
-                &self.function_switch_items,
-            ))
-        });
-        match find_switched_function(function_name_map, &self.function_switch_items, lower_name) {
+        match self.find_own_number(lower_name) {
             Some(function_number) if function_number >= 0 => {
                 self.call_function_now(function_number as u32, argument_values, call_rule)
             }
@@ -19932,6 +20068,9 @@ fn create_view_value(value_view: ValueView<'_>) -> ScriptValue {
         ValueView::FloatNumber(float_value) => ScriptValue::FloatNumber(float_value),
         ValueView::TextBytes(text_bytes) => create_text_value(text_bytes),
         ValueView::ArrayItems(array_view) => ScriptValue::ArrayItems(array_view.share_array()),
+        ValueView::ClosureItem(closure_view) => {
+            ScriptValue::ClosureItem(closure_view.share_closure())
+        }
     }
 }
 
@@ -20535,6 +20674,9 @@ fn view_value(script_value: &ScriptValue) -> Option<ValueView<'_>> {
         ScriptValue::FloatNumber(float_value) => ValueView::FloatNumber(*float_value),
         ScriptValue::TextString(text_value) => ValueView::TextBytes(text_value.find_bytes()),
         ScriptValue::ArrayItems(array_value) => ValueView::ArrayItems(array_value.find_view()),
+        ScriptValue::ClosureItem(closure_value) => {
+            ValueView::ClosureItem(closure_value.find_view())
+        }
         // Variables used with `&` have steps of their own
         // (`shared_variables.rs`), so the many steps that look at a value
         // here carry nothing for a reference.
@@ -20564,6 +20706,7 @@ fn create_constant_value(script_constant: &ScriptConstant) -> ScriptValue {
         ValueView::TextBytes(text_bytes) => TextValue::create_joined(text_bytes, b"")
             .map_or(ScriptValue::NullValue, ScriptValue::TextString),
         ValueView::ArrayItems(array_view) => ScriptValue::ArrayItems(array_view.share_array()),
+        ValueView::ClosureItem(_) => unreachable!("a closure is made when its place runs"),
     }
 }
 
@@ -21834,7 +21977,8 @@ impl LightCell {
             ScriptValue::NoValue
             | ScriptValue::TextString(_)
             | ScriptValue::ArrayItems(_)
-            | ScriptValue::SharedValue(_) => return None,
+            | ScriptValue::SharedValue(_)
+            | ScriptValue::ClosureItem(_) => return None,
         };
         Some(LightCell {
             cell_kind,
@@ -23209,6 +23353,9 @@ fn create_run_block(
             };
         }
     }
+    // Code from `eval` in a compiled program goes without those steps, for
+    // the program's size.
+    #[cfg(not(nphp_runtime))]
     add_loop_end_steps(&mut run_instruction_items, &joined_range);
     // A comparison whose jump goes to the end of a loop: that end in the
     // same step.
@@ -23295,6 +23442,9 @@ fn create_run_block(
 /// The bit of `null` in [`TypeSet::find_kind_mask`].
 const NULL_KIND_BIT: u8 = 1;
 
+/// That of a kind no mask has: a closure, whose check goes the general way.
+const OTHER_KIND_BIT: u8 = 1 << 6;
+
 /// The bit of a value's kind in [`TypeSet::find_kind_mask`]; 0 for no
 /// value.
 #[inline(always)]
@@ -23314,7 +23464,9 @@ fn find_kind_bit(script_value: &ScriptValue) -> u8 {
             ValueView::FloatNumber(_) => 1 << 3,
             ValueView::TextBytes(_) => 1 << 4,
             ValueView::ArrayItems(_) => 1 << 5,
+            ValueView::ClosureItem(_) => OTHER_KIND_BIT,
         },
+        ScriptValue::ClosureItem(_) => OTHER_KIND_BIT,
     }
 }
 
@@ -25894,6 +26046,41 @@ fn find_step_slot(code_instruction: CodeInstruction) -> usize {
         CodeInstruction::StepSlot { variable_slot, .. }
         | CodeInstruction::StepInto { variable_slot, .. } => variable_slot as usize,
         _ => 0,
+    }
+}
+
+/// The value of a handler: its name, as the script gave it, or a closure.
+/// As two words and no [`ScriptValue`]: that one's first byte is written
+/// on its own and then moved with the bytes after it, for which the
+/// processor waits, a few times in each call of `set_error_handler`.
+#[derive(Debug, Clone)]
+pub(crate) struct HandlerValue {
+    handler_name: Option<TextValue>,
+    handler_closure: Option<ClosureValue>,
+}
+
+impl HandlerValue {
+    /// `None` for a value no function is called by.
+    pub(crate) fn find_handler(script_value: &ScriptValue) -> Option<HandlerValue> {
+        match script_value {
+            ScriptValue::TextString(handler_name) => Some(HandlerValue {
+                handler_name: Some(handler_name.clone()),
+                handler_closure: None,
+            }),
+            ScriptValue::ClosureItem(closure_value) => Some(HandlerValue {
+                handler_name: None,
+                handler_closure: Some(closure_value.clone()),
+            }),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn give_value(self) -> ScriptValue {
+        match (self.handler_name, self.handler_closure) {
+            (Some(handler_name), _) => ScriptValue::TextString(handler_name),
+            (None, Some(closure_value)) => ScriptValue::ClosureItem(closure_value),
+            (None, None) => ScriptValue::NullValue,
+        }
     }
 }
 

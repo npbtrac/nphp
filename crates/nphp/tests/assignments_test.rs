@@ -289,7 +289,6 @@ fn refuse_before_running() {
         ("step-parentheses", "++($a);"),
         ("step-call", "find_item()++;"),
         ("no-value", "$a += ;"),
-        ("pipe", "$a = 5 |> strlen;"),
     ] {
         let script_text = format!("<?php echo 'ran';\n$a = 1; {script_line}\n");
         let run_answer = run_both_modes(test_name, &[("main.php", &script_text)]);

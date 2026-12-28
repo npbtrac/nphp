@@ -2,6 +2,7 @@
 //! story 3): each such argument becomes the variable itself
 //! ([`ScriptExpression::ShareVariable`]), not its value.
 
+use crate::known_functions::KnownFunctions;
 use crate::program_walk::{
     TreePart, visit_expression_parts, visit_statement_parts, visit_target_parts,
 };
@@ -40,7 +41,10 @@ const CALLING_NAMES: [&str; 4] = [
 /// function while the script runs, and one that gives anything but a
 /// variable.
 pub fn share_call_arguments(script_program: &mut ScriptProgram) -> Result<(), ScriptError> {
-    let called_items = list_sharing_calls(&script_program.function_items);
+    let mut called_items = list_sharing_calls(&script_program.function_items);
+    if !called_items.sharing_functions.is_empty() {
+        called_items.known_functions = Some(KnownFunctions::read_program(script_program));
+    }
     let file_names: Vec<String> = script_program
         .file_items
         .iter()
@@ -55,14 +59,15 @@ pub fn share_call_arguments(script_program: &mut ScriptProgram) -> Result<(), Sc
         )
     };
     for (file_index, script_file) in script_program.file_items.iter_mut().enumerate() {
+        called_items.calling_scope = script_file.frame_function;
         share_list_arguments(&mut script_file.statement_list, &called_items)
             .map_err(|reference_refusal| create_failure(file_index, reference_refusal))?;
     }
-    for function_body in script_program
-        .function_items
-        .iter_mut()
-        .filter_map(|script_function| script_function.function_body.as_mut())
-    {
+    for (function_index, script_function) in script_program.function_items.iter_mut().enumerate() {
+        let Some(function_body) = &mut script_function.function_body else {
+            continue;
+        };
+        called_items.calling_scope = Some(function_index);
         share_list_arguments(&mut function_body.statement_list, &called_items).map_err(
             |reference_refusal| create_failure(function_body.file_index, reference_refusal),
         )?;
@@ -170,17 +175,35 @@ fn settle_part_result(tree_part: TreePart<'_>, giving_items: &[bool]) {
         _ => None,
     };
     if let Some(held_call) = held_call {
-        settle_inner_results(held_call, giving_items);
+        settle_held_call(held_call, giving_items);
         return;
     }
-    settle_inner_results(script_expression, giving_items);
-    if let Some(line_number) = find_giving_call(script_expression, giving_items) {
+    let giving_line = find_giving_call(script_expression, giving_items);
+    match giving_line {
+        Some(_) => settle_held_call(script_expression, giving_items),
+        None => settle_inner_results(script_expression, giving_items),
+    }
+    if let Some(line_number) = giving_line {
         *script_expression = ScriptExpression::SharedCall(Box::new(SharedCall {
             call_expression: take_expression(script_expression),
             shared_use: SharedUse::ReadValue,
             line_number,
         }));
     }
+}
+
+/// [`settle_part_result`] of the parts of a call that is taken as it is.
+/// What a pipe gives is what its call gives.
+fn settle_held_call(mut held_call: &mut ScriptExpression, giving_items: &[bool]) {
+    while let ScriptExpression::PipeValue {
+        left_value,
+        piped_call,
+    } = held_call
+    {
+        settle_part_result(TreePart::ValueExpression(left_value), giving_items);
+        held_call = piped_call;
+    }
+    settle_inner_results(held_call, giving_items);
 }
 
 /// [`settle_part_result`] of the parts of an expression: those of the call
@@ -213,6 +236,9 @@ fn find_giving_call(script_expression: &ScriptExpression, giving_items: &[bool])
         ScriptExpression::SpreadCall(spread_call) => {
             find_giving_call(&spread_call.call_expression, giving_items)
         }
+        ScriptExpression::PipeValue { piped_call, .. } => {
+            find_giving_call(piped_call, giving_items)
+        }
         _ => None,
     }
 }
@@ -225,6 +251,10 @@ struct SharingCalls {
     parameter_items: Vec<Option<(usize, SharedParameters)>>,
     /// Those with one: the index, the name and the parameters of each.
     sharing_functions: Vec<(usize, String, SharedParameters)>,
+    /// What a value that is called can be, when there is one of those.
+    known_functions: Option<KnownFunctions>,
+    /// The function whose code is read now; none for the script's own.
+    calling_scope: Option<usize>,
 }
 
 fn list_sharing_calls(function_items: &[ScriptFunction]) -> SharingCalls {
@@ -279,6 +309,8 @@ fn list_sharing_calls(function_items: &[ScriptFunction]) -> SharingCalls {
     SharingCalls {
         parameter_items,
         sharing_functions,
+        known_functions: None,
+        calling_scope: None,
     }
 }
 
@@ -496,6 +528,10 @@ fn share_found_values(
         // The function it calls gets values, with a warning for each.
         let calls_other = match argument_items.first() {
             Some(ScriptExpression::ConstantValue(ScriptConstant::NullValue)) => true,
+            Some(ScriptExpression::CreateClosure(closure_creation)) => !sharing_calls
+                .sharing_functions
+                .iter()
+                .any(|&(function_index, ..)| function_index == closure_creation.function_index),
             Some(callback_value) => find_written_name(callback_value).is_some_and(|name_bytes| {
                 !sharing_calls
                     .sharing_functions
@@ -515,8 +551,18 @@ fn share_found_values(
     let found_functions: Vec<_> = sharing_calls
         .sharing_functions
         .iter()
-        .filter(|(_, function_name, _)| {
-            called_name.is_none_or(|name_bytes| is_same_name(name_bytes, function_name))
+        .filter(|(function_index, function_name, _)| match called_name {
+            Some(name_bytes) => is_same_name(name_bytes, function_name),
+            None => sharing_calls
+                .known_functions
+                .as_ref()
+                .is_none_or(|known_functions| {
+                    known_functions.may_call(
+                        sharing_calls.calling_scope,
+                        name_value,
+                        *function_index,
+                    )
+                }),
         })
         .collect();
     let has_spread = argument_items

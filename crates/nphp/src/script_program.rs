@@ -540,6 +540,8 @@ pub struct ScriptProgram {
     /// with `&`, `global` or `static`, one that changed since stops the
     /// run (interpreter mode).
     pub keeps_files: bool,
+    /// Whether it makes a closure, or takes a function as a value.
+    pub makes_closures: bool,
     /// Whether the program has a `global` or a `static` variable.
     pub links_variables: bool,
     /// The script's own variables that share a reference with one of a
@@ -591,6 +593,8 @@ pub struct ScriptFunction {
     /// for the name, and a call finds it by its name, when it is not on
     /// from the start.
     pub is_contested: bool,
+    /// Whether it is a closure's: no name finds it.
+    pub is_unnamed: bool,
 }
 
 impl ScriptFunction {
@@ -604,9 +608,50 @@ impl ScriptFunction {
     /// declaration has run.
     pub fn is_on_from_start(&self) -> bool {
         self.function_body.as_ref().is_some_and(|function_body| {
-            function_body.is_top_level && function_body.file_index == 0
+            function_body.is_top_level && function_body.file_index == 0 || self.is_unnamed
         })
     }
+}
+
+/// What makes a closure ([`ScriptExpression::CreateClosure`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosureCreation {
+    /// The function it calls, which no name finds.
+    pub function_index: usize,
+    /// The values it takes along, in the order of the function's
+    /// [`FunctionBody::captured_items`]: variables of the scope it is made
+    /// in.
+    pub value_items: Vec<CapturedValue>,
+    pub line_number: u32,
+    /// Written `fn`.
+    pub is_arrow: bool,
+    /// Written `static function` or `static fn`.
+    pub is_static: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CapturedValue {
+    /// `use ($name)`, or `use (&$name)` when the value is a
+    /// [`ScriptExpression::ShareVariable`].
+    GivenValue(ScriptExpression),
+    /// A variable an arrow function reads: no value, and no warning, when
+    /// it has none.
+    ValueIfSet(ScriptExpression),
+    /// A reference of the closure's own, with this value at first: what
+    /// keeps a `static` variable.
+    NewReference(ScriptExpression),
+}
+
+/// A variable of a closure's function that has its value from the closure
+/// when a call starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapturedVariable {
+    pub variable_slot: usize,
+    /// Whether what it has is a reference.
+    pub is_reference: bool,
+    /// Whether it has a value for sure: `use ($name)` gives `null` for a
+    /// variable with none, an arrow function takes none.
+    pub is_set: bool,
 }
 
 /// A declared function: `function name($first, $second) { ... }`.
@@ -623,6 +668,9 @@ pub struct FunctionBody {
     pub is_top_level: bool,
     /// Its parameters, in order: they are its first variables.
     pub parameter_items: Vec<FunctionParameter>,
+    /// The variables a closure's function has from its closure; none for
+    /// any other.
+    pub captured_items: Vec<CapturedVariable>,
     /// The types of what it returns; `None` when it says none.
     pub returned_type: Option<TypeSet>,
     /// The line of its last `}`, where it ends with no `return`.
@@ -1192,7 +1240,7 @@ impl ScriptStatement {
         }
     }
 
-    fn list_inner_lists(&mut self) -> Vec<&mut Vec<ScriptStatement>> {
+    pub(crate) fn list_inner_lists(&mut self) -> Vec<&mut Vec<ScriptStatement>> {
         match self {
             ScriptStatement::IfBranch {
                 branch_items,
@@ -1455,6 +1503,22 @@ pub enum ScriptExpression {
         is_named: bool,
         line_number: u32,
     },
+    /// `function (...) use (...) { ... }` or `fn (...) => ...`: a closure
+    /// with the values it takes along.
+    CreateClosure(Box<ClosureCreation>),
+    /// `name(...)`: the function the name's value names, as a closure.
+    FunctionValue {
+        name_value: Box<ScriptExpression>,
+        line_number: u32,
+    },
+    /// `<left> |> <right>`: the left value is worked out, then the call,
+    /// in which [`Self::PipedValue`] is that value.
+    PipeValue {
+        left_value: Box<ScriptExpression>,
+        piped_call: Box<ScriptExpression>,
+    },
+    /// The left side of the [`Self::PipeValue`] it is in, innermost first.
+    PipedValue,
     /// `function_exists(<value>)` or `is_callable(<value>)`: `true` or
     /// `false`.
     CheckFunction {
@@ -1888,6 +1952,7 @@ impl ScriptExpression {
             | ScriptExpression::IncludeFile { .. }
             | ScriptExpression::IncludePath { .. }
             | ScriptExpression::EvalCode { .. } => true,
+            ScriptExpression::PipeValue { piped_call, .. } => piped_call.is_call_result(),
             ScriptExpression::CallByName {
                 name_value,
                 argument_items,
@@ -2052,11 +2117,12 @@ impl ScriptExpression {
         }
     }
 
-    /// Whether PHP takes the expression as the value of a `const`: values,
-    /// constants, and operations on them. Each operation is then on
+    /// Makes the expression the value of a `const` or a parameter: values,
+    /// constants, closures with nothing from outside, and operations on
+    /// them; PHP's message when it takes no such value. Each operation is then on
     /// `line_number`, as PHP works them out where the `const` is, and
     /// keeps its sides as they are written.
-    pub fn settle_constant_form(&mut self, line_number: u32) -> bool {
+    pub fn settle_constant_form(&mut self, line_number: u32) -> Result<(), &'static str> {
         if let ScriptExpression::ArithmeticValue {
             line_number: value_line,
             ..
@@ -2080,6 +2146,10 @@ impl ScriptExpression {
         | ScriptExpression::ChooseValue {
             line_number: value_line,
             ..
+        }
+        | ScriptExpression::FunctionValue {
+            line_number: value_line,
+            ..
         } = self
         {
             *value_line = line_number;
@@ -2090,7 +2160,32 @@ impl ScriptExpression {
         match self {
             ScriptExpression::ConstantValue(_)
             | ScriptExpression::PlacePath { .. }
-            | ScriptExpression::ReadConstant { .. } => true,
+            | ScriptExpression::ReadConstant { .. } => Ok(()),
+            ScriptExpression::FunctionValue { name_value, .. } => match **name_value {
+                ScriptExpression::ConstantValue(ScriptConstant::TextBytes(_)) => Ok(()),
+                _ => Err("Cannot use dynamic function name in constant expression"),
+            },
+            ScriptExpression::CreateClosure(closure_creation) => {
+                closure_creation.line_number = line_number;
+                let ClosureCreation {
+                    is_arrow,
+                    is_static,
+                    ref value_items,
+                    ..
+                } = **closure_creation;
+                let takes_values = value_items
+                    .iter()
+                    .any(|captured_value| matches!(captured_value, CapturedValue::GivenValue(_)));
+                if is_arrow {
+                    Err(INVALID_OPERATIONS)
+                } else if !is_static {
+                    Err("Closures in constant expressions must be static")
+                } else if takes_values {
+                    Err("Cannot use(...) variables in constant expression")
+                } else {
+                    Ok(())
+                }
+            }
             ScriptExpression::ArithmeticValue {
                 left_value,
                 right_value,
@@ -2120,8 +2215,8 @@ impl ScriptExpression {
                 key_value: right_value,
                 ..
             } => {
-                left_value.settle_constant_form(line_number)
-                    && right_value.settle_constant_form(line_number)
+                left_value.settle_constant_form(line_number)?;
+                right_value.settle_constant_form(line_number)
             }
             // PHP refuses `(array)` there only for what isn't written out.
             ScriptExpression::NotValue(inner_value)
@@ -2133,16 +2228,16 @@ impl ScriptExpression {
                 line_number: value_line,
             } => {
                 *value_line = line_number;
-                element_items.iter_mut().all(|array_element| {
+                for array_element in element_items {
                     array_element.line_number = line_number;
+                    if let Some(key_value) = &mut array_element.key_value {
+                        key_value.settle_constant_form(line_number)?;
+                    }
                     array_element
-                        .key_value
-                        .as_mut()
-                        .is_none_or(|key_value| key_value.settle_constant_form(line_number))
-                        && array_element
-                            .element_value
-                            .settle_constant_form(line_number)
-                })
+                        .element_value
+                        .settle_constant_form(line_number)?;
+                }
+                Ok(())
             }
             ScriptExpression::ChooseValue {
                 condition_value,
@@ -2150,16 +2245,19 @@ impl ScriptExpression {
                 other_value,
                 ..
             } => {
-                condition_value.settle_constant_form(line_number)
-                    && chosen_value
-                        .as_deref_mut()
-                        .is_none_or(|chosen_value| chosen_value.settle_constant_form(line_number))
-                    && other_value.settle_constant_form(line_number)
+                condition_value.settle_constant_form(line_number)?;
+                if let Some(chosen_value) = chosen_value {
+                    chosen_value.settle_constant_form(line_number)?;
+                }
+                other_value.settle_constant_form(line_number)
             }
-            _ => false,
+            _ => Err(INVALID_OPERATIONS),
         }
     }
 }
+
+/// PHP's message for an expression that can't be a constant's value.
+const INVALID_OPERATIONS: &str = "Constant expression contains invalid operations";
 
 /// What is known of a value PHP works out when it compiles a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

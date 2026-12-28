@@ -722,7 +722,8 @@ fn ends_values(later_steps: &[RunInstruction], value_slots: [u32; 2]) -> bool {
 
 /// Joins `$shared <operator>= $right` of a variable used with `&` in one
 /// [`RunInstruction::ChangeShared`]: where the end of the temporary value
-/// comes right after, nothing else reads it.
+/// comes right after, nothing else reads it. `$variable = ++$shared` too,
+/// whose copy of the temporary value comes just before that end.
 pub(super) fn join_shared_changes(
     run_instruction_items: &mut [RunInstruction],
     joined_range: &Range<usize>,
@@ -768,8 +769,32 @@ pub(super) fn join_shared_changes(
                     NO_RESULT_SLOT,
                     right_number,
                 ),
+                RunInstruction::StepAlone {
+                    step_direction,
+                    variable_slot,
+                } => (
+                    match step_direction {
+                        StepDirection::StepUp => ArithmeticOperator::AddOperator,
+                        StepDirection::StepDown => ArithmeticOperator::SubtractOperator,
+                    },
+                    [variable_slot; 2],
+                    NO_RESULT_SLOT,
+                    1,
+                ),
                 _ => continue,
             };
+        let (given_slot, end_index) = match run_instruction_items[read_index + 3] {
+            RunInstruction::CopySlot {
+                target_slot: given_slot,
+                source_slot,
+            } if source_slot == target_slot
+                && ![target_slot, shared_slot].contains(&given_slot)
+                && read_index + 4 < joined_range.end =>
+            {
+                (given_slot, read_index + 4)
+            }
+            _ => (NO_RESULT_SLOT, read_index + 3),
+        };
         if changed_slots == [target_slot; 2]
             && right_slot != target_slot
             && matches!(
@@ -786,7 +811,7 @@ pub(super) fn join_shared_changes(
                 }) if variable_slot == shared_slot && source_slot == target_slot
             )
             && matches!(
-                run_instruction_items[read_index + 3],
+                run_instruction_items[end_index],
                 RunInstruction::GeneralStep(CodeInstruction::UnsetSlot { variable_slot, .. })
                     if variable_slot == target_slot
             )
@@ -798,7 +823,8 @@ pub(super) fn join_shared_changes(
                 right_number,
                 target_slot,
                 frame_index,
-                after_index: read_index as u32 + 4,
+                given_slot,
+                after_index: end_index as u32 + 1,
             };
         }
     }

@@ -23,6 +23,9 @@
 //! `value_rules.rs`.
 
 use core::fmt::Write;
+use crate::closure_calls::enter_closure;
+use crate::error_handlers::retain_closure;
+use crate::native_layout::{CLOSURE_TAG, HIDDEN_NAME_LENGTH};
 use crate::array_blocks::{ArrayFailure, ArrayValue, ArrayView};
 use crate::array_items::ItemValue;
 use crate::constant_names::{define_constant, find_constant_value};
@@ -322,6 +325,7 @@ pub unsafe extern "C" fn nphp_resolve_call(
 ) -> u64 {
     // Safety: the emitted code passes its call state, three words on its stack, which no one else uses during the call.
     let call_state = unsafe { &mut *call_state };
+    call_state.function_number = enter_closure(call_state.function_number);
     // `name(...$values)`: a function of the script needs nothing else.
     if matches!(call_state.function_number, SPREAD_CALL | SPREAD_ARRAY_CALL) {
         // Safety: as this function's contract: the call's cells are the
@@ -366,7 +370,7 @@ unsafe fn spread_call_values(call_state: &mut CallState) -> u64 {
     // Safety: the caller's promise.
     unsafe {
         let number_cell = call_state.argument_cells as *mut ValueCell;
-        let function_number = (*number_cell).cell_payload as i64;
+        let function_number = enter_closure((*number_cell).cell_payload as i64);
         match find_spread_cells(number_cell.add(1), is_array_call) {
             Ok((first_cell, value_count)) => {
                 *call_state = CallState {
@@ -407,7 +411,7 @@ unsafe fn spread_named_call(
         let spread_result = match found_result {
             // Can't fail: find_named_function gives a call's kinds a number or an error, never none.
             Ok(found_number) => find_spread_cells(name_cell.add(1), true)
-                .map(|spread_cells| (found_number.expect("a call finds a function"), spread_cells)),
+                .map(|spread_cells| (enter_closure(found_number.expect("a call finds a function")), spread_cells)),
             Err(message_length) => Err(message_length),
         };
         match spread_result {
@@ -551,7 +555,7 @@ unsafe fn resolve_long_call(
         match found_result {
             Ok(found_number) => {
                 // Can't fail: find_named_function gives a call's kinds a number or an error, never none.
-                call_state.function_number = found_number.expect("a call finds a function");
+                call_state.function_number = enter_closure(found_number.expect("a call finds a function"));
             }
             Err(message_length) => return message_length,
         }
@@ -1448,7 +1452,8 @@ unsafe fn resolve_own_call(
                         }
                     }
                 }
-                _ => HandlerEntry::create_empty(),
+                ValueView::NullValue => HandlerEntry::create_empty(),
+                _ => HandlerEntry::create_closure(function_number, level_mask),
             };
             let Some(handler_state) = create_handler_state() else {
                 new_handler.release_entry();
@@ -1809,6 +1814,11 @@ fn give_found_text(call_state: &mut CallState, found_text: Option<&[u8]>) -> u64
 fn give_handler_name(call_state: &mut CallState, error_handler: &HandlerEntry) -> u64 {
     if !error_handler.is_handler() {
         give_value(call_state, 0, NULL_TAG);
+        return 0;
+    }
+    if let Some(closure_address) = error_handler.find_closure() {
+        retain_closure(closure_address);
+        give_value(call_state, closure_address, CLOSURE_TAG);
         return 0;
     }
     // The entry's string, one use more: no copy.
@@ -2625,6 +2635,10 @@ unsafe fn find_script_function(
     {
         return Some(function_index);
     }
+    // No script finds what nphp calls by a name of its own.
+    if bare_name.first() == Some(&0) {
+        return None;
+    }
     // Safety: the field is 8 bytes of the program's memory at a fixed place.
     let find_address = unsafe { *(EVAL_FIND_ADDRESS as *const u64) };
     if find_address != 0 {
@@ -2748,7 +2762,11 @@ pub(crate) unsafe fn visit_table_functions(
         }
         let entry_offset = FUNCTION_ENTRIES_START + entry_index * FUNCTION_ENTRY_SIZE;
         let name_offset = read_table_number(function_table, entry_offset) as usize;
-        let name_length = read_table_number(function_table, entry_offset + 4) as usize;
+        let name_length = read_table_number(function_table, entry_offset + 4);
+        if name_length == HIDDEN_NAME_LENGTH {
+            continue;
+        }
+        let name_length = name_length as usize;
         let function_index = read_table_number(function_table, entry_offset + 8);
         let function_flags = read_table_number(function_table, entry_offset + 12);
         // Safety: the table nphp wrote has the name's bytes at that offset,

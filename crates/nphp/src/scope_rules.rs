@@ -4,6 +4,7 @@
 
 use crate::array_blocks::{ArrayFailure, ArrayKey, ArrayValue, ArrayView, WalkStack, WalkedPair};
 use crate::array_items::{ItemValue, KeyText, create_text_key, find_number_hints};
+use crate::name_lists;
 use crate::php_messages::{NoticeList, ValueNotice, find_level_constant};
 use crate::value_rules::{
     ArgumentSpot, FunctionFailure, GLOBALS_NAME, NameFailure, NumberValue, OperationFailure,
@@ -804,6 +805,9 @@ pub fn list_constants(
 fn create_plain_item(value_view: ValueView<'_>) -> Option<ItemValue> {
     Some(match value_view {
         ValueView::NullValue | ValueView::ArrayItems(_) => ItemValue::NULL_VALUE,
+        ValueView::ClosureItem(closure_view) => {
+            ItemValue::create_closure(closure_view.share_closure())
+        }
         ValueView::BooleanValue(boolean_value) => ItemValue::create_boolean(boolean_value),
         ValueView::IntegerNumber(integer_value) => {
             ItemValue::create_number(NumberValue::IntegerNumber(integer_value))
@@ -831,7 +835,7 @@ pub fn list_functions(
 ) -> Result<ArrayValue, ArrayFailure> {
     // Each line is a name, the last one too. As bytes: the lines of a `str`
     // are found by code that knows every character.
-    let internal_names = include_bytes!("php_function_names.txt");
+    let internal_names = name_lists::view_function_names();
     let name_items = || internal_names.split_inclusive(|&name_byte| name_byte == b'\n');
     let mut internal_list = ArrayValue::create_with_room(false, name_items().count())
         .ok_or(ArrayFailure::MemoryShortage)?;

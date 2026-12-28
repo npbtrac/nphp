@@ -118,6 +118,32 @@ impl ReferenceValue {
         self.find_value().view_value()
     }
 
+    /// One use more of it, counted where this is written: for the steps
+    /// that share little else.
+    #[cfg(not(nphp_runtime))]
+    #[inline(always)]
+    pub fn share_quickly(&self) -> ReferenceValue {
+        // Safety: the block is live, and what is given is the use counted;
+        // the count can't pass its limit ([`count_use`]).
+        unsafe { (*self.0.as_ptr()).use_count += 1 };
+        ReferenceValue(self.0)
+    }
+
+    /// Ends this use, where this is written when there are others.
+    #[cfg(not(nphp_runtime))]
+    #[inline(always)]
+    pub fn end_quickly(self) {
+        // Safety: the block is live; the use that isn't dropped is counted
+        // off here, and is not the last.
+        unsafe {
+            let block_address = self.0.as_ptr();
+            if (*block_address).use_count > 1 {
+                (*block_address).use_count -= 1;
+                core::mem::forget(self);
+            }
+        }
+    }
+
     /// Gives the value a new one, and the old one back.
     #[inline(always)]
     pub fn swap_value(&self, new_value: ItemValue) -> ItemValue {
@@ -181,16 +207,19 @@ impl ReferenceValue {
 }
 
 impl ReferenceValue {
-    /// The use of a reference a compiled program's cell has.
+    /// The use of a reference a compiled program's cell has (only compiled
+    /// programs need the two).
     ///
     /// # Safety
     /// The address is a live reference's, of [`Self::into_address`]; the
     /// use is the caller's to give.
+    #[allow(dead_code)]
     pub unsafe fn from_address(block_address: u64) -> ReferenceValue {
         // Safety: the caller's promise.
         ReferenceValue(unsafe { NonNull::new_unchecked(block_address as *mut ReferenceBlock) })
     }
 
+    #[allow(dead_code)]
     pub fn into_address(self) -> u64 {
         let block_address = self.0.as_ptr() as u64;
         core::mem::forget(self);

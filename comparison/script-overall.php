@@ -45,6 +45,13 @@ set_error_handler('take_notice');
 $piece_items = ['', '42', '7', 'a1', '-', 'hello', 'World', 'xyz'];
 $kind_total = 0;
 $kind_check = 0;
+$closure_total = 0;
+$closure_check = 0;
+$outside_number = rand(1, 9);
+$add_outside = function ($some_number) use ($outside_number) {
+    return $some_number + $outside_number;
+};
+$scale_outside = fn($some_number) => $some_number * $outside_number;
 for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     // Epic 12: rand, +, ++, for, <, echo, text outside the tags.
     $first_number = rand(-1000000, -1) + rand(0, 1000000);
@@ -178,6 +185,8 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     add_into($shared_total, $given_number);
     $counted_calls = count_calls();
     add_global($given_number);
+    $closure_total += $add_outside($given_number) + $scale_outside($given_number);
+    $closure_check += $given_number + $outside_number + $given_number * $outside_number;
     $shared_check += $given_number;
     $shared_list[] = $given_number;
     if ($turn_index % 100 == 99) {
@@ -277,6 +286,7 @@ echo $default_total, ' ', $default_check, "\n";
 echo $shared_total, ' ', $shared_check, "\n";
 echo $counted_calls, ' ', $turn_index, "\n";
 echo $global_total, ' ', $shared_check, "\n";
+echo $closure_total, ' ', $closure_check, "\n";
 echo $changed_total, ' ', $changed_check, "\n";
 echo $math_total, ' ', $math_check, "\n";
 echo $look_total, ' ', $look_check, "\n";

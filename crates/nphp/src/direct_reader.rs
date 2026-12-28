@@ -69,6 +69,8 @@ pub fn read_direct_program(
     )?;
     let variable_count = scope_names.count_names() as u32;
     let mut block_compiler = BlockCompiler::create_compiler(variable_count);
+    // A variable it shares may hold one.
+    block_compiler.has_closures = true;
     let mut unset_scope = find_unset_scope(&direct_tokens)?;
     block_compiler.unset_scope = unset_scope.clone();
     // Most tokens are a mark or a value of an instruction.
@@ -126,6 +128,7 @@ pub fn read_direct_program(
         global_slot_items: Vec::new(),
         uses_globals: false,
         keeps_files: false,
+        makes_closures: false,
         links_variables: false,
         linked_global_slots: Vec::new(),
         static_count: 0,
@@ -2485,6 +2488,7 @@ impl DirectReader<'_> {
                 is_spread_called: false,
                 call_index: self.function_items.len(),
                 is_contested: true,
+                is_unnamed: false,
             });
         }
         let name_operand = self.block_compiler.add_text(function_name.as_bytes());
@@ -2501,13 +2505,16 @@ impl DirectReader<'_> {
         line_number: u32,
     ) -> Option<PendingValue> {
         let callee_slot = self.block_compiler.allocate_temporary();
-        let name_compiled = self.finish_value(name_value)?;
+        let mut name_compiled = self.finish_value(name_value)?;
+        let argument_count = self.count_arguments();
+        if argument_count != 0 {
+            name_compiled = self.block_compiler.keep_called_value(name_compiled);
+        }
         self.emit_found_name(
             (callee_slot, FindKind::VariableCall),
             name_compiled,
             line_number,
         );
-        let argument_count = self.count_arguments();
         self.skip_token();
         self.read_call_values(callee_slot, argument_count, false, line_number)
     }
@@ -2737,7 +2744,10 @@ impl DirectReader<'_> {
             }) {
                 return None;
             }
-            let name_compiled = self.finish_value(name_value)?;
+            let mut name_compiled = self.finish_value(name_value)?;
+            if argument_count != 1 {
+                name_compiled = self.block_compiler.keep_called_value(name_compiled);
+            }
             self.emit_found_name(
                 (callee_slot, FindKind::UserCall),
                 name_compiled,

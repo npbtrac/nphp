@@ -54,6 +54,7 @@ PIECE_NAMES = ("native_runtime", "names_runtime", "types_runtime", "eval_runtime
 COMPARISON_FOLDER = pathlib.Path(__file__).resolve().parents[2] / "comparison"
 TURN_COUNT = 60
 RARE_LINE = "# rare: no measured loop takes those from here on."
+FAR_LINE = "# far: the script nearest to its limit takes none from here on."
 # The script with the least room under its memory limit: what it takes
 # stands together, before what only others take.
 NEAREST_SCRIPT = "script-epic-12-include.php"
@@ -208,7 +209,7 @@ def write_list(list_path, function_items, use_counts, is_in_parts=False, keeps_p
     header_lines = [
         list_line
         for list_line in list_path.read_text().splitlines()
-        if list_line.startswith("#") and not list_line.startswith("# rare")
+        if list_line.startswith("#") and not list_line.startswith(("# rare", "# far"))
     ]
     nearest_counts, measured_counts, other_counts = use_counts
     # Those a loop takes: any measured script but NEAREST_SCRIPT.
@@ -256,6 +257,13 @@ def write_list(list_path, function_items, use_counts, is_in_parts=False, keeps_p
         rare_start = len(header_lines) + len(used_items) + len(left_names)
         list_lines[rare_start:rare_start] = [name for name in rare_names if name in gone_names]
         list_lines.insert(looped_count + len(left_names), RARE_LINE)
+        # In both parts, those the nearest script takes are the first.
+        nearest_items = [address for address in used_items if nearest_counts[address]]
+        looped_nearest = sum(address in looped_items for address in nearest_items)
+        rare_index = list_lines.index(RARE_LINE)
+        rare_nearest = len(nearest_items) - looped_nearest
+        list_lines.insert(rare_index + 1 + rare_nearest, FAR_LINE)
+        list_lines.insert(len(header_lines) + looped_nearest, FAR_LINE)
     list_path.write_text("\n".join(list_lines) + "\n")
     print(f"{list_path.name}: {len(used_items)} functions of {len(function_items)}")
 

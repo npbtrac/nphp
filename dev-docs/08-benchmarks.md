@@ -3265,6 +3265,65 @@ interpreted, `linked-variables.php` at 133.2% and 33.7%, and
   it, and the two bodies are copied one in the other
   (see [`global` and `static` variables](03-functions.md#global-and-static-variables)).
 
+#### Epic 19, story 5: closures, arrow functions and functions as values
+
+Measured on Dec 26, 2026, on the machine of story 3's table, 5 rounds
+each. The parts are new; nphp refused each of them before.
+
+| Part | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| closures with `use`, called in a loop (`closure-calls.php`) | 135.9 ms, 23,916 KiB | 49.8 ms (36.6%), 3,288 KiB (13.7%) | 21.8 ms (16.0%), 424 KiB (1.8%) |
+| arrow functions, also given to a function (`arrow-functions.php`) | 221.8 ms, 23,968 KiB | 71.5 ms (32.2%), 2,904 KiB (12.1%) | 28.8 ms (13.0%), 488 KiB (2.0%) |
+| `name(...)`, calls of elements, the pipe (`function-values.php`) | 250.3 ms, 24,008 KiB | 105.8 ms (42.3%), 3,240 KiB (13.5%) | 44.6 ms (17.8%), 480 KiB (2.0%) |
+| closures made in every turn (`made-closures.php`) | 318.8 ms, 23,996 KiB | 157.5 ms (49.4%), 3,184 KiB (13.3%) | 69.6 ms (21.8%), 496 KiB (2.1%) |
+| the epic's script, with this story's lines (`script-epic-19.php`) | 1,338.8 ms, 24,120 KiB | 440.8 ms (32.9%), 3,800 KiB (15.8%) | 193.5 ms (14.5%), 576 KiB (2.4%) |
+
+`made-closures.php` is the closest to its limit: 48.8 to 49.4% in five
+measurements. What uses no closure was run beside story 4's build, the two
+in turn, 65 scripts and parts of epics 13 to 19: 0.1% less time on
+average.
+
+**`script-overall.php` takes 51.5% of PHP's time interpreted (49.7% with
+story 4) and 31.7% compiled (30.9%): over its limits**, the second as
+before this story. Its new lines call two closures in a loop of 494 steps;
+the rest of the script takes 1% more than with story 4's build. It is left
+to [epic 33](https://github.com/npbtrac/nphp/issues/147), with the other
+limits this machine's processor misses.
+
+What it took. The first build had that script at 58.9% interpreted:
+
+- **A call of a value made its arguments references** wherever the script
+  also has a function with a `&` parameter, as any value could be that
+  function. `known_functions.rs` now works out which functions a value may
+  be, also where a variable is written by a worked-out name
+  (`$$name = ...`, `$GLOBALS[$name] = ...`). 58.9% became 53.1%.
+- **The steps on closures in the wide loop of numbers cost every script up
+  to a tenth**, as the compiler gave the processor's registers out in
+  another way. They have a loop of their own now, and a long loop with few
+  of them stays in the wide one (`choose_loop`).
+- **A closure's copy ran step by step** once a call before it had left the
+  loop of numbers. The look at the closure goes back there. With the two
+  above, 53.1% became 51.5%.
+
+**`script-epic-12-include.php` compiled** missed its memory limit in this
+story's first two runs in CI (2,608 and 2,573 KiB, 10.5% and 10.4%; story
+4 had 2,455 KiB, 9.9%, and in single rounds 2,560). In CI all the code of a
+program counts ("Why CI counts more", above) when the script runs long
+enough to be read whole, so any program with `eval` was over the limit on
+a slow machine. What it holds besides its code is smaller now:
+
+| `script-epic-12-include.php`, compiled, on one machine | KiB |
+|---|---:|
+| story 4 | 2,000 |
+| this story, first run in CI | 2,080 |
+| the used functions put in order again (`--keep-parts`, twice) | 1,895 |
+| room for one file and one function in the lists of an included file, not for four, and no spare room in what is kept of it | 1,832 |
+| PHP's 16 KiB of function names once, not three times | 1,816 |
+| the tables this script reads together at the end of the constant data of each piece (the line `# far` in `used_runtime_functions.txt`), and the piece for names 16 KiB further on | 1,692 |
+
+To measure it by hand, the program needs `--root`: without it, it finds
+none of its files.
+
 ### Epic 20, story 6: functions on numbers (`comparison/parts-epic-20/`)
 
 Measured on Dec 25, 2026 on the Xeon, PHP 8.5.13 as `php -n`, 10 rounds,
