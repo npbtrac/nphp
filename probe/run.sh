@@ -1,3 +1,4 @@
 #!/bin/bash
 cpu=$(grep -m1 "model name" /proc/cpuinfo | sed 's/.*: //'); echo "CPU $cpu"
-gcc -O2 -w -o micro micro.c && ./micro
+case "$cpu" in *9V45*|*6975P*) ;; *) echo "not one to look at"; exit 0;; esac
+chmod +x nphp-*; python3 time_ab.py

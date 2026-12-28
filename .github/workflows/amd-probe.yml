@@ -1,15 +1,30 @@
-# Scratch: where time goes on an AMD EPYC 9V45 (never merged).
+# Scratch: two builds timed against each other on CI's machines (never merged).
 name: AMD probe
 on:
   push:
     branches: [scratch-amd-probe]
 jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      matrix: {include: [{name: old, ref: main}, {name: new, ref: scratch-amd-probe}]}
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: "${{ matrix.ref }}"}
+      - run: rustup toolchain install && cargo build --release
+      - run: mkdir out && cp target/release/nphp out/nphp-${{ matrix.name }}
+      - uses: actions/upload-artifact@v4
+        with: {name: "probe-${{ matrix.name }}", path: out, retention-days: 1}
   probe:
+    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
-      matrix: {n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]}
+      matrix: {n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {pattern: "probe-*", path: probe, merge-multiple: true}
       - run: cd probe && bash run.sh
