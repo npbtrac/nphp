@@ -366,16 +366,17 @@ impl ScannedValue<'_> {
     }
 }
 
+/// What takes a field's place, and its value if it isn't left out.
+type GiveField<'give> =
+    &'give mut dyn FnMut(usize, Option<ScannedValue<'_>>) -> Result<(), FunctionFailure<'static>>;
+
 /// Reads the fields of a format that was checked: `give_field` gets each
 /// one's place and value, `None` for one that is left out (`%*d`). Whether
 /// the string ended where the format wants more.
 fn scan_fields(
     text_reader: &mut ByteReader<'_>,
     format_reader: &mut ByteReader<'_>,
-    give_field: &mut dyn FnMut(
-        usize,
-        Option<ScannedValue<'_>>,
-    ) -> Result<(), FunctionFailure<'static>>,
+    give_field: GiveField<'_>,
 ) -> Result<bool, FunctionFailure<'static>> {
     let mut place_index = 0;
     while !format_reader.is_ended() {

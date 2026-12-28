@@ -55,8 +55,8 @@ use crate::own_arguments::OwnCall;
 use crate::path_store::PathStore;
 use crate::php_messages::{
     E_DEPRECATED, E_ERROR, E_NOTICE, E_USER_ERROR, E_WARNING, FrameItem, NoticeList, ReportHead,
-    SILENCE_MASK, ShowRule, THROWN_LEVEL, ThrownClass, UNHANDLED_LEVELS, ValueNotice,
-    write_call_frame, write_error_stream, write_fatal_report, write_log_message,
+    SILENCE_MASK, ShowRule, THROWN_LEVEL, TRACE_TEXT_LENGTH, ThrownClass, UNHANDLED_LEVELS,
+    ValueNotice, write_call_frame, write_error_stream, write_fatal_report, write_log_message,
     write_message_line, write_named_frame, write_trace_value, write_unmatched_message,
 };
 use crate::php_settings::{
@@ -27252,7 +27252,16 @@ fn give_text_value<'value>(
                         argument_index,
                         (value_view, &mut value_buffer),
                     );
-                    create_view_value(shown_view.unwrap_or(value_view))
+                    match shown_view.unwrap_or(value_view) {
+                        // No more than tells that it is cut: there may be no
+                        // memory for another copy.
+                        ValueView::TextBytes(text_bytes) => {
+                            create_view_value(ValueView::TextBytes(
+                                &text_bytes[..text_bytes.len().min(TRACE_TEXT_LENGTH + 1)],
+                            ))
+                        }
+                        shown_view => create_view_value(shown_view),
+                    }
                 })
                 .collect();
             Err(fail_function_call(

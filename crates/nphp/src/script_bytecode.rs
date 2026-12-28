@@ -2168,6 +2168,20 @@ enum FormatPart {
     WholeValue,
 }
 
+/// Whether PHP makes a string with variables in it of a call of `sprintf`
+/// with this format: it then reads a variable only once all the values
+/// are worked out.
+pub fn is_joined_format(function_number: i64, format_bytes: &[u8], argument_count: usize) -> bool {
+    function_number == FORMAT_TEXT_FUNCTION
+        && argument_count > 1
+        && split_plain_format(format_bytes).is_some_and(|format_parts| {
+            let value_parts = format_parts
+                .iter()
+                .filter(|format_part| !matches!(format_part, FormatPart::PlainText(_)));
+            value_parts.count() == argument_count - 1
+        })
+}
+
 /// The parts of a format that has only `%s`, `%d` and `%%`; `None` for any
 /// other.
 fn split_plain_format(format_bytes: &[u8]) -> Option<Vec<FormatPart>> {
@@ -9557,25 +9571,39 @@ impl BlockCompiler {
         reads_late: bool,
     ) -> CallOperands {
         let mut call_operands = self.start_call_operands();
+        let mut late_items = Vec::new();
         for (argument_index, argument_value) in argument_items.iter().enumerate() {
-            let are_rest_plain = reads_late
-                || argument_items[argument_index + 1..]
-                    .iter()
-                    .all(|later_value| {
-                        matches!(
-                            later_value,
-                            ScriptExpression::VariableRead { .. }
-                                | ScriptExpression::ConstantValue(_)
-                        )
-                    });
-            let argument_compiled = self.compile_value(argument_value);
+            let are_rest_simple = argument_items[argument_index + 1..]
+                .iter()
+                .all(|later_value| {
+                    matches!(
+                        later_value,
+                        ScriptExpression::VariableRead { .. } | ScriptExpression::ConstantValue(_)
+                    )
+                });
+            let is_changeable = argument_items[argument_index + 1..]
+                .iter()
+                .any(has_own_steps);
+            let late_compiled = if reads_late && is_changeable {
+                self.compile_late(argument_value, false)
+            } else {
+                None
+            };
+            let argument_compiled = match late_compiled {
+                Some(late_compiled) => {
+                    late_items.push(Some(late_compiled));
+                    late_compiled
+                }
+                None => self.compile_value(argument_value),
+            };
             self.add_call_operand(
                 &mut call_operands,
                 argument_compiled,
-                are_rest_plain,
+                reads_late || are_rest_simple,
                 line_number,
             );
         }
+        self.settle_late_reads(&late_items);
         call_operands
     }
 
@@ -9639,10 +9667,16 @@ impl BlockCompiler {
         line_number: u32,
         target_slot: u32,
     ) {
+        let is_joined = match argument_items.first() {
+            Some(ScriptExpression::ConstantValue(ScriptConstant::TextBytes(format_bytes))) => {
+                is_joined_format(function_number, format_bytes, argument_items.len())
+            }
+            _ => false,
+        };
         let mut call_operands = self.compile_call_operands(
             argument_items,
             line_number,
-            reads_values_late(function_number),
+            is_joined || reads_values_late(function_number),
         );
         let (mut call_instruction, call_place) =
             self.create_placed_call(&mut call_operands, function_number, line_number);
@@ -9693,13 +9727,28 @@ impl BlockCompiler {
         {
             return None;
         }
+        // Any other value written there is changed when the script runs.
+        let has_other_constant = format_parts.iter().filter(is_value).zip(value_items).any(
+            |(format_part, part_operand)| {
+                part_operand
+                    .find_operand()
+                    .and_then(|value_operand| self.find_constant(value_operand))
+                    .is_some_and(|written_value| match written_value {
+                        ScriptConstant::IntegerNumber(_) => false,
+                        ScriptConstant::TextBytes(_) => {
+                            matches!(format_part, FormatPart::WholeValue)
+                        }
+                        _ => true,
+                    })
+            },
+        );
         // The warning of a variable with no value has its own order.
         let has_unset_value = value_items.iter().any(|part_operand| {
             part_operand.find_slot().is_some_and(|slot_index| {
                 slot_index < self.variable_count && !self.surely_set_slots.contains(&slot_index)
             })
         });
-        if has_unset_value {
+        if has_unset_value || has_other_constant {
             return None;
         }
         let mut value_operands = value_items

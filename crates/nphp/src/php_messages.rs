@@ -646,7 +646,7 @@ impl Write for TextBuffer {
 
 /// How many bytes of a string a stack trace shows (PHP's
 /// `zend.exception_string_param_max_len`).
-const TRACE_TEXT_LENGTH: usize = 15;
+pub const TRACE_TEXT_LENGTH: usize = 15;
 
 /// A value as a stack trace shows it among a call's arguments: a string
 /// in quotes, its first 15 bytes with the ones that are not printable

@@ -525,7 +525,11 @@ fn write_float(
         return text_maker.push_bytes(named_bytes);
     }
     let mut float_text = FloatText::create_text();
-    let is_negative = float_value.is_sign_negative();
+    // Only the letters for the fewest digits show the sign of -0.0.
+    let is_negative = match format_letter {
+        b'e' | b'E' | b'f' | b'F' => float_value < 0.0,
+        _ => float_value.is_sign_negative(),
+    };
     let size_value = float_value.abs();
     match format_letter {
         b'f' | b'F' => float_text.write_fixed(size_value, precision as usize),
@@ -876,7 +880,7 @@ pub(crate) fn format_number<'value>(
     }
     let first_count = (digit_bytes.len() - 1) % 3 + 1;
     text_maker.push_bytes(&digit_bytes[..first_count]);
-    for digit_group in digit_bytes[first_count..].chunks_exact(3) {
+    for digit_group in digit_bytes[first_count..].as_chunks::<3>().0 {
         text_maker.push_bytes(group_bytes);
         text_maker.push_bytes(digit_group);
     }

@@ -22,7 +22,7 @@ use super::{
 use crate::direct_lexer::{DirectKind, DirectToken, DirectTokens, read_direct_tokens};
 use crate::extension_registry::{find_constant, find_function_name};
 use crate::scope_names::ScopeNames;
-use crate::script_bytecode::takes_placed_count;
+use crate::script_bytecode::{is_joined_format, takes_placed_count};
 use crate::script_program::{
     AssignTarget, CombineOperator, LogicOperator, PlainFinder, ScriptConstant, ScriptFile,
     ScriptFunction, ScriptProgram, UnsetScope,
@@ -33,9 +33,9 @@ use crate::script_reader::{
 use crate::source_words::{MarkKind, WordKind, mark, word};
 use crate::type_functions::{find_type_cast, find_type_names};
 use crate::value_rules::{
-    ArithmeticOperator, CastKind, ComparisonOperator, FindKind, GREATEST_PAIR_FUNCTION,
-    LEAST_PAIR_FUNCTION, OWN_FUNCTION_ITEMS, OffsetReadKind, StepDirection, ValueView,
-    WRITE_HEX_FUNCTION, find_named_number, find_number_constant, find_own_number,
+    ArithmeticOperator, CastKind, ComparisonOperator, FORMAT_TEXT_FUNCTION, FindKind,
+    GREATEST_PAIR_FUNCTION, LEAST_PAIR_FUNCTION, OWN_FUNCTION_ITEMS, OffsetReadKind, StepDirection,
+    ValueView, WRITE_HEX_FUNCTION, find_named_number, find_number_constant, find_own_number,
     is_number_function, reads_values_late,
 };
 use alloc::boxed::Box;
@@ -2624,6 +2624,7 @@ impl DirectReader<'_, '_> {
         line_number: u32,
     ) -> Option<PendingValue> {
         let mut call_operands = self.block_compiler.start_call_operands();
+        let mut reads_late = reads_values_late(function_number);
         for argument_index in 0..argument_count {
             // An argument given by its name.
             if self.peek_token().token_kind == DirectKind::NameWord
@@ -2634,8 +2635,16 @@ impl DirectReader<'_, '_> {
             let argument_value = self.read_expression(None)?;
             let argument_compiled = self.finish_value(argument_value)?;
             // What comes after a variable may change it.
-            let stays_variable =
-                argument_index + 1 == argument_count || reads_values_late(function_number);
+            let stays_variable = argument_index + 1 == argument_count || reads_late;
+            if argument_index == 0
+                && function_number == FORMAT_TEXT_FUNCTION
+                && let Some(ScriptConstant::TextBytes(format_bytes)) = self
+                    .block_compiler
+                    .find_constant(argument_compiled.value_operand)
+            {
+                reads_late =
+                    is_joined_format(function_number, &format_bytes, argument_count as usize);
+            }
             self.block_compiler.add_call_operand(
                 &mut call_operands,
                 argument_compiled,
