@@ -3126,6 +3126,149 @@ the lists each place keeps are about 130 bytes. All stay far below the
 20% goal. Compiled programs hold less than before, but for
 `global-keys.php` (448 KiB against 424).
 
+#### `script-epic-18.php` on AMD's Zen 5: room under its limits
+
+CI's machines have different processors. On one of them, the AMD EPYC
+9V45 (Zen 5), `script-epic-18.php` was at its limits: interpreted it took
+48.0 to 51.9% of PHP's time (limit 50%), compiled 23.4 to 25.1% (25%), so
+a pull request could fail there with no change to arrays. PHP is faster on
+that processor (1,430 ms, 1,642 on the Xeon), and nphp is not.
+
+CI's own test (`php_comparison_test`, in the comparison image) on three of
+those machines, 4 runs of each on each machine, in turn; the average of
+the 12 and the lowest and highest share:
+
+| Script | PHP | `main`, interpreted | now | `main`, compiled | now |
+|---|---|---|---|---|---|
+| `script-epic-18.php` | 1,446 ms | 710 ms, 49.1% (48.1 to **50.3%**) | 640 ms, 44.3% (43.0 to 45.2%) | 347 ms, 24.0% (23.4 to 25.0%) | 332 ms, 23.0% (22.3 to 23.9%) |
+| `script-epic-17.php` | 4,700 ms | 551 ms, 11.7% | 529 ms, 11.3% | 227 ms, 4.8% | 214 ms, 4.6% |
+| `script-epic-20.php` | 830 ms | 329 ms, 39.4% | 306 ms, 37.0% | 160 ms, 19.2% | 154 ms, 18.7% |
+
+An hour before, on three machines too, the build before the last step below
+gave the same: `script-epic-18.php` interpreted from 49.7% (up to 51.9%) to
+44.2% (up to 44.9%), compiled from 24.1% (up to 25.1%) to 23.0% (up to
+23.4%).
+
+**What is slow there.** The loop of this script is long: a turn runs 2,300
+instructions of a compiled program's own and as many of the runtime's, and
+the processor keeps fewer decoded than that. The compiled program was
+moved in memory by steps, and timed at each place:
+
+- moved by whole pages of 4 KiB, it took as long as before (315 to 323 ms);
+- moved by lines of 64 bytes within a page, from 300 to 355 ms, and the
+  same place took as long on each machine of that kind.
+
+So the time depends on bits 6 to 11 of the code's addresses, by which that
+processor's cache of decoded instructions picks a place. A model of that
+cache explains only a third to a half of the differences, so it is not the
+whole cause. The machines give no counters to look further. One place says
+little: the changes below were judged by the average of 12 to 32 places.
+The interpreter too depends on the build: `main` built in CI's image took
+5% longer than the same code built on the runner; this one takes as long
+in both.
+
+**What was done:**
+
+- **Interpreter mode's loop of numbers** has no index of steps: a step
+  holds its slots as the processor addresses them and its jumps as the
+  bytes from itself, and the list ends with a step that leaves the loop,
+  so nothing is checked between two steps.
+- **The runtime of compiled programs is built with a profile of itself**,
+  as nphp is, with the parts of a function no measured run took put apart,
+  and what one script's loop runs stands together
+  (`hot_runtime_functions.txt`).
+- **A call of the runtime is one instruction**, not three: each block of
+  the script starts with an aligned stack. Small constants take one byte.
+- **What the profile had made slower was put right**: the comparison of a
+  constant's name is again in the routine that looks for it (compiled
+  `defined-constants` had gone from 52 to 58 ms, and is at 52), and what
+  only a part's loop runs of the piece for types is on the list too
+  (`converted-values` had gone from 35 to 39 ms, and is at 35).
+
+**What was tried and left out:**
+
+- one routine for what the script's code has many times (a key looked for,
+  `rand()`), called where it was written out: 2% less time on the EPYC, 3%
+  more on Intel's processors;
+- the interpreter's functions with their seldom used parts put apart too:
+  no faster on the EPYC (`script-epic-12.php` 9% slower), and 650 KiB more
+  memory for every script.
+
+**On the Xeon** (the cloud machine of the sections above), `main` and this
+branch in turn, 3 rounds, then PHP and this branch, 5 rounds; the middle
+runs. Memory is that of a fresh copy of the program:
+
+| Script | PHP | `main`, interpreted | now | `main`, compiled | now |
+|---|---|---|---|---|---|
+| `script-epic-12.php` | 922 ms | 303 ms, 2,176 KiB | 241 ms (26.1%), 2,268 KiB | 91 ms, 236 KiB | 92 ms (9.9%), 228 KiB |
+| `script-epic-13.php` | 2,587 ms | 627 ms, 2,816 KiB | 596 ms (23.0%), 2,908 KiB | 348 ms, 364 KiB | 334 ms (12.9%), 376 KiB |
+| `script-epic-14.php` | 1,368 ms | 358 ms, 2,952 KiB | 324 ms (23.8%), 2,980 KiB | 138 ms, 296 KiB | 128 ms (9.3%), 316 KiB |
+| `script-epic-15.php` | 3,160 ms | 785 ms, 3,104 KiB | 788 ms (24.8%), 3,192 KiB | 752 ms, 1,188 KiB | 733 ms (23.2%), 1,212 KiB |
+| `script-epic-16.php` | 3,286 ms | 1,106 ms, 2,868 KiB | 1,087 ms (33.1%), 3,016 KiB | 632 ms, 528 KiB | 505 ms (15.4%), 612 KiB |
+| `script-epic-17.php` | 1,987 ms | 687 ms, 3,228 KiB | 608 ms (30.6%), 3,256 KiB | 279 ms, 616 KiB | 265 ms (13.3%), 608 KiB |
+| `script-epic-18.php` | 1,642 ms | 641 ms, 3,344 KiB | 605 ms (36.8%), 3,436 KiB | 337 ms, 584 KiB | 332 ms (20.0%), 580 KiB |
+| `script-epic-19.php` | 888 ms | 280 ms, 3,424 KiB | 261 ms (29.3%), 3,452 KiB | 120 ms, 552 KiB | 117 ms (13.2%), 568 KiB |
+| `script-epic-20.php` | 1,004 ms | 380 ms, 2,796 KiB | 346 ms (34.4%), 2,824 KiB | 185 ms, 392 KiB | 177 ms (17.6%), 488 KiB |
+| `script-epic-21.php` | 5,266 ms | 1,348 ms, 3,120 KiB | 1,339 ms (25.4%), 3,148 KiB | 924 ms, 772 KiB | 870 ms (16.5%), 660 KiB |
+| `script-epic-34.php` | 1,119 ms | 486 ms, 2,724 KiB | 481 ms (42.9%), 2,744 KiB | 224 ms, 380 KiB | 214 ms (19.1%), 360 KiB |
+| `script-overall.php` | 3,525 ms | 1,673 ms, 3,780 KiB | 1,638 ms (45.1%), 3,804 KiB | 801 ms, 972 KiB | 739 ms (21.0%), 1,084 KiB |
+
+Interpreter mode holds 20 to 150 KiB more here: nphp's own code is 28 KiB
+larger, and other pages of it are used. In CI, where all of the program's
+file counts, that is 20 to 28 KiB more for each script. Compiled programs
+hold 48 KiB less to 4 KiB more there; here some of them hold up to 112 KiB
+more, as other pages of their runtime are used.
+
+The parts that gained the most:
+
+| Part | PHP | `main` | now |
+|---|---|---|---|
+| `whole-operators.php`, interpreted | 78 ms | 36 ms | 26 ms (33.2%) |
+| `plus-sums.php`, interpreted | 299 ms | 69 ms | 50 ms (16.6%) |
+| `script-messages.php`, compiled | 724 ms | 132 ms | 100 ms (13.8%) |
+| `value-choices.php`, interpreted | 134 ms | 60 ms | 47 ms (35.0%) |
+| `copied-parameters.php`, interpreted | 50 ms | 19 ms | 15 ms (29.9%) |
+| `call-names.php`, interpreted | 156 ms | 29 ms | 23 ms (14.8%) |
+| `chosen-functions.php`, interpreted | 103 ms | 45 ms | 36 ms (35.1%) |
+| `whole-calls.php`, interpreted | 116 ms | 25 ms | 20 ms (17.4%) |
+| `for-loops.php`, interpreted | 293 ms | 163 ms | 131 ms (44.7%) |
+| `static-variables.php`, interpreted | 107 ms | 21 ms | 17 ms (15.6%) |
+| `colon-forms.php`, interpreted | 109 ms | 54 ms | 44 ms (40.8%) |
+| `global-variables.php`, interpreted | 156 ms | 27 ms | 22 ms (14.0%) |
+| `number-forms.php`, interpreted | 150 ms | 54 ms | 44 ms (29.7%) |
+| `item-counts.php`, interpreted | 90 ms | 39 ms | 32 ms (35.5%) |
+| `error-reporting.php`, compiled | 413 ms | 79 ms | 65 ms (15.7%) |
+| `inner-returns.php`, interpreted | 133 ms | 70 ms | 58 ms (43.5%) |
+| `float-numbers.php`, interpreted | 126 ms | 47 ms | 39 ms (31.0%) |
+| `whole-division.php`, interpreted | 82 ms | 31 ms | 26 ms (32.3%) |
+| `setting-calls.php`, compiled | 749 ms | 165 ms | 139 ms (18.6%) |
+| `switch-match.php`, interpreted | 109 ms | 51 ms | 43 ms (39.4%) |
+| `typed-returns.php`, interpreted | 113 ms | 49 ms | 42 ms (37.5%) |
+| `loop-jumps.php`, interpreted | 156 ms | 92 ms | 79 ms (50.5%) |
+| `typed-returns.php`, interpreted | 176 ms | 44 ms | 38 ms (21.4%) |
+| `key-checks.php`, interpreted | 139 ms | 59 ms | 51 ms (36.7%) |
+| `assign-forms.php`, interpreted | 194 ms | 75 ms | 65 ms (33.8%) |
+| `echo-values.php`, compiled | 637 ms | 30 ms | 26 ms (4.2%) |
+| `while-loops.php`, interpreted | 110 ms | 47 ms | 41 ms (37.2%) |
+| `value-comparisons.php`, compiled | 234 ms | 50 ms | 44 ms (18.9%) |
+| `converted-values.php`, interpreted | 165 ms | 67 ms | 59 ms (35.7%) |
+| `handler-swaps.php`, compiled | 306 ms | 54 ms | 48 ms (15.8%) |
+| `variables-by-name.php`, compiled | 111 ms | 36 ms | 32 ms (28.8%) |
+| `named-arguments.php`, interpreted | 172 ms | 38 ms | 34 ms (19.7%) |
+| `own-warnings.php`, compiled | 413 ms | 57 ms | 51 ms (12.3%) |
+
+Of the parts that missed a goal `for-loops`, `inner-returns` and
+`colon-forms` now meet theirs. These still miss: interpreted
+`defined-constants` (56.3%), `function-checks` (54.6%) and `loop-jumps`
+(50.5%); compiled `defined-constants` (28.7%), `function-checks` (28.9%),
+`variables-by-name` (28.8%) and `calls-by-name` (25.9%). Compiled
+`nested-arrays` is at its limit: 24.8% in 21 runs, 24.2% on `main`.
+
+Slower than on `main`: compiled `nested-arrays` (43 to 44 ms),
+`numeric-strings` (20 to 22), `function-checks` (37 to 38) and
+`switch-match` (15 to 16); interpreted `setting-calls` (252 to 257),
+`own-warnings` (162 to 166) and `shared-values` (34 to 35).
+
 #### Epic 19, stories 1 and 6, with story 3 of epic 18
 
 Story 6 with main merged into it once story 3 of epic 18 (#233) was
@@ -3773,6 +3916,11 @@ before `ctype` and 2,384 with it before this.
 Ordered by how far each part is from its goal, or by how much it would
 bring to every script.
 
+0. **`script-epic-18.php` compiled on AMD's Zen 5.** It takes 23.0% of PHP's
+   time there (up to 23.9%, the limit is 25%), in CI on the EPYC 9V45. What
+   is left is the length of the loop's code. Half of a program's variables
+   are reached with 4-byte offsets, as each temporary value has a slot of
+   its own; giving a slot again would save about 3% of the bytes.
 0. **Arrays that epic 21's functions give and a script keeps.** All goals
    are met. The nearest are compiled and only keep their arrays in a
    variable: `range` (24.0%), arrays written in the script (23.7%) and

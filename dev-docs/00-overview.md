@@ -1704,7 +1704,9 @@ epic 15, story 8; the times are of epic 13's script, Script 3 then):
   nphp is, and the parts of a function no measured run took stand apart
   from it. The functions that one script's loop runs stand side by side
   (`crates/nphp/hot_runtime_functions.txt`), so that they spread evenly
-  over the places the processor's caches have for code.
+  over the places the processor's caches have for code. That list also
+  names what only a part's loop runs of the piece for types: of a listed
+  function the compiler shares no instructions with another.
   `crates/nphp/write_runtime_profile.py` writes both files again after a
   change to the runtime a measured loop spends its time in;
 - in compiled code, the stack is aligned at the start of each block of
