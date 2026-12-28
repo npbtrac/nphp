@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Writes crates/nphp/runtime_profile.profdata: how often each branch of the
-runtime of compiled programs is taken while the comparison scripts run.
+runtime of compiled programs is taken while the comparison scripts run; and
+hot_runtime_functions.txt: the functions the loops of the whole scripts run.
 
-Every build reads it (build.rs) to lay the paths taken most out together;
-the runtime's code does the same with or without it. Run this script after
+Every build reads them (build.rs) to lay the paths taken most out together;
+the runtime's code does the same with or without them. Run this script after
 a change to the runtime a measured loop spends its time in, and commit the
-file: a function changed since is built with no profile.
+files: a function changed since is built with no profile.
 
 The runtime has no memory of its own for the counts. So a build made with
 NPHP_COUNTS_RUNTIME=1 leaves the place for them empty, and this script
@@ -36,6 +37,10 @@ PIECE_NAMES = [
     "arrays_runtime",
     "types_runtime",
 ]
+# How often a script whose loop runs a function has run it, at least: the
+# loops have 1,000,000 turns.
+LEAST_HOT_COUNT = 400_000
+MIXED_SCRIPT = "script-overall.php"
 COUNTS_ADDRESS = 0x6000_0000
 COUNTS_SIZE = 0x100_0000 * len(PIECE_NAMES)
 # One record of __llvm_prf_data, as LLVM 23 writes it: the name's hash, the
@@ -151,9 +156,13 @@ def read_function_names(name_bytes):
 
 
 def write_run_profile(count_bytes, piece_items, profile_path):
-    """Writes one run's counts as a profile in LLVM's text form."""
+    """Writes one run's counts as a profile in LLVM's text form, and gives
+    the symbols of the functions its loop ran, for each piece."""
     profile_lines = [":ir"]
+    hot_groups = []
     for record_bytes, records_address, names_by_hash in piece_items:
+        hot_names = []
+        hot_groups.append(hot_names)
         if len(record_bytes) % RECORD_SIZE != 0:
             raise SystemExit("this Rust's LLVM writes its records in another way")
         for record_offset in range(0, len(record_bytes), RECORD_SIZE):
@@ -165,17 +174,45 @@ def write_run_profile(count_bytes, piece_items, profile_path):
             ) & 0xFFFF_FFFF_FFFF_FFFF
             branch_counts = struct.unpack_from(f"<{count_total}Q", count_bytes, counts_offset)
             if any(branch_counts):
+                function_name = names_by_hash[name_hash]
+                if max(branch_counts) >= LEAST_HOT_COUNT:
+                    # One that is not exported has its file's name before.
+                    hot_names.append(function_name.rpartition(";")[2])
                 profile_lines += [
-                    names_by_hash[name_hash],
+                    function_name,
                     str(function_hash),
                     str(count_total),
                     *map(str, branch_counts),
                     "",
                 ]
     profile_path.write_text("\n".join(profile_lines) + "\n")
+    return hot_groups
 
 
-def write_profile(nphp_path, piece_folder, comparison_folder, output_path):
+def write_hot_list(script_groups, list_path):
+    """Writes the functions the scripts' loops ran, piece by piece and script
+    by script, each function once: first those of the script that runs the
+    most of the piece, whose loop has the least room in what the processor
+    keeps decoded; last those of MIXED_SCRIPT, which has some of all the
+    others."""
+    list_lines = [
+        "# The functions of the runtime's pieces that the loops of the whole scripts",
+        "# run, those of one script together: build.rs has the linker put them first in",
+        "# each piece, so that they are spread evenly over the places the processor has",
+        "# for decoded code. Written by write_runtime_profile.py.",
+    ]
+    for piece_index, piece_name in enumerate(PIECE_NAMES):
+        for script_name, hot_groups in sorted(
+            script_groups,
+            key=lambda group: (group[0] == MIXED_SCRIPT, -len(group[1][piece_index]), group[0]),
+        ):
+            new_names = sorted(set(hot_groups[piece_index]) - set(list_lines))
+            if new_names:
+                list_lines += [f"# {piece_name}: {script_name}", *new_names]
+    list_path.write_text("\n".join(list_lines) + "\n")
+
+
+def write_profile(nphp_path, piece_folder, comparison_folder, crate_folder):
     """Compiles and runs each script, and merges the counts of all runs."""
     compiler_root = subprocess.run(
         ["rustc", "--print", "sysroot"],
@@ -206,6 +243,7 @@ def write_profile(nphp_path, piece_folder, comparison_folder, output_path):
             *sorted(scripts_folder.glob("parts-epic-*/*.php")),
         ]
         profile_paths = []
+        script_groups = []
         for script_path in script_paths:
             program_path = script_path.with_suffix(".program")
             compile_result = subprocess.run(
@@ -221,11 +259,22 @@ def write_profile(nphp_path, piece_folder, comparison_folder, output_path):
             if not count_bytes:
                 raise SystemExit(f"{script_path}: no counts")
             profile_paths.append(output_folder / f"{len(profile_paths)}.proftext")
-            write_run_profile(count_bytes, piece_items, profile_paths[-1])
+            hot_groups = write_run_profile(count_bytes, piece_items, profile_paths[-1])
+            if script_path.parent == scripts_folder:
+                script_groups.append((script_path.name, hot_groups))
             print(script_path.relative_to(scripts_folder))
         subprocess.run(
-            [profile_tool, "merge", "--sparse", "-o", output_path, *profile_paths], check=True
+            [
+                profile_tool,
+                "merge",
+                "--sparse",
+                "-o",
+                crate_folder / "runtime_profile.profdata",
+                *profile_paths,
+            ],
+            check=True,
         )
+    write_hot_list(script_groups, crate_folder / "hot_runtime_functions.txt")
 
 
 def main():
@@ -247,7 +296,7 @@ def main():
         release_folder / "nphp",
         piece_folder,
         repository_folder / "comparison",
-        crate_folder / "runtime_profile.profdata",
+        crate_folder,
     )
 
 

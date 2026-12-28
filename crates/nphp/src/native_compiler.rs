@@ -1797,6 +1797,9 @@ enum StubKind {
         /// In code that runs once, which a routine of all such places does
         /// for it: a site of many files has hundreds of them.
         is_single: bool,
+        /// Only an array is let go of; else a string or an array, and the
+        /// jump here leaves the flags of the type's compare with a string's.
+        is_array: bool,
     },
 }
 
@@ -7409,6 +7412,7 @@ impl NativeCompiler<'_> {
                 kept_registers,
                 return_label: next_label,
                 is_single: false,
+                is_array: true,
             });
             let assembler = &mut self.code_assembler;
             assembler.emit_compare_byte(find_tag_field(self.slot_base, slot_index), ARRAY_TAG);
@@ -10577,6 +10581,7 @@ impl NativeCompiler<'_> {
             kept_registers,
             return_label: store_label,
             is_single,
+            is_array: false,
         });
         let assembler = &mut self.code_assembler;
         assembler.emit_compare_byte(find_tag_field(self.slot_base, slot_index), TEXT_TAG);
@@ -14045,6 +14050,7 @@ impl NativeCompiler<'_> {
                     kept_registers,
                     return_label,
                     is_single: true,
+                    is_array: _,
                 } if ![kept_registers.0, kept_registers.1].contains(&RDI_REGISTER) => {
                     let release_label = *release_label_map
                         .entry(kept_registers)
@@ -14058,6 +14064,7 @@ impl NativeCompiler<'_> {
                     kept_registers: (first_register, second_register),
                     return_label,
                     is_single: _,
+                    is_array,
                 } => {
                     // A string or an array that is never freed (one
                     // written in the script, a constant's) has no count
@@ -14074,24 +14081,29 @@ impl NativeCompiler<'_> {
                     };
                     debug_assert!(![first_register, second_register].contains(&text_register));
                     assembler.emit_load_memory(text_register, cell_field);
-                    assembler.emit_compare_byte(cell_field + CELL_TAG_OFFSET, TEXT_TAG);
-                    assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
-                    // A string something else holds too is counted once
-                    // less here: only the last holder calls, to free it.
-                    assembler.emit_bytes(&[0x48, 0x83, 0x38 | text_register, 0x01]); // cmp qword [text_register], 1
-                    assembler.emit_jump_if(EQUAL_CONDITION, counted_label);
-                    const _: () = assert!(STATIC_COUNT == u64::MAX);
-                    assembler.emit_bytes(&[0x48, 0x83, 0x38 | text_register, 0xFF]); // cmp qword [text_register], -1
-                    assembler.emit_jump_if(EQUAL_CONDITION, emptied_label);
-                    assembler.emit_bytes(&[0x48, 0xFF, 0x08 | text_register]); // dec qword [text_register]
+                    if is_array {
+                        emit_shared_check(assembler, text_register, emptied_label);
+                        assembler.emit_jump(counted_label);
+                    } else {
+                        assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
+                        // A string something else holds too is counted once
+                        // less here: only the last holder calls, to free it.
+                        assembler.emit_bytes(&[0x48, 0x83, 0x38 | text_register, 0x01]); // cmp qword [text_register], 1
+                        assembler.emit_jump_if(EQUAL_CONDITION, counted_label);
+                        const _: () = assert!(STATIC_COUNT == u64::MAX);
+                        assembler.emit_bytes(&[0x48, 0x83, 0x38 | text_register, 0xFF]); // cmp qword [text_register], -1
+                        assembler.emit_jump_if(EQUAL_CONDITION, emptied_label);
+                        assembler.emit_bytes(&[0x48, 0xFF, 0x08 | text_register]); // dec qword [text_register]
+                    }
                     assembler.place_label(emptied_label);
                     assembler.emit_store_tag(cell_field + CELL_TAG_OFFSET, UNSET_TAG);
                     assembler.emit_jump(return_label);
-                    assembler.place_label(other_label);
-                    assembler.emit_compare_byte(cell_field + CELL_TAG_OFFSET, ARRAY_TAG);
-                    assembler.emit_jump_if(ABOVE_CONDITION, counted_label);
-                    assembler.emit_bytes(&[0x83, 0x38 | text_register, 0xFF]); // cmp dword [text_register], -1
-                    assembler.emit_jump_if(EQUAL_CONDITION, emptied_label);
+                    if !is_array {
+                        assembler.place_label(other_label);
+                        assembler.emit_compare_byte(cell_field + CELL_TAG_OFFSET, ARRAY_TAG);
+                        assembler.emit_jump_if(ABOVE_CONDITION, counted_label);
+                        emit_shared_check(assembler, text_register, emptied_label);
+                    }
                     assembler.place_label(counted_label);
                     emit_cell_release(
                         assembler,
@@ -14109,6 +14121,17 @@ impl NativeCompiler<'_> {
             assembler.emit_return();
         }
     }
+}
+
+/// On to `emptied_label` for an array the program never frees, whose block
+/// is in a register: it has no count to lower.
+fn emit_shared_check(
+    assembler: &mut CodeAssembler,
+    array_register: RegisterCode,
+    emptied_label: CodeLabel,
+) {
+    assembler.emit_bytes(&[0x83, 0x38 | array_register, 0xFF]); // cmp dword [array_register], -1
+    assembler.emit_jump_if(EQUAL_CONDITION, emptied_label);
 }
 
 /// Lets go of the value in the cell at `cell_field`, or in the one rdi

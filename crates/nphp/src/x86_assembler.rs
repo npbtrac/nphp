@@ -98,10 +98,46 @@ pub struct CodeAssembler {
     /// The last `jmp` written in the code and in the cold code, if
     /// nothing came after it there: where it ends, and its label.
     last_jump_items: [Option<(usize, CodeLabel)>; 2],
+    /// The words the last instructions wrote, with the register each is in,
+    /// and where those instructions end in `code_bytes`: what reads one of
+    /// them next takes it from the register ([`Self::find_stored_register`]).
+    stored_items: Vec<(StoredPlace, RegisterCode)>,
+    stored_end: usize,
     /// In the code of a block of the script or of a function: how many
     /// bytes lower the stack is than where the block starts, where it is
     /// 8 bytes from being aligned to 16 ([`CodeAssembler::begin_body`]).
     body_depth: Option<i64>,
+}
+
+/// Where a word was stored: from a register, or a field's memory offset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StoredPlace {
+    BaseOffset(RegisterCode, u8),
+    FieldOffset(u32),
+}
+
+impl StoredPlace {
+    /// Whether two places are surely apart: from one register, a word or
+    /// more. Those reached in two ways may be the same.
+    fn is_apart(self, other_place: StoredPlace) -> bool {
+        match (self, other_place) {
+            (
+                StoredPlace::BaseOffset(base_register, base_offset),
+                StoredPlace::BaseOffset(other_register, other_offset),
+            ) => {
+                base_register == other_register
+                    && (base_offset as i8).abs_diff(other_offset as i8) >= 8
+            }
+            (
+                StoredPlace::FieldOffset(memory_offset),
+                StoredPlace::FieldOffset(other_memory_offset),
+            ) => {
+                (memory_offset ^ other_memory_offset) & FRAME_OFFSET_FLAG == 0
+                    && memory_offset.abs_diff(other_memory_offset) >= 8
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The processor keeps the code it has decoded by lines of this many
@@ -240,8 +276,10 @@ impl CodeAssembler {
         }
         self.last_jump_items[stream_index] = None;
         self.label_offsets[code_label.0] = Some(self.find_position());
-        // A jump to here skips the instruction before: it can't move.
+        // A jump to here skips the instruction before: it can't move, and
+        // what it stored may be in no register.
         self.joined_range = (0, 0);
+        self.stored_items.clear();
     }
 
     /// Places a label right after a call, where the call returns to:
@@ -266,6 +304,7 @@ impl CodeAssembler {
         std::mem::swap(&mut self.code_bytes, &mut self.cold_bytes);
         self.is_cold = true;
         self.joined_range = (0, 0);
+        self.stored_items.clear();
     }
 
     pub fn end_cold_code(&mut self) {
@@ -277,6 +316,7 @@ impl CodeAssembler {
         std::mem::swap(&mut self.code_bytes, &mut self.cold_bytes);
         self.is_cold = false;
         self.joined_range = (0, 0);
+        self.stored_items.clear();
     }
 
     /// The size of all the code, cold code included.
@@ -365,14 +405,68 @@ impl CodeAssembler {
         }
     }
 
-    /// `mov reg, [rbx + disp]`.
+    /// `mov reg, [rbx + disp]`; from the register that word was just
+    /// stored from, when it was.
     pub fn emit_load_memory(&mut self, register_code: RegisterCode, memory_offset: u32) {
-        self.emit_memory_operation(0x8B, register_code, memory_offset);
+        let stored_place = StoredPlace::FieldOffset(memory_offset);
+        if !self.take_stored_word(register_code, stored_place) {
+            self.emit_memory_operation(0x8B, register_code, memory_offset);
+        }
     }
 
     /// `mov [rbx + disp], reg`.
     pub fn emit_store_memory(&mut self, memory_offset: u32, register_code: RegisterCode) {
+        self.check_stored_end();
         self.emit_memory_operation(0x89, register_code, memory_offset);
+        let stored_place = StoredPlace::FieldOffset(memory_offset);
+        self.note_stored_word(stored_place, Some(register_code));
+    }
+
+    /// The register that has the word at a place, when the last
+    /// instructions stored it from there and none came after them.
+    fn find_stored_register(&self, stored_place: StoredPlace) -> Option<RegisterCode> {
+        if self.stored_end != self.code_bytes.len() {
+            return None;
+        }
+        self.stored_items
+            .iter()
+            .find(|&&(item_place, _)| item_place == stored_place)
+            .map(|&(_, stored_register)| stored_register)
+    }
+
+    /// `reg` = the word at a place when a register has it: no instruction
+    /// at all when it is that one.
+    fn take_stored_word(&mut self, register_code: RegisterCode, stored_place: StoredPlace) -> bool {
+        let Some(stored_register) = self.find_stored_register(stored_place) else {
+            return false;
+        };
+        if stored_register != register_code {
+            self.emit_register_operation(MOV_OPCODE, register_code, stored_register);
+        }
+        true
+    }
+
+    /// Before a store: forgets the words stored before an instruction that
+    /// was no store, which may have changed them or their registers.
+    fn check_stored_end(&mut self) {
+        if self.stored_end != self.code_bytes.len() {
+            self.stored_items.clear();
+        }
+    }
+
+    /// After a store of a register (`None`: of a constant): what else was
+    /// stored just before is still known if it is surely apart.
+    fn note_stored_word(
+        &mut self,
+        stored_place: StoredPlace,
+        stored_register: Option<RegisterCode>,
+    ) {
+        self.stored_items
+            .retain(|&(item_place, _)| item_place.is_apart(stored_place));
+        if let Some(stored_register) = stored_register {
+            self.stored_items.push((stored_place, stored_register));
+        }
+        self.stored_end = self.code_bytes.len();
     }
 
     /// `lea reg, [rbx + disp]`.
@@ -422,8 +516,10 @@ impl CodeAssembler {
 
     /// `mov qword [rbx + disp], simm32`.
     pub fn emit_store_constant(&mut self, memory_offset: u32, constant_value: i32) {
+        self.check_stored_end();
         self.emit_field_operation((&[], 0x48), &[0xC7], 0, memory_offset);
         self.emit_bytes(&constant_value.to_le_bytes());
+        self.note_stored_word(StoredPlace::FieldOffset(memory_offset), None);
     }
 
     /// `op reg, [rsp + disp]` with a 64-bit operand (`mov` 0x8B, 0x89,
@@ -482,6 +578,13 @@ impl CodeAssembler {
 
     /// `cmp byte [rbx + offset], value`.
     pub fn emit_compare_byte(&mut self, memory_offset: u32, byte_value: u8) {
+        // The registers whose low byte takes no byte more: rax to rbx.
+        if let Some(stored_register @ ..=RBX_REGISTER) =
+            self.find_stored_register(StoredPlace::FieldOffset(memory_offset))
+        {
+            self.emit_bytes(&[0x80, 0xF8 | stored_register, byte_value]); // cmp reg8, imm8
+            return;
+        }
         self.emit_field_operation((&[], 0), &[0x80], 7, memory_offset);
         self.emit_bytes(&[byte_value]);
     }
@@ -615,6 +718,13 @@ impl CodeAssembler {
         base_register: RegisterCode,
         base_offset: u8,
     ) {
+        let stored_place = StoredPlace::BaseOffset(base_register, base_offset);
+        // `mov reg, [base]` and `mov [base], reg`.
+        if operation_bytes == [0x48, 0x8B] && self.take_stored_word(register_code, stored_place) {
+            return;
+        }
+        let is_store = operation_bytes == [0x48, 0x89];
+        self.check_stored_end();
         self.emit_bytes(operation_bytes);
         let register_bits = (register_code << 3) | base_register;
         // rbp has no form without an offset.
@@ -623,10 +733,20 @@ impl CodeAssembler {
         } else {
             self.emit_bytes(&[0x40 | register_bits, base_offset]);
         }
+        if is_store {
+            self.note_stored_word(stored_place, Some(register_code));
+        }
     }
 
     /// `movzx reg32, byte [rbx + disp]`.
     pub fn emit_load_byte(&mut self, register_code: RegisterCode, memory_offset: u32) {
+        if let Some(stored_register @ ..=RBX_REGISTER) =
+            self.find_stored_register(StoredPlace::FieldOffset(memory_offset))
+        {
+            // movzx reg32, reg8
+            self.emit_bytes(&[0x0F, 0xB6, 0xC0 | (register_code << 3) | stored_register]);
+            return;
+        }
         self.emit_field_operation((&[], 0), &[0x0F, 0xB6], register_code, memory_offset);
     }
 
@@ -1512,6 +1632,88 @@ mod x86_assembler_tests {
             assert_eq!(is_moved, long_size < 4096 || short_size != 0);
             assert_eq!(code_bytes[jump_position + usize::from(is_moved)], 0x7C);
         }
+    }
+
+    /// What follows a store reads the word from its register, as long as
+    /// nothing but stores to other places came between, and no jump lands
+    /// there.
+    #[test]
+    fn reads_stored_words_from_registers() {
+        let write_code = |write_items: &dyn Fn(&mut CodeAssembler)| {
+            let mut code_assembler = CodeAssembler::default();
+            code_assembler.emit_store_memory(0x1000, RAX_REGISTER);
+            code_assembler.emit_store_memory(0x1008, RCX_REGISTER);
+            let stored_size = code_assembler.code_bytes.len();
+            write_items(&mut code_assembler);
+            code_assembler.code_bytes[stored_size..].to_vec()
+        };
+        let load_bytes = [0x48, 0x8B, 0x83, 0x00, 0x10, 0x00, 0x00];
+        // The same registers: nothing to do. Another: a copy.
+        assert_eq!(
+            write_code(&|code_assembler| {
+                code_assembler.emit_load_memory(RCX_REGISTER, 0x1008);
+                code_assembler.emit_load_memory(RAX_REGISTER, 0x1000);
+                code_assembler.emit_load_memory(RDX_REGISTER, 0x1000);
+            }),
+            [0x48, 0x89, 0xC2]
+        );
+        assert_eq!(
+            write_code(&|code_assembler| code_assembler.emit_compare_byte(0x1008, 6)),
+            [0x80, 0xF9, 0x06]
+        );
+        assert_eq!(
+            write_code(&|code_assembler| code_assembler.emit_load_byte(RDX_REGISTER, 0x1008)),
+            [0x0F, 0xB6, 0xD1]
+        );
+        // A constant beside them leaves both known, and one over a word, or
+        // over half of it, that one unknown.
+        for (constant_offset, is_known) in [(0x1010, true), (0x1000, false), (0xFFC, false)] {
+            let code_bytes = write_code(&|code_assembler| {
+                code_assembler.emit_store_constant(constant_offset, 0);
+                code_assembler.emit_load_memory(RAX_REGISTER, 0x1000);
+            });
+            assert_eq!(!code_bytes.ends_with(&load_bytes), is_known);
+        }
+        // A label, another instruction, a word reached in another way.
+        let write_label = |code_assembler: &mut CodeAssembler| {
+            let code_label = code_assembler.create_label();
+            code_assembler.place_label(code_label);
+        };
+        let load_register = |code_assembler: &mut CodeAssembler| {
+            code_assembler.emit_load_constant(RAX_REGISTER, 1);
+        };
+        let store_pointed = |code_assembler: &mut CodeAssembler| {
+            code_assembler.emit_base_operation(&[0x48, 0x89], RSI_REGISTER, RDX_REGISTER, 0);
+        };
+        let write_items: [&dyn Fn(&mut CodeAssembler); 3] =
+            [&write_label, &load_register, &store_pointed];
+        for write_item in write_items {
+            let code_bytes = write_code(&|code_assembler| {
+                write_item(code_assembler);
+                code_assembler.emit_load_memory(RAX_REGISTER, 0x1000);
+            });
+            assert!(code_bytes.ends_with(&load_bytes));
+        }
+        // Through a register, by its offsets.
+        let mut code_assembler = CodeAssembler::default();
+        for (stored_register, base_offset) in [(RAX_REGISTER, 0), (RCX_REGISTER, 8)] {
+            code_assembler.emit_base_operation(
+                &[0x48, 0x89],
+                stored_register,
+                RDX_REGISTER,
+                base_offset,
+            );
+        }
+        let stored_size = code_assembler.code_bytes.len();
+        for (loaded_register, base_offset) in [(RCX_REGISTER, 8), (RAX_REGISTER, 0)] {
+            code_assembler.emit_base_operation(
+                &[0x48, 0x8B],
+                loaded_register,
+                RDX_REGISTER,
+                base_offset,
+            );
+        }
+        assert_eq!(code_assembler.code_bytes.len(), stored_size);
     }
 
     /// Jumps near and far, forward and back, from the code and the cold
