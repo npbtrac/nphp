@@ -27,6 +27,8 @@ $shared_total = 0;
 $counted_calls = 0;
 $global_total = 0;
 $shared_check = 0;
+$north_total = 0;
+$south_total = 0;
 $changed_total = 0;
 $changed_check = 0;
 $shared_list = [];
@@ -45,6 +47,13 @@ set_error_handler('take_notice');
 $piece_items = ['', '42', '7', 'a1', '-', 'hello', 'World', 'xyz'];
 $kind_total = 0;
 $kind_check = 0;
+$closure_total = 0;
+$closure_check = 0;
+$outside_number = rand(1, 9);
+$add_outside = function ($some_number) use ($outside_number) {
+    return $some_number + $outside_number;
+};
+$scale_outside = fn($some_number) => $some_number * $outside_number;
 for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     // Epic 12: rand, +, ++, for, <, echo, text outside the tags.
     $first_number = rand(-1000000, -1) + rand(0, 1000000);
@@ -178,6 +187,10 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     add_into($shared_total, $given_number);
     $counted_calls = count_calls();
     add_global($given_number);
+    $side_name = rand(0, 1) ? 'north_total' : 'south_total';
+    add_named($side_name, $given_number);
+    $closure_total += $add_outside($given_number) + $scale_outside($given_number);
+    $closure_check += $given_number + $outside_number + $given_number * $outside_number;
     $shared_check += $given_number;
     $shared_list[] = $given_number;
     if ($turn_index % 100 == 99) {
@@ -236,6 +249,10 @@ function count_calls() {
     static $call_count = 0;
     return ++$call_count;
 }
+function add_named($total_name, $added_number) {
+    global $$total_name;
+    $$total_name += $added_number;
+}
 function add_global($added_number) {
     global $global_total;
     $global_total += $added_number;
@@ -277,6 +294,8 @@ echo $default_total, ' ', $default_check, "\n";
 echo $shared_total, ' ', $shared_check, "\n";
 echo $counted_calls, ' ', $turn_index, "\n";
 echo $global_total, ' ', $shared_check, "\n";
+echo $north_total + $south_total, ' ', $shared_check, "\n";
+echo $closure_total, ' ', $closure_check, "\n";
 echo $changed_total, ' ', $changed_check, "\n";
 echo $math_total, ' ', $math_check, "\n";
 echo $look_total, ' ', $look_check, "\n";

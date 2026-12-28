@@ -7,39 +7,44 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+#[cfg(not(nphp_runtime))]
+use crate::known_functions::KnownFunctions;
+#[cfg(not(nphp_runtime))]
+use crate::plain_loops::{FIRST_OWN_LABEL, LinkingFunctions, LoopMarker};
 use crate::program_walk::{
     TreePart, visit_expression_parts, visit_statement_parts, visit_target_parts,
 };
 use crate::script_error::{ErrorKind, ScriptError};
+#[cfg(not(nphp_runtime))]
+use crate::script_program::FunctionBody;
 use crate::script_program::{
-    AssignTarget, FunctionParameter, ScriptExpression, ScriptProgram, ScriptStatement,
+    AssignTarget, FunctionParameter, PlainFinder, ScriptExpression, ScriptProgram, ScriptStatement,
 };
 use crate::value_rules::FindKind;
 
-/// Gives the parameters `&$name` the variables of their calls. The code of
-/// `eval` can't have one yet, nor can a script beside it, so the program's
-/// runtime has only the refusal.
-pub fn share_arguments(script_program: &mut ScriptProgram) -> Result<(), ScriptError> {
-    let sharing_function = script_program
-        .function_items
-        .iter()
-        .filter_map(|script_function| script_function.function_body.as_ref())
-        .find(|function_body| function_body.has_references() || function_body.gives_reference);
-    let Some(sharing_function) = sharing_function else {
-        return refuse_new_elements(script_program);
-    };
-    if script_program.uses_eval || script_program.is_arriving_code {
-        return Err(ScriptError::create_error(
-            ErrorKind::NotSupported,
-            "a function with \"&\" beside eval, or a file whose name is worked out",
-            &script_program.file_items[sharing_function.file_index].file_name,
-            sharing_function.declared_line,
-        ));
-    }
-    #[cfg(not(nphp_runtime))]
-    {
-        crate::shared_arguments::share_call_arguments(script_program)?;
-        crate::shared_arguments::settle_call_results(script_program);
+/// Whether a call of the program may take or give a reference.
+pub fn may_share_values(script_program: &ScriptProgram) -> bool {
+    script_program.finds_outside_functions()
+        || script_program
+            .function_items
+            .iter()
+            .filter_map(|script_function| script_function.function_body.as_ref())
+            .any(|function_body| function_body.has_references() || function_body.gives_reference)
+}
+
+/// Gives the parameters `&$name` the variables of their calls.
+pub fn share_arguments(
+    script_program: &mut ScriptProgram,
+    #[cfg(not(nphp_runtime))] known_functions: Option<&KnownFunctions>,
+    plain_finder: PlainFinder<'_>,
+) -> Result<(), ScriptError> {
+    if may_share_values(script_program) {
+        crate::shared_arguments::share_call_arguments(
+            script_program,
+            #[cfg(not(nphp_runtime))]
+            known_functions,
+            plain_finder,
+        )?;
     }
     refuse_new_elements(script_program)
 }
@@ -113,6 +118,11 @@ pub fn settle_global_names(script_program: &mut ScriptProgram) {
     shared_scope
         .shared_slots
         .insert_items(linked_slots.map(|&global_slot| global_slot as usize));
+    if script_program.sharing_scopes.contains(&None) {
+        shared_scope
+            .shared_slots
+            .insert_items(0..script_program.variable_names.count_names());
+    }
     for script_file in &mut script_program.file_items {
         if script_file.frame_function.is_none() {
             visit_statement_parts(&mut script_file.statement_list, &mut |tree_part| {
@@ -134,6 +144,7 @@ pub fn settle_global_names(script_program: &mut ScriptProgram) {
                 &mut |name_value, slot| {
                     *name_value = ScriptExpression::SharedName {
                         variable_slot: slot,
+                        is_global: true,
                     };
                 },
             );
@@ -195,6 +206,30 @@ impl SharedSlotMap {
         Some(&mut self.scope_items[scope_index].1)
     }
 
+    /// Any of the scope's variables may be one. Code that arrives while the
+    /// script runs (`is_arriving_code`) looks for one in each use; a loop
+    /// of the script's is there twice (`plain_loops.rs`).
+    fn share_every(&mut self, scope_key: Option<u32>, name_count: usize, is_arriving_code: bool) {
+        let scope_index = match self.find_place(scope_key) {
+            Ok(scope_index) => scope_index,
+            Err(scope_index) => {
+                self.scope_items
+                    .insert(scope_index, (scope_key, SharedScope::default()));
+                scope_index
+            }
+        };
+        let shared_scope = &mut self.scope_items[scope_index].1;
+        let mut every_slot = VariableSet::default();
+        every_slot.insert_items(0..name_count);
+        let named_slots = core::mem::replace(&mut shared_scope.shared_slots, every_slot);
+        #[cfg(not(nphp_runtime))]
+        if !is_arriving_code {
+            shared_scope.sure_slots = Some(named_slots);
+        }
+        #[cfg(nphp_runtime)]
+        let _ = (named_slots, is_arriving_code);
+    }
+
     /// Each scope with its function.
     pub fn list_scopes(&mut self) -> &mut [(Option<u32>, SharedScope)] {
         &mut self.scope_items
@@ -252,6 +287,15 @@ pub struct SharedScope {
     call_items: Vec<SharingCall>,
     /// Those a `foreach` by reference goes over.
     walked_slots: VariableSet,
+    /// Whether the code links one to something other than a variable of the
+    /// scope, as `$list[0] = &$given;` and `static $given;` do, or gives one
+    /// to a function that is only known when the call runs: that one needs
+    /// a reference of its own.
+    links_others: bool,
+    /// Where any of the scope's variables may become a reference by its
+    /// name, those that others make one; `None` where that is all of them.
+    #[cfg(not(nphp_runtime))]
+    sure_slots: Option<VariableSet>,
 }
 
 /// A call of a function of the program that gives it variables by
@@ -267,6 +311,15 @@ impl SharedScope {
         self.shared_slots.contains(&variable_slot)
     }
 
+    /// Whether it is one by more than its name being worked out.
+    #[cfg(not(nphp_runtime))]
+    pub fn is_surely_shared(&self, variable_slot: usize) -> bool {
+        match &self.sure_slots {
+            Some(sure_slots) => sure_slots.contains(&variable_slot),
+            None => self.is_shared(variable_slot),
+        }
+    }
+
     /// Whether the variable is one, or may be once
     /// [`Self::settle_calls`] has settled the calls.
     pub fn may_share(&self, variable_slot: usize) -> bool {
@@ -277,6 +330,25 @@ impl SharedScope {
                 .any(|sharing_call| sharing_call.given_slots.contains(&variable_slot))
     }
 
+    /// Whether it gives variables to calls that may be copied.
+    pub fn gives_variables(&self) -> bool {
+        !self.call_items.is_empty()
+    }
+
+    /// Whether no variable but these is used with `&`, but for those that
+    /// may get a reference by their names, and none is given to a call that
+    /// is copied.
+    #[cfg(not(nphp_runtime))]
+    pub fn shares_only(&self, linked_slots: &[u32]) -> bool {
+        self.call_items.is_empty()
+            && self
+                .sure_slots
+                .as_ref()
+                .unwrap_or(&self.shared_slots)
+                .list_slots()
+                .all(|shared_slot| linked_slots.contains(&(shared_slot as u32)))
+    }
+
     /// Whether these parameters' variables are the only ones, and the
     /// scope gives none to a call, or only to calls that are copied
     /// (`copies_calls`, once [`Self::settle_calls`] has settled them).
@@ -285,7 +357,8 @@ impl SharedScope {
         parameter_items: &[FunctionParameter],
         copies_calls: bool,
     ) -> bool {
-        (copies_calls || self.call_items.is_empty())
+        !self.links_others
+            && (copies_calls || self.call_items.is_empty())
             && self.shared_slots.list_slots().all(|shared_slot| {
                 parameter_items
                     .get(shared_slot)
@@ -300,6 +373,8 @@ impl SharedScope {
     pub fn settle_calls(&mut self, is_copied: impl Fn(usize, usize) -> bool) -> bool {
         loop {
             let shared_slots = &mut self.shared_slots;
+            #[cfg(not(nphp_runtime))]
+            let sure_slots = &mut self.sure_slots;
             let call_count = self.call_items.len();
             self.call_items.retain(|sharing_call| {
                 let is_kept = is_copied(sharing_call.function_index, sharing_call.argument_count)
@@ -308,6 +383,10 @@ impl SharedScope {
                         .iter()
                         .any(|given_slot| shared_slots.contains(given_slot));
                 if !is_kept {
+                    #[cfg(not(nphp_runtime))]
+                    if let Some(sure_slots) = sure_slots {
+                        sure_slots.insert_items(sharing_call.given_slots.iter().copied());
+                    }
                     shared_slots.insert_items(sharing_call.given_slots.iter().copied());
                 }
                 is_kept
@@ -366,6 +445,9 @@ pub fn list_shared_variables(script_program: &mut ScriptProgram) -> SharedSlotMa
         function_items,
         unset_scope,
         linked_global_slots,
+        sharing_scopes,
+        variable_names,
+        is_arriving_code,
         ..
     } = script_program;
     let mut shared_slot_map = SharedSlotMap::create_empty();
@@ -404,6 +486,13 @@ pub fn list_shared_variables(script_program: &mut ScriptProgram) -> SharedSlotMa
                 .filter(|(_, function_parameter)| function_parameter.is_reference)
                 .map(|(parameter_slot, _)| parameter_slot),
         );
+        shared_scope.shared_slots.insert_items(
+            function_body
+                .captured_items
+                .iter()
+                .filter(|captured_variable| captured_variable.is_reference)
+                .map(|captured_variable| captured_variable.variable_slot),
+        );
         let is_first_file = function_body.file_index == 0;
         visit_statement_parts(&mut function_body.statement_list, &mut |tree_part| {
             collect_shared_slots(tree_part, is_first_file, &mut shared_scope);
@@ -434,6 +523,18 @@ pub fn list_shared_variables(script_program: &mut ScriptProgram) -> SharedSlotMa
                 }));
         }
     }
+    for &scope_key in &*sharing_scopes {
+        let scope_names = match scope_key {
+            None => Some(&*variable_names),
+            Some(function_index) => function_items[function_index as usize]
+                .function_body
+                .as_ref()
+                .map(|function_body| &function_body.variable_names),
+        };
+        if let Some(scope_names) = scope_names {
+            shared_slot_map.share_every(scope_key, scope_names.count_names(), *is_arriving_code);
+        }
+    }
     shared_slot_map
 }
 
@@ -446,6 +547,8 @@ fn merge_shared_scope(
         shared_slots,
         call_items,
         walked_slots,
+        links_others,
+        ..
     } = shared_scope;
     if shared_slots.is_empty() && call_items.is_empty() && walked_slots.is_empty() {
         return;
@@ -457,6 +560,7 @@ fn merge_shared_scope(
                 .shared_slots
                 .insert_items(shared_slots.list_slots());
             kept_scope.call_items.extend(call_items);
+            kept_scope.links_others |= links_others;
             kept_scope
                 .walked_slots
                 .insert_items(walked_slots.list_slots());
@@ -469,6 +573,9 @@ fn merge_shared_scope(
                     shared_slots,
                     call_items,
                     walked_slots,
+                    links_others,
+                    #[cfg(not(nphp_runtime))]
+                    sure_slots: None,
                 },
             ),
         ),
@@ -477,40 +584,90 @@ fn merge_shared_scope(
 
 /// Changes the uses of the variables of `shared_slot_map`.
 pub fn mark_shared_variables(script_program: &mut ScriptProgram, shared_slot_map: &SharedSlotMap) {
+    #[cfg(not(nphp_runtime))]
+    let linking_functions = (!script_program.sharing_scopes.is_empty())
+        .then(|| LinkingFunctions::read_program(script_program));
     let ScriptProgram {
         file_items,
         function_items,
         changes_named_items,
         ..
     } = script_program;
-    let mut change_uses = |scope_function: Option<usize>,
-                           statement_list: &mut [ScriptStatement]| {
-        let shared_scope =
-            shared_slot_map.find_scope(scope_function.map(|function_index| function_index as u32));
-        if let Some(shared_scope) = shared_scope
-            && !shared_scope.shared_slots.is_empty()
-        {
-            // What is read of one is let go of as soon as it is used, or
-            // an array would be copied when it is written.
-            *changes_named_items = true;
-            visit_statement_parts(statement_list, &mut |tree_part| {
-                change_variable_uses(tree_part, &|variable_slot| {
-                    shared_scope
-                        .shared_slots
-                        .contains(&variable_slot)
-                        .then_some(ScriptExpression::SharedName { variable_slot })
+    let mut change_uses =
+        |scope_function: Option<usize>,
+         statement_list: &mut [ScriptStatement],
+         #[cfg_attr(nphp_runtime, allow(unused_variables))] is_function_body: bool| {
+            let shared_scope = shared_slot_map
+                .find_scope(scope_function.map(|function_index| function_index as u32));
+            if let Some(shared_scope) = shared_scope
+                && !shared_scope.shared_slots.is_empty()
+            {
+                // What is read of one is let go of as soon as it is used, or
+                // an array would be copied when it is written.
+                *changes_named_items = true;
+                #[cfg(not(nphp_runtime))]
+                if shared_scope.sure_slots.is_some()
+                    && let Some(linking_functions) = &linking_functions
+                {
+                    let mut loop_marker = LoopMarker {
+                        shared_scope,
+                        linking_functions,
+                        is_script_scope: scope_function.is_none(),
+                        next_label: FIRST_OWN_LABEL,
+                    };
+                    loop_marker.mark_statements(statement_list, is_function_body);
+                    return;
+                }
+                visit_statement_parts(statement_list, &mut |tree_part| {
+                    change_variable_uses(tree_part, &|variable_slot| {
+                        shared_scope
+                            .shared_slots
+                            .contains(&variable_slot)
+                            .then_some(ScriptExpression::SharedName {
+                                variable_slot,
+                                is_global: false,
+                            })
+                    });
                 });
-            });
-        }
-    };
+            }
+        };
     for script_file in file_items {
-        change_uses(script_file.frame_function, &mut script_file.statement_list);
+        change_uses(
+            script_file.frame_function,
+            &mut script_file.statement_list,
+            false,
+        );
     }
     for (function_index, script_function) in function_items.iter_mut().enumerate() {
         if let Some(function_body) = &mut script_function.function_body {
-            change_uses(Some(function_index), &mut function_body.statement_list);
+            change_uses(
+                Some(function_index),
+                &mut function_body.statement_list,
+                true,
+            );
         }
     }
+}
+
+/// The function's body with the uses of its variables that have a
+/// reference changed, as [`mark_shared_variables`] does: for a copy of it.
+#[cfg(not(nphp_runtime))]
+pub(crate) fn mark_body_variables(
+    function_body: &FunctionBody,
+    shared_scope: &SharedScope,
+) -> FunctionBody {
+    let mut marked_body = function_body.clone();
+    visit_statement_parts(&mut marked_body.statement_list, &mut |tree_part| {
+        change_variable_uses(tree_part, &|variable_slot| {
+            shared_scope
+                .is_shared(variable_slot)
+                .then_some(ScriptExpression::SharedName {
+                    variable_slot,
+                    is_global: false,
+                })
+        });
+    });
+    marked_body
 }
 
 /// Adds the variables used with `&`. `copies_calls`: the code is of a file
@@ -550,6 +707,7 @@ fn collect_shared_slots(
                 && let AssignTarget::VariableSlot(variable_slot) = **inner_target
             {
                 shared_scope.shared_slots.insert(variable_slot);
+                shared_scope.links_others = true;
             }
         }
         TreePart::ValueExpression(script_expression) => {
@@ -557,15 +715,20 @@ fn collect_shared_slots(
             if let ScriptExpression::ShareVariable { variable_slot } = script_expression {
                 shared_scope.shared_slots.insert(*variable_slot);
             }
+            #[cfg(not(nphp_runtime))]
+            if let ScriptExpression::LinkPlainName { linked_slot, .. } = script_expression {
+                shared_scope.shared_slots.insert(*linked_slot);
+            }
             if let ScriptExpression::WalkVariable { variable_slot } = script_expression {
                 shared_scope.walked_slots.insert(*variable_slot);
             }
             if let ScriptExpression::ShareFound(found_argument) = script_expression
-                && !found_argument.is_user_call()
+                && !found_argument.is_user_call
                 && let ScriptExpression::VariableRead { variable_slot, .. } =
                     found_argument.argument_value
             {
                 shared_scope.shared_slots.insert(variable_slot);
+                shared_scope.links_others = true;
             }
             // `name(...$list)` makes its elements references.
             if let ScriptExpression::SpreadCall(spread_call) = script_expression
@@ -604,8 +767,11 @@ fn collect_shared_slots(
             } = script_expression
             {
                 for shared_target in [assign_target, source_target] {
-                    if let AssignTarget::VariableSlot(variable_slot) = shared_target {
-                        shared_scope.shared_slots.insert(*variable_slot);
+                    match shared_target {
+                        AssignTarget::VariableSlot(variable_slot) => {
+                            shared_scope.shared_slots.insert(*variable_slot);
+                        }
+                        _ => shared_scope.links_others = true,
                     }
                 }
             }

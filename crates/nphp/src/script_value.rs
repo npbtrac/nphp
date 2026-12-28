@@ -18,6 +18,7 @@ use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 
 use crate::array_blocks::ArrayValue;
+use crate::closure_blocks::ClosureValue;
 use crate::key_texts::{MOST_PACKED_KEY, join_key_word};
 use crate::native_layout::MAX_TEXT_TOTAL;
 use crate::reference_blocks::ReferenceValue;
@@ -46,6 +47,8 @@ pub enum ScriptValue {
     /// A value other variables or elements have too (`&`, epic 19): in a
     /// variable or an element only, never in a temporary value.
     SharedValue(ReferenceValue) = 7,
+    /// A closure (epic 19, story 5), shared as a string is.
+    ClosureItem(ClosureValue) = 8,
 }
 
 impl Clone for ScriptValue {
@@ -228,6 +231,7 @@ impl ScriptValue {
             ScriptValue::TextString(text_value) => core::mem::forget(text_value.clone()),
             ScriptValue::ArrayItems(array_value) => core::mem::forget(array_value.clone()),
             ScriptValue::SharedValue(shared_value) => core::mem::forget(shared_value.clone()),
+            ScriptValue::ClosureItem(closure_value) => core::mem::forget(closure_value.clone()),
             ScriptValue::NoValue
             | ScriptValue::NullValue
             | ScriptValue::BooleanValue(_)
@@ -313,7 +317,10 @@ impl ScriptValue {
     fn put_halves(&mut self, new_halves: ValueHalves) {
         let is_counted = matches!(
             self,
-            ScriptValue::TextString(_) | ScriptValue::ArrayItems(_) | ScriptValue::SharedValue(_)
+            ScriptValue::TextString(_)
+                | ScriptValue::ArrayItems(_)
+                | ScriptValue::SharedValue(_)
+                | ScriptValue::ClosureItem(_)
         );
         let old_halves = is_counted.then(|| self.read_halves());
         // Safety: the place is this value's, whose own bytes are let go of
@@ -360,6 +367,9 @@ impl ScriptValue {
             ScriptValue::TextString(text_value) => ValueView::TextBytes(text_value.find_bytes()),
             ScriptValue::ArrayItems(array_value) => ValueView::ArrayItems(array_value.find_view()),
             ScriptValue::SharedValue(shared_value) => shared_value.view_value(),
+            ScriptValue::ClosureItem(closure_value) => {
+                ValueView::ClosureItem(closure_value.find_view())
+            }
         }
     }
 
@@ -1926,8 +1936,10 @@ impl TextValue {
     }
 }
 
-/// In a compiled program the code that arrives while it runs is never
-/// beside `&` (it is refused), so none of its variables is a reference.
+/// In a compiled program, code that arrives while it runs may have
+/// references in its slots, whose values aren't of this type: the steps of
+/// variables that may be one look through them (`shared_steps.rs`, and
+/// those that find a variable by its name), and no other step meets one.
 #[cfg(nphp_runtime)]
 impl ScriptValue {
     #[inline(always)]
@@ -1940,11 +1952,32 @@ impl ScriptValue {
         self
     }
 
+    /// Gives the variable, or its reference, a value; `None` past a memory
+    /// limit.
+    #[inline(always)]
+    pub fn write_through(&mut self, new_value: ScriptValue) -> Option<()> {
+        if let ScriptValue::SharedValue(shared_value) = self {
+            shared_value.replace_value(crate::item_crossing::create_item(new_value)?);
+            return Some(());
+        }
+        self.write_over(new_value);
+        Some(())
+    }
+
+    /// The value as a copy of its scope has it: a reference only one place
+    /// uses is a value like any other. Past a memory limit it stays one.
     #[inline(always)]
     pub fn copy_item(&self) -> ScriptValue {
+        if let ScriptValue::SharedValue(shared_value) = self
+            && shared_value.is_last()
+            && let Some(held_value) = crate::item_crossing::read_item(shared_value.find_value())
+        {
+            return held_value;
+        }
         self.clone()
     }
 
+    /// The value as an array's element: never, in this program.
     #[inline(always)]
     pub fn find_item_mut(&mut self) -> Option<&mut crate::array_items::ItemValue> {
         None
@@ -1952,7 +1985,7 @@ impl ScriptValue {
 
     #[inline(always)]
     pub fn is_reference(&self) -> bool {
-        false
+        matches!(self, ScriptValue::SharedValue(_))
     }
 }
 

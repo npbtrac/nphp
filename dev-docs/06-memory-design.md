@@ -387,11 +387,17 @@ shared until written to.
 
 ## A closure (epic 19, story 5)
 
-An object whose class is `Closure`, of 48 bytes: the header, its class and
-number, the function (8), `$this` (8, or none) and the class it may see
-the inside of (8), then 16 bytes for each variable it takes. One taken by
-value is a copy of the value; one taken by `&` is a reference. PHP takes
-384 bytes for a closure.
+A block of its own (`closure_blocks.rs`), of 24 bytes: its uses (4), how
+many values it holds (4), its function's number (8), the program the
+function is of (4: the script, or code from `eval`) and whether it is a
+named function turned into a value; then 16 bytes for each variable it
+takes and each `static` one its function has. One taken by value is a copy
+of the value; one taken by `&`, and a `static` one, is a reference. PHP
+takes 384 bytes for a closure.
+
+Epic 22 makes it an object of the class `Closure`, with `$this` and the
+class it may see the inside of (16 more bytes): nothing can ask a closure
+for them before there are classes.
 
 ## Circles (epic 22, story 7)
 

@@ -24,6 +24,7 @@ pub fn create_item(script_value: ScriptValue) -> Option<ItemValue> {
         }
         ScriptValue::ArrayItems(array_value) => return Some(ItemValue::create_array(array_value)),
         ScriptValue::SharedValue(shared_value) => return Some(ItemValue::create_shared(shared_value)),
+        ScriptValue::ClosureItem(closure_value) => return Some(ItemValue::create_closure(closure_value)),
     };
     // Safety: a cell with no block.
     Some(unsafe {
@@ -73,6 +74,7 @@ pub fn read_item(item_value: &ItemValue) -> Option<ScriptValue> {
             Ok(array_value) => ScriptValue::ArrayItems(array_value),
             Err(_) => ScriptValue::NullValue,
         },
+        ValueView::ClosureItem(closure_view) => ScriptValue::ClosureItem(closure_view.share_closure()),
     })
 }
 

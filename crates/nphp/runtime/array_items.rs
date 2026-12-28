@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU16, AtomicU64};
 
 use crate::array_blocks::{ArrayKey, ArrayValue, ItemRun, ArrayView, LastMiss, hide_number};
 use crate::native_layout::{
-    ARRAY_TAG, FALSE_TAG, FLOAT_TAG, HASH_SEED_ADDRESS, INTEGER_TAG, MAX_TEXT_TOTAL, STATIC_COUNT, NULL_TAG,
+    ARRAY_TAG, CLOSURE_TAG, FALSE_TAG, FLOAT_TAG, HASH_SEED_ADDRESS, INTEGER_TAG, MAX_TEXT_TOTAL, NULL_TAG, STATIC_COUNT,
     KEPT_BLOCKS_ADDRESS, KEPT_KEYS_ADDRESS, KEPT_KEYS_SIZE, LAST_MISS_ADDRESS, LAST_MISS_SIZE, NUMBER_HINT_COUNT, NUMBER_HINTS_ADDRESS, RECENT_PLACE_COUNT,
     RECENT_PLACES_ADDRESS, REFERENCE_TAG, TEXT_TAG, UNSET_TAG, WALK_RECORD_ADDRESS,
 };
@@ -17,6 +17,7 @@ use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
     ValueCell, copy_cell, find_heap_state, read_tag, release_value, view_cell,
 };
+use crate::closure_blocks::ClosureValue;
 use crate::reference_blocks::ReferenceValue;
 use crate::value_rules::float_power::has_fused_path;
 use crate::value_rules::{NumberValue, ValueView, find_text_key};
@@ -242,6 +243,18 @@ impl ItemValue {
         (read_tag(&self.0) == INTEGER_TAG).then_some(self.0.cell_payload as i64)
     }
 
+    /// Puts another whole number over one; `false`, with nothing done, for
+    /// any other value.
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub fn replace_integer(&mut self, new_number: i64) -> bool {
+        let is_integer = read_tag(&self.0) == INTEGER_TAG;
+        if is_integer {
+            self.0.cell_payload = new_number as u64;
+        }
+        is_integer
+    }
+
     pub fn view_array(&self) -> Option<ArrayView<'_>> {
         match self.view_value() {
             ValueView::ArrayItems(array_view) => Some(array_view),
@@ -279,6 +292,14 @@ impl ItemValue {
         ItemValue(ValueCell {
             cell_payload: array_value.into_address(),
             cell_tag: u64::from(ARRAY_TAG),
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn create_closure(closure_value: ClosureValue) -> ItemValue {
+        ItemValue(ValueCell {
+            cell_payload: closure_value.into_address(),
+            cell_tag: u64::from(CLOSURE_TAG),
         })
     }
 

@@ -96,6 +96,9 @@ mod error_handlers;
 #[path = "../src/array_blocks.rs"]
 #[allow(dead_code)]
 mod array_blocks;
+#[path = "../src/closure_blocks.rs"]
+#[allow(dead_code)]
+mod closure_blocks;
 #[path = "../src/item_scans.rs"]
 #[allow(dead_code)]
 mod item_scans;
@@ -107,6 +110,8 @@ mod reference_blocks;
 mod walk_records;
 #[path = "../src/program_walk.rs"]
 mod program_walk;
+#[path = "../src/shared_arguments.rs"]
+mod shared_arguments;
 #[path = "../src/shared_variables.rs"]
 mod shared_variables;
 #[path = "../src/scope_rules.rs"]
@@ -149,6 +154,9 @@ mod source_files;
 #[path = "variable_names.rs"]
 #[allow(dead_code)]
 mod variable_names;
+#[path = "closure_calls.rs"]
+#[allow(dead_code)]
+mod closure_calls;
 #[path = "function_names.rs"]
 #[allow(dead_code)]
 mod function_names;

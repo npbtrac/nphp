@@ -396,6 +396,7 @@ fn create_argument(value_view: ValueView<'_>) -> ArgumentValue<'_> {
         ValueView::ArrayItems(array_view) => ArgumentValue::ArrayItems(unsafe {
             ArrayReader::from_address(array_view.find_address())
         }),
+        ValueView::ClosureItem(_) => ArgumentValue::ClosureItem,
     }
 }
 
@@ -509,6 +510,7 @@ fn take_given(returned_type: ValueType, given_value: GivenValue) -> RawValue {
                 ArgumentValue::FloatNumber(_) => ValueType::FLOAT_TYPE,
                 ArgumentValue::TextBytes(_) => ValueType::TEXT_TYPE,
                 ArgumentValue::ArrayItems(_) => ValueType::ARRAY_TYPE,
+                ArgumentValue::ClosureItem => ValueType::CLOSURE_TYPE,
             });
             create_raw(GivenValue::HeldValue(held_value))
         }
@@ -1093,6 +1095,8 @@ fn create_item(argument_value: ArgumentValue<'_>) -> Option<ItemValue> {
         }
         // Only an empty one is made here.
         ArgumentValue::ArrayItems(_) => ItemValue::create_array(ArrayValue::create_empty()),
+        // No default value is one.
+        ArgumentValue::ClosureItem => ItemValue::NULL_VALUE,
     })
 }
 

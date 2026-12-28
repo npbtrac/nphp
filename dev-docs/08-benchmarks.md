@@ -3408,6 +3408,258 @@ interpreted, `linked-variables.php` at 133.2% and 33.7%, and
   it, and the two bodies are copied one in the other
   (see [`global` and `static` variables](03-functions.md#global-and-static-variables)).
 
+#### Epic 19, story 5: closures, arrow functions and functions as values
+
+Measured on Dec 26, 2026, on the machine of story 3's table, 5 rounds
+each. The parts are new; nphp refused each of them before.
+
+| Part | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| closures with `use`, called in a loop (`closure-calls.php`) | 135.9 ms, 23,916 KiB | 49.8 ms (36.6%), 3,288 KiB (13.7%) | 21.8 ms (16.0%), 424 KiB (1.8%) |
+| arrow functions, also given to a function (`arrow-functions.php`) | 221.8 ms, 23,968 KiB | 71.5 ms (32.2%), 2,904 KiB (12.1%) | 28.8 ms (13.0%), 488 KiB (2.0%) |
+| `name(...)`, calls of elements, the pipe (`function-values.php`) | 250.3 ms, 24,008 KiB | 105.8 ms (42.3%), 3,240 KiB (13.5%) | 44.6 ms (17.8%), 480 KiB (2.0%) |
+| closures made in every turn (`made-closures.php`) | 318.8 ms, 23,996 KiB | 157.5 ms (49.4%), 3,184 KiB (13.3%) | 69.6 ms (21.8%), 496 KiB (2.1%) |
+| the epic's script, with this story's lines (`script-epic-19.php`) | 1,338.8 ms, 24,120 KiB | 440.8 ms (32.9%), 3,800 KiB (15.8%) | 193.5 ms (14.5%), 576 KiB (2.4%) |
+
+`made-closures.php` is the closest to its limit: 48.8 to 49.4% in five
+measurements. What uses no closure was run beside story 4's build, the two
+in turn, 65 scripts and parts of epics 13 to 19: 0.1% less time on
+average.
+
+**`script-overall.php` takes 51.5% of PHP's time interpreted (49.7% with
+story 4) and 31.7% compiled (30.9%): over its limits**, the second as
+before this story. Its new lines call two closures in a loop of 494 steps;
+the rest of the script takes 1% more than with story 4's build. It is left
+to [epic 33](https://github.com/npbtrac/nphp/issues/147), with the other
+limits this machine's processor misses.
+
+What it took. The first build had that script at 58.9% interpreted:
+
+- **A call of a value made its arguments references** wherever the script
+  also has a function with a `&` parameter, as any value could be that
+  function. `known_functions.rs` now works out which functions a value may
+  be, also where a variable is written by a worked-out name
+  (`$$name = ...`, `$GLOBALS[$name] = ...`). 58.9% became 53.1%.
+- **The steps on closures in the wide loop of numbers cost every script up
+  to a tenth**, as the compiler gave the processor's registers out in
+  another way. They have a loop of their own now, and a long loop with few
+  of them stays in the wide one (`choose_loop`).
+- **A closure's copy ran step by step** once a call before it had left the
+  loop of numbers. The look at the closure goes back there. With the two
+  above, 53.1% became 51.5%.
+
+**`script-epic-12-include.php` compiled** missed its memory limit in this
+story's first two runs in CI (2,608 and 2,573 KiB, 10.5% and 10.4%; story
+4 had 2,455 KiB, 9.9%, and in single rounds 2,560). In CI all the code of a
+program counts ("Why CI counts more", above) when the script runs long
+enough to be read whole, so any program with `eval` was over the limit on
+a slow machine. What it holds besides its code is smaller now:
+
+| `script-epic-12-include.php`, compiled, on one machine | KiB |
+|---|---:|
+| story 4 | 2,000 |
+| this story, first run in CI | 2,080 |
+| the used functions put in order again (`--keep-parts`, twice) | 1,895 |
+| room for one file and one function in the lists of an included file, not for four, and no spare room in what is kept of it | 1,832 |
+| PHP's 16 KiB of function names once, not three times | 1,816 |
+| the tables this script reads together at the end of the constant data of each piece (the line `# far` in `used_runtime_functions.txt`), and the piece for names 16 KiB further on | 1,692 |
+
+To measure it by hand, the program needs `--root`: without it, it finds
+none of its files.
+
+#### Epic 19, story 4: references of variables found by their names
+
+Measured on Dec 27, 2026, on a Xeon at 2.10 GHz, `php -n`, 5 rounds each.
+nphp refused the new part before (`global $$name`, `&$$name`,
+`&$GLOBALS[$key]`, `$$name` given by reference).
+
+| Part | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| names worked out while running (`found-references.php`) | 180.5 ms, 23,428 KiB | 79.9 ms (44.3%), 3,408 KiB (14.5%) | 35.8 ms (19.8%), 448 KiB (1.9%) |
+| the epic's script, with this story's lines (`script-epic-19.php`) | 1,190.1 ms, 23,528 KiB | 465.1 ms (39.1%), 3,672 KiB (15.6%) | 216.7 ms (18.2%), 604 KiB (2.6%) |
+| `script-overall.php` before the lines | 3,447.6 ms, 23,628 KiB | 1,949.8 ms (56.6%), 3,968 KiB (16.8%) | 1,013.2 ms (29.4%), 924 KiB (3.9%) |
+| `script-overall.php` with them | 3,968.8 ms, 23,632 KiB | 2,015.4 ms (50.8%), 3,996 KiB (16.9%) | 1,010.5 ms (25.5%), 940 KiB (4.0%) |
+
+`script-overall.php` misses its limits on this machine with and without
+the lines (in CI it takes 23.4% and 13.5%).
+
+What it took. The first build ran the epic's script at 128% of PHP's time
+interpreted and 76% compiled:
+
+- **One function with `global $$name` made every variable of the script
+  one that may be a reference**, though the names it gets are written in
+  the script. They are followed now (`known_functions.rs`), and only the
+  variables of those names look for one. Such a function that is only
+  declared cost the script 251 ms in place of 111 interpreted and 140 in
+  place of 42 compiled; it costs nothing now.
+- **An error handler anywhere turned the two forms of a loop off**, as a
+  warning may link a variable. A loop now looks, while it runs, whether a
+  handler is set.
+- **A variable stayed a reference** once a function had linked it, though
+  that function had returned. Where a loop looks at its variables, one
+  that nothing else shares gets its plain value back.
+
+What uses none of this was run in turn with story 5's build, least of 5 to
+40 rounds: 69 scripts and parts take the same on average (between 1.3%
+less and 0.6% more).
+
+**Where a function of the runtime stands can cost a fifth of a script's
+time**: `nested-arrays.php` compiled took 20% more, with 1% fewer
+instructions, only because `nphp_open_item` was 384 bytes further on, past
+a function that was now made fast and not small. The functions in
+`used_runtime_functions.txt` that story 5 had are in its order again, and
+that function in its part. The program with `eval` was 5 KB over its limit
+too: the steps that link a variable by its name, which code from `eval`
+can't have yet, are no longer in it.
+
+#### Epic 19, stories 3 and 4: references beside `eval`
+
+Measured on Dec 27, 2026, on a Xeon at 2.10 GHz, `php -n`, 9 rounds each.
+nphp refused the new part before (`&`, `global` and `static` in the code of
+`eval` and beside it). The limits of parts with `eval` are 70% and 30%.
+
+| Part | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| `&`, `global` and `static` in `eval` (`links-in-eval.php`) | 312.1 ms, 23,236 KiB | 70.0 ms (22.4%), 3,236 KiB (13.9%) | 72.9 ms (23.4%), 1,224 KiB (5.3%) |
+| `eval` with none of them (`parts-epic-15/eval-code.php`) | 1,544.1 ms, 23,220 KiB | 325.5 ms (21.1%), 3,516 KiB (15.1%) | 472.0 ms (30.6%), 1,192 KiB (5.1%) |
+| `script-epic-15.php` | 3,631.3 ms, 23,152 KiB | 955.2 ms (26.3%), 3,804 KiB (16.4%) | 900.2 ms (24.8%), 1,464 KiB (6.3%) |
+| `script-epic-12-include.php` | 15.6 ms, 23,276 KiB | 5.3 ms (33.9%), 3,892 KiB (16.7%) | 0.8 ms (5.2%), 2,016 KiB (8.7%) |
+| `script-epic-18.php` | 1,937.5 ms, 23,404 KiB | 813.3 ms (42.0%), 3,608 KiB (15.4%) | 387.1 ms (20.0%), 576 KiB (2.5%) |
+| `script-epic-19.php` | 1,229.3 ms, 23,408 KiB | 436.0 ms (35.5%), 3,888 KiB (16.6%) | 210.1 ms (17.1%), 608 KiB (2.6%) |
+| `script-overall.php` | 3,842.4 ms, 23,472 KiB | 2,132.7 ms (55.5%), 4,216 KiB (18.0%) | 1,021.3 ms (26.6%), 940 KiB (4.0%) |
+
+The machine's times swung by up to 40% that day. Three scripts are at or
+over a limit there, and so are they with the build before, measured in turn
+(7 rounds, twice): `script-overall.php` took 50.5 to 51.2% of PHP's time
+interpreted and 25.8 to 25.9% compiled with that one, `eval-code.php` 27.3
+to 30.7% compiled, and `made-closures.php` 47.7 to 51.7% interpreted (52.1%
+at most with this one, which runs exactly the same instructions). They are
+left to [epic 33](https://github.com/npbtrac/nphp/issues/147).
+
+What it took. The first build ran the new part at 54.7% of PHP's time
+compiled, and `eval` with none of it 13% slower interpreted:
+
+- **A loop looked for references before each `eval`.** The text of an
+  `eval` is worked out before its code can link anything, so it uses the
+  variables as they are now (`plain_loops.rs`): 17 steps a turn became 10.
+- **The names of the variables an `eval` makes were copied**, and a table
+  of names was cleared whole. They are handed on, and only what was used is
+  cleared.
+- **Reading and writing a shared whole number has a short way** in the
+  compiled program's `eval` too.
+- **`$shared += $value` takes the array out of the variable** while it adds
+  another to it, as PHP adds in place. The short ways for numbers and the
+  copies of function bodies didn't know such a read at first, and
+  `found-references.php` took twice the time. They do now.
+- **Code that runs once is short.** `script-epic-12-include.php` has 50
+  files, and how much memory its compiled program is said to use depends on
+  how many pages of it Linux maps: from 1,770 to 2,800 KiB in 30 runs on
+  GitHub's machines, on every branch, so it passed its limit (10% of PHP's,
+  about 2,470 KiB) only by chance. With every page mapped it took about
+  2,600 KiB before references, and more with a look for a reference in each
+  read and write. Outside loops and functions, reads, writes, arithmetic on
+  values of unknown kinds, `rand`, includes, releases of old values and the
+  looks for warnings and errors now call routines the whole program shares,
+  and each text and path is kept once: 416 KB of machine code (520 before
+  references, 852 with them at first), and about 2,440 KiB in all.
+- **The step that adds an instruction is there once** in the part of a
+  compiled program that reads `eval` code: 37 KB less of it, in the same
+  time.
+
+**What it costs.** An `include` in a script takes 0.6 to 0.9 ms more, once,
+in interpreter mode, as such a file is no longer read by the quickest
+reader: the file it includes may link any of its variables. The interpreter
+itself takes 300 to 650 KiB more memory. `eval-code.php` compiled takes
+about 2% longer (24 placements in memory). Interpreted, builds of this code
+took from 17% less to 11% more than the build before (the last one 11%
+more), for 1.3% more instructions: the compiler lays the loop out anew in
+each.
+
+Of what uses none of this, the instructions run were counted with the build
+before and this one, for the scripts and parts of epics 12 to 20
+(interpreted): between 1.6% fewer and 0.8% more, but for
+`reference-loops.php` (3.0% more) and `eval-code.php` (1.3% more). Compiled,
+eleven parts with references, arrays and closures run the same number.
+
+**With epic 21's functions merged in**, the two size tests failed again with
+all of story 4 in: `script-epic-12-include.php` mapped 1,929,476 bytes to run
+(limit 1,835,008), and the smallest program with `eval` 1,704,196 (limit
+1,689,600). They take 1,808,809 and 1,653,161 since:
+
+- letting go of a variable's old value was 78 bytes at each of 715 places:
+  now 13, and one routine for each two registers a place keeps;
+- a read of a variable that may have none, in code that runs once, passes
+  one record (the warning, the place) to one routine: 22 bytes, not 66;
+- the shorter ways for what loops do (joined strings, compared characters)
+  are written only where code may run many times;
+- the piece for `eval` copies fewer functions into their callers
+  (`-inline-threshold=100`), and more of it is built small.
+
+`script-epic-12-include.php` compiled holds 1,504 KiB here, 6.2% of PHP's.
+What it costs, by 9 rounds with each build, in turn, twice (compiled):
+`eval-code.php` 471 to 486 ms before and 491 to 502 ms after (32.0 to 32.7%
+of PHP's time, then 33.4 to 34.1%), `links-in-eval.php` 85 to 89 and 94 to
+95 ms (29.2 to 30.6%, then 32.3 to 34.5%): both are over 30%, and left to
+epic 33. Both run fewer or about as many instructions as before; it is the
+calls between them that take longer. Interpreted, `eval-code.php` went from
+376 to 381 ms to 263 to 313 ms.
+
+#### Epic 19, stories 3 and 5: functions with `&` shared across `eval`
+
+Measured on Dec 28, 2026, on a Xeon at 2.10 GHz, `php -n`, 9 rounds each.
+nphp refused the first part before. The limits of parts with `eval` are 70%
+and 30% of PHP's time. With epic 21's functions merged in and the piece for
+`eval` made smaller for them; `script-epic-12-include.php` before that.
+
+| Part | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| Functions with `&` called across `eval` (`shared-calls.php`) | 115.0 ms, 23,968 KiB | 108.0 ms (**94.0%**), 3,640 KiB (15.2%) | 166.8 ms (**145.1%**), 1,748 KiB (7.3%) |
+| `&`, `global` and `static` in `eval` (`links-in-eval.php`) | 277.3 ms, 24,160 KiB | 71.5 ms (25.8%), 3,224 KiB (13.3%) | 99.3 ms (**35.8%**), 1,144 KiB (4.7%) |
+| `parts-epic-15/eval-code.php` | 1,466.6 ms, 24,016 KiB | 388.9 ms (26.5%), 3,492 KiB (14.5%) | 518.4 ms (**35.3%**), 1,132 KiB (4.7%) |
+| `script-epic-15.php` | 3,532.3 ms, 23,916 KiB | 921.1 ms (26.1%), 3,760 KiB (15.7%) | 910.5 ms (25.8%), 1,424 KiB (6.0%) |
+| `script-epic-12-include.php` | 14.2 ms, 24,088 KiB | 5.1 ms (36.0%), 3,780 KiB (15.7%) | 0.6 ms (4.1%), 1,584 KiB (6.6%) |
+| `script-epic-19.php` | 1,225.4 ms, 24,104 KiB | 413.9 ms (33.8%), 3,812 KiB (15.8%) | 207.3 ms (16.9%), 580 KiB (2.4%) |
+
+**`shared-calls.php` misses both limits of time by far.** A call from the
+script to a function of `eval`'s code starts a run of its own, where PHP
+calls it as any other: that was so before `&` came to it, and no part
+measured it. nphp keeps the room of the last such run for the next, which
+took a third off; the rest needs one run for the code of both. For the same
+reason these lines are not in `script-epic-19.php`: a script with both `eval`
+and new references in each turn keeps all its variables in the general form,
+which made the whole script three times slower.
+
+Against the build before, in instructions run, both without epic 21:
+`eval-code.php` 0.3% more
+interpreted and 4.9% more compiled (the kept room is looked at in each
+`eval`), `links-in-eval.php` 3.2% fewer and 3.0% more, `script-epic-15.php`
+7.3% and 5.1% more, `script-epic-12-include.php` 6.8% and 0.8% more (the
+names its files can call are read once more). `script-epic-12.php`,
+`script-epic-17.php` and `script-epic-19.php` run the same number.
+
+#### Epic 19, story 3: lists read and changed through `&` in turns
+
+`$list[$j + 1] = $list[$j]` of a `&` parameter, or of any variable used with
+`&`, copied the whole list each time: the read kept the array in a temporary
+value, so the next change found it shared. The time grew with the square of
+the list's length. Small functions copied into their caller were not
+affected, nor were lists only added to, which is why no part showed it. The
+read lets go of the array now. Milliseconds of processor time, best of
+5 runs, Dec 27, 2026, Xeon at 2.10 GHz, `php -n`:
+
+| | PHP | Interpreter mode before | now | Compiler mode before | now |
+|---|---|---|---|---|---|
+| 20,000 elements moved by one, twice | 10.9 | 635.1 | 4.0 (37%) | 645.2 | 1.7 (16%) |
+| Insertion sort of 1,000 numbers | 17.4 | 191.4 | 22.9 (132%) | 195.8 | 7.6 (44%) |
+| Insertion sort of 2,000 numbers | 32.9 | 1,552.4 | 85.9 (261%) | 1,372.1 | 29.6 (90%) |
+
+So such a loop grows as PHP's does, but these sorts are still far from the
+limits (50% and 25%): each read of an element counts the array up and down in
+the general code for values. A shorter way for it is still to be built. In the
+nine parts of epic 19 with references and in `eval-code.php`, the interpreter
+runs exactly the same number of instructions as before, and so do the compiled
+programs, but for the two with `eval` (0.5 and 0.6% more).
+
 ### Epic 20, story 6: functions on numbers (`comparison/parts-epic-20/`)
 
 Measured on Dec 25, 2026 on the Xeon, PHP 8.5.13 as `php -n`, 10 rounds,

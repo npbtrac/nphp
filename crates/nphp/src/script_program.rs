@@ -540,11 +540,27 @@ pub struct ScriptProgram {
     /// with `&`, `global` or `static`, one that changed since stops the
     /// run (interpreter mode).
     pub keeps_files: bool,
+    /// Whether it makes a closure, or takes a function as a value.
+    pub makes_closures: bool,
     /// Whether the program has a `global` or a `static` variable.
     pub links_variables: bool,
     /// The script's own variables that share a reference with one of a
     /// function, by slot: `global` made it.
     pub linked_global_slots: Vec<u32>,
+    /// Whether a variable found by its name is given a reference
+    /// (`global $$name`, `&$$name`, `&$GLOBALS['name']`).
+    pub shares_names: bool,
+    /// The scopes any of whose variables may have a reference, as one is
+    /// given to a variable whose name is worked out there: by function,
+    /// `None` for the script's own (`shared_names.rs`).
+    pub sharing_scopes: Vec<Option<u32>>,
+    /// Whether a function may give one of the script's own variables a
+    /// reference (`global`, `&$GLOBALS['name']`), or run code that arrives,
+    /// which may.
+    pub links_globals: bool,
+    /// Whether functions find the script's own variables by worked-out
+    /// names only in `global $$name`, and all those names are known.
+    pub links_known_names: bool,
     /// How many slots after the script's variables its `static` variables
     /// have.
     pub static_count: usize,
@@ -559,6 +575,85 @@ pub struct ScriptProgram {
     /// Whether it is code that arrives while the script runs: its own
     /// scope is that of whatever runs it.
     pub is_arriving_code: bool,
+}
+
+/// Says of a function code that arrives calls, by its name, whether other
+/// code declared it already, with no parameter `&$name` and no reference
+/// as its result. That stays so, as no function is declared twice.
+pub type PlainFinder<'finder> = &'finder mut dyn FnMut(&str) -> bool;
+
+impl ScriptProgram {
+    /// Whether its calls may find functions of other code: code from
+    /// `eval` or an include with a worked-out path runs beside it, or it is
+    /// such code.
+    pub fn finds_outside_functions(&self) -> bool {
+        self.uses_eval || self.is_arriving_code
+    }
+
+    /// Whether code that arrives while the script runs is the same as
+    /// `other_program`. Never for one that declares a function: a second
+    /// declaration of it stops the script, so no two texts share it.
+    pub(crate) fn is_same_plain_code(&self, other_program: &ScriptProgram) -> bool {
+        let ScriptProgram {
+            file_items,
+            variable_names,
+            function_items,
+            finds_variables_by_name,
+            unset_scope,
+            uses_eval,
+            gives_new_elements,
+            shared_slot_items,
+            global_slot_items,
+            keeps_files,
+            makes_closures,
+            links_variables,
+            linked_global_slots,
+            shares_names,
+            sharing_scopes,
+            links_globals,
+            links_known_names,
+            static_count,
+            static_start_items,
+            uses_globals,
+            changes_named_items,
+            is_arriving_code,
+        } = self;
+        *file_items == other_program.file_items
+            && *variable_names == other_program.variable_names
+            && *finds_variables_by_name == other_program.finds_variables_by_name
+            && *unset_scope == other_program.unset_scope
+            && *uses_eval == other_program.uses_eval
+            && *gives_new_elements == other_program.gives_new_elements
+            && *shared_slot_items == other_program.shared_slot_items
+            && *global_slot_items == other_program.global_slot_items
+            && *keeps_files == other_program.keeps_files
+            && *makes_closures == other_program.makes_closures
+            && *links_variables == other_program.links_variables
+            && *linked_global_slots == other_program.linked_global_slots
+            && *shares_names == other_program.shares_names
+            && *sharing_scopes == other_program.sharing_scopes
+            && *links_globals == other_program.links_globals
+            && *links_known_names == other_program.links_known_names
+            && *static_count == other_program.static_count
+            && *static_start_items == other_program.static_start_items
+            && *uses_globals == other_program.uses_globals
+            && *changes_named_items == other_program.changes_named_items
+            && *is_arriving_code == other_program.is_arriving_code
+            && function_items.len() == other_program.function_items.len()
+            && function_items
+                .iter()
+                .zip(&other_program.function_items)
+                .all(|(left_function, right_function)| {
+                    left_function.function_body.is_none()
+                        && right_function.function_body.is_none()
+                        && left_function.function_name == right_function.function_name
+                        && left_function.first_name == right_function.first_name
+                        && left_function.is_called == right_function.is_called
+                        && left_function.is_spread_called == right_function.is_spread_called
+                        && left_function.call_index == right_function.call_index
+                        && left_function.is_contested == right_function.is_contested
+                })
+    }
 }
 
 /// A function a call or a declaration names.
@@ -591,6 +686,8 @@ pub struct ScriptFunction {
     /// for the name, and a call finds it by its name, when it is not on
     /// from the start.
     pub is_contested: bool,
+    /// Whether it is a closure's: no name finds it.
+    pub is_unnamed: bool,
 }
 
 impl ScriptFunction {
@@ -604,9 +701,50 @@ impl ScriptFunction {
     /// declaration has run.
     pub fn is_on_from_start(&self) -> bool {
         self.function_body.as_ref().is_some_and(|function_body| {
-            function_body.is_top_level && function_body.file_index == 0
+            function_body.is_top_level && function_body.file_index == 0 || self.is_unnamed
         })
     }
+}
+
+/// What makes a closure ([`ScriptExpression::CreateClosure`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosureCreation {
+    /// The function it calls, which no name finds.
+    pub function_index: usize,
+    /// The values it takes along, in the order of the function's
+    /// [`FunctionBody::captured_items`]: variables of the scope it is made
+    /// in.
+    pub value_items: Vec<CapturedValue>,
+    pub line_number: u32,
+    /// Written `fn`.
+    pub is_arrow: bool,
+    /// Written `static function` or `static fn`.
+    pub is_static: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CapturedValue {
+    /// `use ($name)`, or `use (&$name)` when the value is a
+    /// [`ScriptExpression::ShareVariable`].
+    GivenValue(ScriptExpression),
+    /// A variable an arrow function reads: no value, and no warning, when
+    /// it has none.
+    ValueIfSet(ScriptExpression),
+    /// A reference of the closure's own, with this value at first: what
+    /// keeps a `static` variable.
+    NewReference(ScriptExpression),
+}
+
+/// A variable of a closure's function that has its value from the closure
+/// when a call starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapturedVariable {
+    pub variable_slot: usize,
+    /// Whether what it has is a reference.
+    pub is_reference: bool,
+    /// Whether it has a value for sure: `use ($name)` gives `null` for a
+    /// variable with none, an arrow function takes none.
+    pub is_set: bool,
 }
 
 /// A declared function: `function name($first, $second) { ... }`.
@@ -623,6 +761,9 @@ pub struct FunctionBody {
     pub is_top_level: bool,
     /// Its parameters, in order: they are its first variables.
     pub parameter_items: Vec<FunctionParameter>,
+    /// The variables a closure's function has from its closure; none for
+    /// any other.
+    pub captured_items: Vec<CapturedVariable>,
     /// The types of what it returns; `None` when it says none.
     pub returned_type: Option<TypeSet>,
     /// The line of its last `}`, where it ends with no `return`.
@@ -703,7 +844,7 @@ impl FunctionBody {
         self.variable_names
             .list_own_names()
             .take(self.parameter_items.len())
-            .map(|(_, parameter_name)| parameter_name)
+            .map(|(_, parameter_name)| &**parameter_name)
     }
 }
 
@@ -722,18 +863,6 @@ pub struct FunctionParameter {
     /// Its line in the declaration (its type's, when it has one), where PHP
     /// names what goes wrong with it.
     pub line_number: u32,
-}
-
-/// What nphp says of a [`FoundArgument::is_unbuilt`], or (`is_call`) of a
-/// function of PHP's that calls another, itself found by a name.
-pub const fn find_unbuilt_text(is_call: bool) -> &'static str {
-    if is_call {
-        "nphp can't call a function that calls another by a name worked out while the script runs, \
-         in a script with a parameter by reference (\"&\"), yet"
-    } else {
-        "nphp can't give a variable by its name, or an element of what a call gives, to a \
-         parameter by reference (\"&\") yet"
-    }
 }
 
 /// PHP's error for a value that is no variable given to a parameter
@@ -923,48 +1052,38 @@ impl IncludeKind {
     }
 }
 
-/// A few different values in order: in a program that carries the piece for
-/// `eval`, a tenth of the code of the library's set.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SmallSet<Item>(Vec<Item>);
-
-impl<Item: Ord> SmallSet<Item> {
-    pub const fn new() -> SmallSet<Item> {
-        SmallSet(Vec::new())
-    }
-
-    pub fn contains<Looked: Ord + ?Sized>(&self, looked_item: &Looked) -> bool
-    where
-        Item: core::borrow::Borrow<Looked>,
-    {
-        self.0
-            .binary_search_by(|held_item| held_item.borrow().cmp(looked_item))
-            .is_ok()
-    }
-
-    /// `false` when it is there already.
-    pub fn insert(&mut self, new_item: Item) -> bool {
-        match self.0.binary_search(&new_item) {
-            Ok(_) => false,
-            Err(item_place) => {
-                self.0.insert(item_place, new_item);
-                true
-            }
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub fn iter(&self) -> core::slice::Iter<'_, Item> {
-        self.0.iter()
-    }
+/// Some of a scope's variables, by slot: a bit for each, 64 to a word, up
+/// to the last one here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SlotSet {
+    word_items: Vec<u64>,
 }
 
-impl<Item: Ord> Default for SmallSet<Item> {
-    fn default() -> SmallSet<Item> {
-        SmallSet::new()
+impl SlotSet {
+    /// Adds a slot; `false` when it was here.
+    pub fn add_slot(&mut self, variable_slot: usize) -> bool {
+        let word_index = variable_slot / 64;
+        let slot_bit = 1 << (variable_slot % 64);
+        if word_index >= self.word_items.len() {
+            self.word_items.resize(word_index + 1, 0);
+        }
+        let is_new = self.word_items[word_index] & slot_bit == 0;
+        self.word_items[word_index] |= slot_bit;
+        is_new
+    }
+
+    pub fn has_slot(&self, variable_slot: usize) -> bool {
+        self.word_items
+            .get(variable_slot / 64)
+            .is_some_and(|slot_word| slot_word >> (variable_slot % 64) & 1 != 0)
+    }
+
+    /// Takes the slots here out of `slot_words`, which has a bit for each
+    /// slot too.
+    pub fn clear_slots(&self, slot_words: &mut [u64]) {
+        for (left_word, slot_word) in slot_words.iter_mut().zip(&self.word_items) {
+            *left_word &= !slot_word;
+        }
     }
 }
 
@@ -976,13 +1095,13 @@ pub struct UnsetScope {
     /// code that arrives while the script runs.
     pub reaches_any_variable: bool,
     /// The slots of those `unset` names, in order.
-    pub slot_items: SmallSet<usize>,
+    pub slot_items: SlotSet,
     /// Whether the scope has labels, which `goto` reaches from places
     /// where fewer variables have a value.
     pub has_labels: bool,
     /// The variables of the script's own scope `unset($GLOBALS['name'])`
     /// names, in any scope: no place in the code surely has them set.
-    pub outside_slots: SmallSet<usize>,
+    pub outside_slots: SlotSet,
     /// Whether `unset($GLOBALS[<value>])` can name any of them.
     pub reaches_outside: bool,
     /// Whether the scope changes an array or a string where it is: writes
@@ -995,7 +1114,7 @@ pub struct UnsetScope {
 impl UnsetScope {
     /// Whether the code of a function can take the variable's value away.
     pub fn is_reached_outside(&self, variable_slot: usize) -> bool {
-        self.reaches_outside || self.outside_slots.contains(&variable_slot)
+        self.reaches_outside || self.outside_slots.has_slot(variable_slot)
     }
 
     /// Whether what calls hold must go when they end: also when code that
@@ -1006,7 +1125,7 @@ impl UnsetScope {
 
     /// Whether any variable can lose its value.
     pub fn may_unset_any(&self) -> bool {
-        self.reaches_any_variable || !self.slot_items.is_empty()
+        self.reaches_any_variable || !self.slot_items.word_items.is_empty()
     }
 
     /// Whether a variable that had a value may have none for sure further
@@ -1017,7 +1136,7 @@ impl UnsetScope {
 
     /// Whether the variable in `variable_slot` can lose its value.
     pub fn may_unset(&self, variable_slot: usize) -> bool {
-        self.reaches_any_variable || self.slot_items.contains(&variable_slot)
+        self.reaches_any_variable || self.slot_items.has_slot(variable_slot)
     }
 }
 
@@ -1112,6 +1231,20 @@ pub enum ScriptStatement {
         label_index: usize,
         line_number: u32,
     },
+    /// Goes on at the label when one of the variables is a reference
+    /// (`plain_loops.rs`).
+    #[cfg(not(nphp_runtime))]
+    LeavePlain {
+        slot_items: Box<[u32]>,
+        /// Also when a handler of errors is set.
+        looks_for_handler: bool,
+        label_index: usize,
+    },
+    /// The `foreach` after it has the same temporary values as the other
+    /// with this number, as a jump goes from the one's body to the
+    /// other's.
+    #[cfg(not(nphp_runtime))]
+    ShareWalk(usize),
     /// `return <value>;` or `return;`: ends the call, which gives the
     /// value (`null` when there is none); at the top level of code
     /// `eval` runs, ends that code, and `eval` gives the value.
@@ -1192,7 +1325,7 @@ impl ScriptStatement {
         }
     }
 
-    fn list_inner_lists(&mut self) -> Vec<&mut Vec<ScriptStatement>> {
+    pub(crate) fn list_inner_lists(&mut self) -> Vec<&mut Vec<ScriptStatement>> {
         match self {
             ScriptStatement::IfBranch {
                 branch_items,
@@ -1221,6 +1354,8 @@ impl ScriptStatement {
             | ScriptStatement::JumpToLabel { .. }
             | ScriptStatement::ReturnValue { .. }
             | ScriptStatement::LinkVariable(_) => Vec::new(),
+            #[cfg(not(nphp_runtime))]
+            ScriptStatement::LeavePlain { .. } | ScriptStatement::ShareWalk(_) => Vec::new(),
         }
     }
 }
@@ -1414,6 +1549,27 @@ pub enum ScriptExpression {
         name_value: Box<ScriptExpression>,
         global_index: Option<usize>,
     },
+    /// `global $$name;`: the variable of the scope that has the name the
+    /// value gives, and the script's own of that name, share a reference.
+    LinkNames {
+        name_value: Box<ScriptExpression>,
+        line_number: u32,
+    },
+    /// Whether the name is a string and that of no variable of the scope;
+    /// then the variable in `linked_slot` has the reference of the
+    /// script's own of that name (`plain_names.rs`).
+    LinkPlainName {
+        name_value: Box<ScriptExpression>,
+        linked_slot: usize,
+        line_number: u32,
+    },
+    /// Whether none of these variables is a reference (`plain_loops.rs`).
+    #[cfg(not(nphp_runtime))]
+    ArePlain {
+        slot_items: Box<[u32]>,
+        /// And no handler of errors is set.
+        looks_for_handler: bool,
+    },
     /// `$GLOBALS`: a copy of the script's own variables, as an array by
     /// their names.
     ListGlobals {
@@ -1455,6 +1611,22 @@ pub enum ScriptExpression {
         is_named: bool,
         line_number: u32,
     },
+    /// `function (...) use (...) { ... }` or `fn (...) => ...`: a closure
+    /// with the values it takes along.
+    CreateClosure(Box<ClosureCreation>),
+    /// `name(...)`: the function the name's value names, as a closure.
+    FunctionValue {
+        name_value: Box<ScriptExpression>,
+        line_number: u32,
+    },
+    /// `<left> |> <right>`: the left value is worked out, then the call,
+    /// in which [`Self::PipedValue`] is that value.
+    PipeValue {
+        left_value: Box<ScriptExpression>,
+        piped_call: Box<ScriptExpression>,
+    },
+    /// The left side of the [`Self::PipeValue`] it is in, innermost first.
+    PipedValue,
     /// `function_exists(<value>)` or `is_callable(<value>)`: `true` or
     /// `false`.
     CheckFunction {
@@ -1544,9 +1716,11 @@ pub enum ScriptExpression {
     /// The name of a variable of the scope that is used with `&`, by its
     /// slot: only as the name of a [`ScriptExpression::VariableByName`] or
     /// an [`AssignTarget::NamedVariable`], which every use of such a
-    /// variable becomes (`shared_variables.rs`).
+    /// variable becomes (`shared_variables.rs`). `is_global`: written as
+    /// `$GLOBALS['name']`, which PHP's warning says.
     SharedName {
         variable_slot: usize,
+        is_global: bool,
     },
     /// `&$list[...]` in an array, as what a list with `&` or a `foreach` by
     /// reference takes apart, or given to a parameter `&$name`: the
@@ -1814,6 +1988,10 @@ pub struct SpreadCall {
     pub sharing_items: Vec<(usize, Vec<u8>)>,
     /// Whether the call may be one of another function.
     pub is_found: bool,
+    /// How the values are given to a function of other code than this
+    /// program's, which says itself what it takes by reference; `None` when
+    /// the call can't be one of such a function.
+    pub asked_way: Option<u8>,
 }
 
 /// A value for a function a call finds while the script runs.
@@ -1822,6 +2000,12 @@ pub struct FoundArgument {
     pub argument_value: ScriptExpression,
     /// The functions that take it by reference.
     pub sharing_items: Vec<SharingFunction>,
+    /// The parameter it is for in a function of other code than this
+    /// program's, which is asked when the call finds it; `None` when it
+    /// can't find such a one.
+    pub asked_parameter: Option<AskedParameter>,
+    /// Whether `call_user_func` gives it.
+    pub is_user_call: bool,
     /// Whether it is a variable nphp can't give by reference yet: one
     /// found by its name, or an element of what a call gives. The script
     /// stops when the call finds one of those functions.
@@ -1838,19 +2022,20 @@ impl Clone for FoundArgument {
         FoundArgument {
             argument_value: self.argument_value.clone(),
             sharing_items: self.sharing_items.clone(),
+            asked_parameter: self.asked_parameter.clone(),
+            is_user_call: self.is_user_call,
             is_unbuilt: self.is_unbuilt,
             line_number: self.line_number,
         }
     }
 }
 
-impl FoundArgument {
-    /// Whether `call_user_func` gives it.
-    pub fn is_user_call(&self) -> bool {
-        self.sharing_items
-            .iter()
-            .any(|sharing_function| sharing_function.user_warning.is_some())
-    }
+/// A parameter of a function that isn't known when the code is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskedParameter {
+    /// The one at this place, from 0.
+    PlaceNumber(u32),
+    ParameterName(String),
 }
 
 /// A function with a parameter `&$name` a call may find.
@@ -1888,6 +2073,7 @@ impl ScriptExpression {
             | ScriptExpression::IncludeFile { .. }
             | ScriptExpression::IncludePath { .. }
             | ScriptExpression::EvalCode { .. } => true,
+            ScriptExpression::PipeValue { piped_call, .. } => piped_call.is_call_result(),
             ScriptExpression::CallByName {
                 name_value,
                 argument_items,
@@ -2052,11 +2238,12 @@ impl ScriptExpression {
         }
     }
 
-    /// Whether PHP takes the expression as the value of a `const`: values,
-    /// constants, and operations on them. Each operation is then on
+    /// Makes the expression the value of a `const` or a parameter: values,
+    /// constants, closures with nothing from outside, and operations on
+    /// them; PHP's message when it takes no such value. Each operation is then on
     /// `line_number`, as PHP works them out where the `const` is, and
     /// keeps its sides as they are written.
-    pub fn settle_constant_form(&mut self, line_number: u32) -> bool {
+    pub fn settle_constant_form(&mut self, line_number: u32) -> Result<(), &'static str> {
         if let ScriptExpression::ArithmeticValue {
             line_number: value_line,
             ..
@@ -2080,6 +2267,10 @@ impl ScriptExpression {
         | ScriptExpression::ChooseValue {
             line_number: value_line,
             ..
+        }
+        | ScriptExpression::FunctionValue {
+            line_number: value_line,
+            ..
         } = self
         {
             *value_line = line_number;
@@ -2090,7 +2281,32 @@ impl ScriptExpression {
         match self {
             ScriptExpression::ConstantValue(_)
             | ScriptExpression::PlacePath { .. }
-            | ScriptExpression::ReadConstant { .. } => true,
+            | ScriptExpression::ReadConstant { .. } => Ok(()),
+            ScriptExpression::FunctionValue { name_value, .. } => match **name_value {
+                ScriptExpression::ConstantValue(ScriptConstant::TextBytes(_)) => Ok(()),
+                _ => Err("Cannot use dynamic function name in constant expression"),
+            },
+            ScriptExpression::CreateClosure(closure_creation) => {
+                closure_creation.line_number = line_number;
+                let ClosureCreation {
+                    is_arrow,
+                    is_static,
+                    ref value_items,
+                    ..
+                } = **closure_creation;
+                let takes_values = value_items
+                    .iter()
+                    .any(|captured_value| matches!(captured_value, CapturedValue::GivenValue(_)));
+                if is_arrow {
+                    Err(INVALID_OPERATIONS)
+                } else if !is_static {
+                    Err("Closures in constant expressions must be static")
+                } else if takes_values {
+                    Err("Cannot use(...) variables in constant expression")
+                } else {
+                    Ok(())
+                }
+            }
             ScriptExpression::ArithmeticValue {
                 left_value,
                 right_value,
@@ -2120,8 +2336,8 @@ impl ScriptExpression {
                 key_value: right_value,
                 ..
             } => {
-                left_value.settle_constant_form(line_number)
-                    && right_value.settle_constant_form(line_number)
+                left_value.settle_constant_form(line_number)?;
+                right_value.settle_constant_form(line_number)
             }
             // PHP refuses `(array)` there only for what isn't written out.
             ScriptExpression::NotValue(inner_value)
@@ -2133,16 +2349,16 @@ impl ScriptExpression {
                 line_number: value_line,
             } => {
                 *value_line = line_number;
-                element_items.iter_mut().all(|array_element| {
+                for array_element in element_items {
                     array_element.line_number = line_number;
+                    if let Some(key_value) = &mut array_element.key_value {
+                        key_value.settle_constant_form(line_number)?;
+                    }
                     array_element
-                        .key_value
-                        .as_mut()
-                        .is_none_or(|key_value| key_value.settle_constant_form(line_number))
-                        && array_element
-                            .element_value
-                            .settle_constant_form(line_number)
-                })
+                        .element_value
+                        .settle_constant_form(line_number)?;
+                }
+                Ok(())
             }
             ScriptExpression::ChooseValue {
                 condition_value,
@@ -2150,16 +2366,19 @@ impl ScriptExpression {
                 other_value,
                 ..
             } => {
-                condition_value.settle_constant_form(line_number)
-                    && chosen_value
-                        .as_deref_mut()
-                        .is_none_or(|chosen_value| chosen_value.settle_constant_form(line_number))
-                    && other_value.settle_constant_form(line_number)
+                condition_value.settle_constant_form(line_number)?;
+                if let Some(chosen_value) = chosen_value {
+                    chosen_value.settle_constant_form(line_number)?;
+                }
+                other_value.settle_constant_form(line_number)
             }
-            _ => false,
+            _ => Err(INVALID_OPERATIONS),
         }
     }
 }
+
+/// PHP's message for an expression that can't be a constant's value.
+const INVALID_OPERATIONS: &str = "Constant expression contains invalid operations";
 
 /// What is known of a value PHP works out when it compiles a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

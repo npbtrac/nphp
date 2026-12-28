@@ -59,6 +59,7 @@ fn main() {
             &[
                 "variable_names",
                 "scope_uses",
+                "closure_calls",
                 "function_names",
                 "named_arguments",
                 "constant_names",
@@ -199,8 +200,13 @@ fn build_runtime_piece(
             ]
         });
     }
-    if piece_name == "names_runtime" {
-        library_command.arg("-Cllvm-args=-inline-threshold=50");
+    let copied_size = match piece_name {
+        "eval_runtime" => Some(100),
+        "names_runtime" => Some(50),
+        _ => None,
+    };
+    if let Some(copied_size) = copied_size {
+        library_command.arg(format!("-Cllvm-args=-inline-threshold={copied_size}"));
     }
     if matches!(
         piece_name,
@@ -303,7 +309,8 @@ fn watch_source_files(source_list_path: &Path, output_folder: &Path) {
 
 /// The modules and functions of the piece for `eval` that read and compile
 /// code, as the names in the compiled code have them.
-const READING_NAMES: [&str; 14] = [
+const READING_NAMES: [&str; 24] = [
+    "eval_runtime12source_words",
     "eval_runtime12source_lexer",
     "eval_runtime12direct_lexer",
     "eval_runtime13script_reader",
@@ -314,10 +321,21 @@ const READING_NAMES: [&str; 14] = [
     // Of the interpreter, what makes the steps of the code before it runs.
     "16create_run_block",
     "16prepare_bytecode",
-    "11choose_loop",
+    "11add_program",
     "16find_number_step",
     "17add_light_program",
     "9PartialEq2eq",
+    // What an `eval` or an include does before that.
+    "9keep_code",
+    "13read_new_code",
+    "18find_included_code",
+    "8add_name",
+    "15free_spare_room",
+    "17list_step_numbers",
+    "15eval_code_store",
+    "20share_call_arguments",
+    // The steps no loop has a quicker way for.
+    "16run_general_step",
     // And what it left in variables, once it ran.
     "17split_left_values",
 ];
@@ -331,6 +349,8 @@ const READING_NAMES: [&str; 14] = [
 /// functions are copied into their callers, and those marked `#[inline]`:
 /// PHP's messages and settings take about 4% longer with it
 /// (`script-epic-16.php`), and a program with `eval` is 60 KiB smaller.
+/// The piece for `eval` copies somewhat larger ones too: 45 KiB less than
+/// with the compiler's own limit, and an `eval` takes 3% longer.
 const SMALL_PIECE_FLAGS: [&str; 4] = [
     "-Cllvm-args=-enable-machine-outliner=always",
     "-Cllvm-args=-machine-outliner-reruns=2",
@@ -416,7 +436,10 @@ const CODE_START_NAME: &str = "nphp_code_start";
 /// come first of the constant data, away from what the used functions
 /// read: Linux maps 64 KiB around each page that is touched. So do the
 /// tables the compiler made for functions no measured script runs
-/// ([`list_idle_tables`]).
+/// ([`list_idle_tables`]). Those of the functions that the script nearest
+/// to its memory limit takes come last, with PHP's names of functions, so
+/// that it holds one stretch of the constant data and not all of it
+/// ([`list_near_functions`]).
 ///
 /// The used functions start on a page of 4096 bytes, each on a 64-byte line, the
 /// processor's unit of code: otherwise where each starts, and with it its
@@ -476,17 +499,33 @@ fn create_linker_script(
         "eval_runtime" | "names_runtime" => list_new_sections(section_names, used_text),
         _ => String::new(),
     };
-    let used_values: String = list_used_functions(measured_text)
-        .map(|symbol_name| format!("*(.rodata.{symbol_name}) "))
-        .collect();
-    let far_tables = match piece_name {
+    let list_tables = |symbol_names: &[&str]| -> String {
+        symbol_names
+            .iter()
+            .map(|symbol_name| format!("*(.rodata.{symbol_name}) "))
+            .collect()
+    };
+    let measured_names: Vec<&str> = list_used_functions(measured_text).collect();
+    let value_tables = match piece_name {
         // Every program has it, and its other tables end just before a
         // page does: nothing is won there.
-        "native_runtime" => String::new(),
-        _ => format!(
-            "*(.far_rodata .far_rodata.*) {}",
-            list_idle_tables(section_names, measured_text)
-        ),
+        "native_runtime" => list_tables(&measured_names),
+        _ => {
+            let near_names = list_near_functions(used_text);
+            let far_names: Vec<&str> = measured_names
+                .iter()
+                .copied()
+                .filter(|symbol_name| !near_names.contains(symbol_name))
+                .collect();
+            let table_users = [&measured_names[..], &near_names[..]].concat();
+            format!(
+                "*(.far_rodata .far_rodata.constants .far_rodata.settings) {}{}\
+                 *(.rodata.str* .rodata..Lanon.*) {}",
+                list_idle_tables(section_names, &table_users),
+                list_tables(&far_names),
+                list_tables(&near_names),
+            )
+        }
     };
     // The piece for `eval` has many functions, whose ends would leave
     // 9 KiB empty among those an included file takes.
@@ -495,7 +534,7 @@ fn create_linker_script(
         "ENTRY({entry_name})
 SECTIONS {{
   . = {piece_address:#x};
-  .rodata : {{ {far_tables} {used_values}*(.rodata .rodata.*) *(.far_rodata .far_rodata.*) *(.data.rel.ro .data.rel.ro.*) *(.got) *(.got.plt) }}
+  .rodata : {{ {value_tables}*(.rodata .rodata.*) *(.far_rodata .far_rodata.*) *(.data.rel.ro .data.rel.ro.*) *(.got) *(.got.plt) }}
   {VALUES_END_NAME} = .;
   . = ALIGN(4096);
   {CODE_START_NAME} = .;
@@ -535,13 +574,29 @@ fn list_section_names(library_path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// The functions that the script nearest to its memory limit takes: those
+/// before the line `# far` in each part of `used_text`.
+fn list_near_functions(used_text: &str) -> Vec<&str> {
+    let (measured_text, rare_text) = split_used_text(used_text);
+    [measured_text, rare_text]
+        .into_iter()
+        .flat_map(|part_text| {
+            let near_text = part_text
+                .split_once("\n# far")
+                .map_or("", |(near_text, _)| near_text);
+            list_used_functions(near_text)
+        })
+        .collect()
+}
+
 /// The sections of the tables that stand away from what the used
-/// functions read: those of functions `measured_text` doesn't list, and
+/// functions read: those of functions not among `table_users`, and
 /// core's table for floats written with many digits, `..._128`: 10 KiB few
 /// scripts read.
-fn list_idle_tables(section_names: &[String], measured_text: &str) -> String {
-    let used_names: std::collections::HashSet<&str> = list_used_functions(measured_text)
-        .map(cut_copy_number)
+fn list_idle_tables(section_names: &[String], table_users: &[&str]) -> String {
+    let used_names: std::collections::HashSet<&str> = table_users
+        .iter()
+        .map(|symbol_name| cut_copy_number(symbol_name))
         .collect();
     let function_names: std::collections::HashSet<&str> = section_names
         .iter()

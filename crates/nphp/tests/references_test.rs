@@ -87,31 +87,135 @@ fn hide_test_folder(run_answer: RunAnswer, folder_text: &str) -> RunAnswer {
     }
 }
 
-/// `&` beside code nphp can't see yet, and with a variable found by its
-/// name, is refused before the script runs: it would change the wrong value.
+/// References beside code that arrives while the script runs, and in it.
+/// More of it is checked against PHP in
+/// `comparison/same_output/eval_references.php`.
 #[test]
-fn refuse_beside_named_variables() {
-    for (test_name, script_line) in [
-        ("name", "$n = 'a'; $c = &$$n;"),
-        ("name-target", "$n = 'a'; $$n = &$b;"),
-        ("globals", "$c = &$GLOBALS['a'];"),
-        ("eval", "eval('$a = 2;');"),
-        ("eval-function", "function f() { eval('$x = 2;'); } f();"),
-        ("path", "$p = 'none.php'; include $p;"),
+fn share_with_arriving_code() {
+    for (test_name, script_line, output_text) in [
+        (
+            "name-eval",
+            "$n = 'a'; $c = &$$n; eval('$c = 2;'); echo $a, $b, $c;",
+            "222",
+        ),
+        (
+            "global-eval",
+            "function f() { $n = 'a'; global $$n; eval('$a = 2;'); } f(); echo $a, $b;",
+            "22",
+        ),
+        ("eval", "eval('$a = 2;'); echo $a, $b;", "22"),
+        (
+            "eval-function",
+            "function f() { $x = 1; $y = &$x; eval('$y = 2; $z = &$x;'); $z++; echo $x, $y; } f();",
+            "33",
+        ),
+        ("path", "$p = 'part.php'; include $p; echo $a, $b;", "33"),
+        (
+            "eval-unset",
+            "eval('unset($b);'); $a = 5; echo $a, isset($b) ? 1 : 0;",
+            "50",
+        ),
+        (
+            "eval-walk",
+            "$l = [1, 2]; eval('foreach ($l as &$v) { $v *= 2; }'); $v = 9; echo $l[0], $l[1];",
+            "29",
+        ),
     ] {
-        let script_text = format!("<?php echo 'ran';\n$a = 1; $b = &$a; {script_line}\n");
+        let script_text = format!("<?php $a = 1; $b = &$a; {script_line}\n");
+        let run_answer = run_both_modes(
+            test_name,
+            &[
+                ("main.php", &script_text),
+                ("part.php", "<?php $b++; $c = &$a; $c++;"),
+            ],
+        );
+        assert_eq!(
+            run_answer.output_text, output_text,
+            "{test_name}: {run_answer:?}"
+        );
+        assert_eq!(run_answer.exit_code, Some(0), "{test_name}");
+    }
+}
+
+/// Values that are no variables, given to a parameter `&$name` of a
+/// function other code declared: PHP's errors, when the call runs.
+#[test]
+fn refuse_values_across_eval() {
+    let declaration_text = "function put(&$v, $k = 1) { $v = $k; } function rest(...$plain) {} function all(&...$given) {}";
+    for (test_name, call_text, argument_text) in [
+        ("number", "put(5);", "put(): Argument #1 ($v)"),
+        ("sum", "$x = 1; put($x + 1);", "put(): Argument #1 ($v)"),
+        ("name", "put(k: 2, v: 3);", "put(): Argument #1 ($v)"),
+        ("found", "$n = 'put'; $n('a');", "put(): Argument #1 ($v)"),
+        ("rest", "$x = 1; all($x, 3);", "all(): Argument #2"),
+    ] {
+        for (way_name, script_text) in [
+            (
+                "script",
+                format!("<?php eval('{declaration_text}'); rest(1); echo 'ran'; {call_text}\n"),
+            ),
+            (
+                "eval",
+                format!(
+                    "<?php {declaration_text} rest(1); echo 'ran'; eval('{}');\n",
+                    call_text.replace('\'', "\\'")
+                ),
+            ),
+        ] {
+            let test_name = format!("across-{test_name}-{way_name}");
+            let run_answer = run_both_modes(&test_name, &[("main.php", &script_text)]);
+            assert_eq!(run_answer.exit_code, Some(255), "{test_name}");
+            let error_text = format!(
+                "ran\nFatal error: Uncaught Error: {argument_text} could not be passed by reference in "
+            );
+            assert!(
+                run_answer.output_text.starts_with(&error_text),
+                "{test_name}: {run_answer:?}"
+            );
+        }
+    }
+}
+
+/// Functions with `&` that PHP itself would call with values, and those
+/// other code can't be told of.
+#[test]
+fn refuse_shared_functions_called_by_php() {
+    let called_text = "nphp can't call a function that calls another by a name worked out while the script runs, in a script with a parameter by reference (\"&\"), yet in ";
+    let count_text = "nphp: not supported: a function of so many parameters with \"&\" beside eval, or a file whose name is worked out in ";
+    let many_parameters: Vec<String> = (0..64).map(|number| format!("$p{number}")).collect();
+    let many_text = format!(
+        "function many(&{}) {{}} eval('');",
+        many_parameters.join(", ")
+    );
+    for (test_name, script_line, refusal_text) in [
+        (
+            "handler",
+            "eval('function f($l, &$m) {}'); set_error_handler('f'); echo $missing;",
+            called_text,
+        ),
+        (
+            "handler-in-eval",
+            "function f($l, &$m) {} eval('set_error_handler(\"f\"); echo $missing;');",
+            called_text,
+        ),
+        (
+            "shutdown",
+            "eval('function f(&$x) {}'); register_shutdown_function('f', 1);",
+            called_text,
+        ),
+        (
+            "user-call",
+            "eval('function f(&$x) {}'); $n = 'call_' . 'user_func'; $n('f', 1);",
+            called_text,
+        ),
+        ("many-parameters", &many_text, count_text),
+    ] {
+        let script_text = format!("<?php {script_line}\n");
         let run_answer = run_both_modes(test_name, &[("main.php", &script_text)]);
         assert_eq!(run_answer.exit_code, Some(FAILURE_EXIT_CODE), "{test_name}");
         assert_eq!(run_answer.output_text, "", "{test_name}");
-        let is_named = ["a reference", "\"&\", global or static beside"]
-            .iter()
-            .any(|refusal_text| {
-                run_answer
-                    .error_text
-                    .starts_with(&format!("nphp: not supported: {refusal_text}"))
-            });
         assert!(
-            is_named && run_answer.error_text.ends_with(" in main.php on line 2\n"),
+            run_answer.error_text.contains(refusal_text),
             "{test_name}: {run_answer:?}"
         );
     }
@@ -142,6 +246,123 @@ fn find_shared_names() {
             "{test_name}: {run_answer:?}"
         );
         assert_eq!(run_answer.exit_code, Some(0), "{test_name}");
+    }
+}
+
+/// `&` and `global` with a name worked out while the script runs. More of
+/// it is checked against PHP in `comparison/same_output/found_*.php`.
+#[test]
+fn share_found_names() {
+    for (test_name, script_line, output_text) in [
+        ("share", "$n = 'a'; $c = &$$n; $c = 5; echo $a, $b;", "55"),
+        (
+            "share-target",
+            "$n = 'c'; $$n = &$b; $c = 5; echo $a, $b;",
+            "55",
+        ),
+        (
+            "share-new",
+            "$n = 'c'; $d = &$$n; echo $c === null ? 'null' : 'set';",
+            "null",
+        ),
+        (
+            "share-element",
+            "$n = 'l'; $c = &$$n['k']; $c = 5; echo $l['k'];",
+            "5",
+        ),
+        (
+            "share-global",
+            "$c = &$GLOBALS['a']; $c = 5; echo $a, $b;",
+            "55",
+        ),
+        (
+            "global-name",
+            "function f($n) { global $$n; $$n = 7; } f('b'); f('made'); echo $a, $made;",
+            "77",
+        ),
+        (
+            "parameter",
+            "function f(&$p) { $p++; } $n = 'a'; f($$n); f(${'c'}); echo $b, $c;",
+            "21",
+        ),
+    ] {
+        let script_text = format!("<?php $a = 1; $b = &$a; {script_line}\n");
+        let run_answer = run_both_modes(test_name, &[("main.php", &script_text)]);
+        assert_eq!(
+            run_answer.output_text, output_text,
+            "{test_name}: {run_answer:?}"
+        );
+        assert_eq!(run_answer.exit_code, Some(0), "{test_name}");
+    }
+}
+
+/// `$this` can't be such a name, and a name with no value or of an array
+/// warns once for each of the two variables `global` links.
+#[test]
+fn refuse_special_names() {
+    for (test_name, script_line) in [
+        ("this-global", "$n = 'this'; global $$n;"),
+        ("this-share", "$n = 'this'; $c = &$$n;"),
+        ("this-target", "$n = 'this'; $$n = &$c;"),
+    ] {
+        let script_text = format!("<?php function f() {{ {script_line} echo 'after'; }} f();");
+        let run_answer = run_both_modes(test_name, &[("main.php", &script_text)]);
+        assert!(
+            run_answer
+                .output_text
+                .contains("Uncaught Error: Cannot re-assign $this")
+                && !run_answer.output_text.contains("after"),
+            "{test_name}: {run_answer:?}"
+        );
+        assert_eq!(run_answer.exit_code, Some(FAILURE_EXIT_CODE), "{test_name}");
+    }
+    let run_answer = run_both_modes(
+        "unset-name",
+        &[(
+            "main.php",
+            "<?php function f() { global $$n; } f(); echo 'end';",
+        )],
+    );
+    let warning_text = "\nWarning: Undefined variable $n in ROOT/main.php on line 1\n";
+    assert_eq!(
+        run_answer.output_text,
+        format!("{warning_text}{warning_text}end")
+    );
+}
+
+/// Once a call is over, only the array has the reference of the element it
+/// was given: a copy of the array has its own value.
+#[test]
+fn end_shared_elements() {
+    for (test_name, call_text) in [
+        ("known-call", "bump($list[0]);"),
+        ("found-call", "$n = $g; $n($list[0]);"),
+        ("named-call", "$n = $g; $n(p: $list[0]);"),
+        ("spread-call", "bump(...$list);"),
+        ("found-spread", "$n = $g; $n(...$list);"),
+    ] {
+        let script_text = format!(
+            "<?php function bump(&$p) {{ $p++; }}\n\
+             function f($g) {{ $list = [1]; {call_text} $copy = $list; $list[0] = 'z'; echo $copy[0]; }}\n\
+             f('bump'); f('bump');"
+        );
+        let run_answer = run_both_modes(test_name, &[("main.php", &script_text)]);
+        assert_eq!(run_answer.output_text, "22", "{test_name}: {run_answer:?}");
+    }
+}
+
+/// PHP names a global variable read through `$GLOBALS` so, whether the
+/// script uses it with `&` or not.
+#[test]
+fn name_missing_globals() {
+    for (test_name, script_line) in [("plain", ""), ("shared", "$b = &$a; unset($a, $b);")] {
+        let script_text = format!("<?php {script_line} echo $GLOBALS['a'];");
+        let run_answer = run_both_modes(test_name, &[("main.php", &script_text)]);
+        assert_eq!(
+            run_answer.output_text,
+            "\nWarning: Undefined global variable $a in ROOT/main.php on line 1\n",
+            "{test_name}"
+        );
     }
 }
 
@@ -216,9 +437,6 @@ fn refuse_unbuilt_parameters() {
         ("direct-shutdown", "register_shutdown_function('f', $a);"),
         ("spread-call", "$l = ['f', $a]; call_user_func(...$l);"),
         ("direct-twice", "call_user_func('call_user_func', 'f', $a);"),
-        ("argument-name", "$n = 'a'; f($$n);"),
-        ("argument-eval", "eval('f($a);');"),
-        ("argument-path", "$p = 'none.php'; include $p;"),
     ] {
         let script_text =
             format!("<?php echo 'ran'; function f(&$p) {{ return $p; }}\n$a = 1; {script_line}\n");
@@ -373,4 +591,26 @@ fn refuse_plain_values() {
             "{test_name}: {run_answer:?}"
         );
     }
+}
+
+/// A list read and changed through `&` in turns is not copied by each
+/// change: a read kept it, and moving 20,000 values took 320 ms, where PHP
+/// takes less than one; 200,000 would take over 30 s.
+#[test]
+fn change_read_lists_quickly() {
+    let started_at = std::time::Instant::now();
+    let run_answer = run_both_modes(
+        "read-lists",
+        &[(
+            "main.php",
+            "<?php\nfunction move_items(&$some_list, $n) {\n    while ($n > 0 && $some_list[$n - 1] >= 0) { $some_list[$n] = $some_list[$n - 1]; $n--; }\n}\n$item_list = [];\nfor ($i = 0; $i < 200000; $i++) { $item_list[] = $i; }\nmove_items($item_list, 199999);\n$linked_list = &$item_list;\nfor ($i = 0; $i < 199999; $i++) { $linked_list[$i] = $linked_list[$i + 1]; }\necho $item_list[0], ' ', $item_list[199998], ' ', $item_list[199999], \"\\n\";\n",
+        )],
+    );
+    assert_eq!(run_answer.exit_code, Some(0), "{run_answer:?}");
+    assert_eq!(run_answer.output_text, "0 199998 199998\n");
+    let spent_time = started_at.elapsed();
+    assert!(
+        spent_time < std::time::Duration::from_secs(20),
+        "took {spent_time:?}"
+    );
 }

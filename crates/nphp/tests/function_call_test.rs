@@ -283,6 +283,33 @@ fn stop_where_php_stops() {
     );
 }
 
+/// A function that includes a file which calls it again, without end, runs
+/// out of memory as calls do, in both modes.
+#[test]
+fn stop_endless_includes() {
+    let run_answer = run_both_modes(
+        "endless-includes",
+        &[
+            (
+                "main.php",
+                "<?php\nfunction load_part() { include 'part.php'; return 1; }\necho 'before';\nload_part();\n",
+            ),
+            ("part.php", "<?php\nload_part();\n"),
+        ],
+    );
+    assert_eq!(
+        run_answer.exit_code,
+        Some(FAILURE_EXIT_CODE),
+        "{run_answer:?}"
+    );
+    assert!(
+        run_answer.output_text.starts_with(
+            "before\nFatal error: Allowed memory size of 134217728 bytes exhausted (tried to allocate 80 bytes) in "
+        ),
+        "{run_answer:?}"
+    );
+}
+
 /// Small functions are copied into their callers, and calls of plain
 /// variables run in one step: a failure still names the caller's
 /// variable and line, or the function's line, in both modes.
@@ -410,42 +437,6 @@ fn refuse_before_running() {
                 FAILURE_EXIT_CODE,
                 "",
                 "nphp: not supported: the type \"Store\" (a class) of a function's result in main.php on line 1\n",
-            ),
-        ),
-        (
-            "reference-parameter",
-            "<?php function add_two(&$a) {}\neval('$a = 1;');",
-            (
-                FAILURE_EXIT_CODE,
-                "",
-                "nphp: not supported: a function with \"&\" beside eval, or a file whose name is worked out in main.php on line 1\n",
-            ),
-        ),
-        (
-            "callable",
-            "<?php function add_two($a) {}\nadd_two(...$b, );\nadd_two(...);",
-            (
-                FAILURE_EXIT_CODE,
-                "",
-                "nphp: not supported: a function as a value (\"...\") in main.php on line 3\n",
-            ),
-        ),
-        (
-            "closure",
-            "<?php $add_two = function ($a) {};",
-            (
-                FAILURE_EXIT_CODE,
-                "",
-                "nphp: not supported: a function without a name in main.php on line 1\n",
-            ),
-        ),
-        (
-            "arrow",
-            "<?php $add_two = fn ($a) => $a;",
-            (
-                FAILURE_EXIT_CODE,
-                "",
-                "nphp: not supported: a function without a name in main.php on line 1\n",
             ),
         ),
         (

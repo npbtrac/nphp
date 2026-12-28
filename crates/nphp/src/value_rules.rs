@@ -13,6 +13,7 @@ use core::fmt::Write;
 pub mod float_power;
 
 use crate::array_blocks::{ArrayFailure, ArrayKey, ArrayView, WalkStack, WalkedPair};
+use crate::closure_blocks::ClosureView;
 use crate::name_lists;
 use crate::php_messages::{
     E_USER_DEPRECATED, E_USER_ERROR, E_USER_NOTICE, E_USER_WARNING, NoticeList, ThrownClass,
@@ -29,6 +30,8 @@ pub enum ValueView<'value> {
     TextBytes(&'value [u8]),
     /// An array (epic 18).
     ArrayItems(ArrayView<'value>),
+    /// A closure (epic 19, story 5).
+    ClosureItem(ClosureView<'value>),
 }
 
 /// A number: what arithmetic gives.
@@ -353,6 +356,9 @@ pub fn is_identical(left_view: ValueView<'_>, right_view: ValueView<'_>) -> bool
         (ValueView::TextBytes(left_bytes), ValueView::TextBytes(right_bytes)) => {
             is_same_bytes(left_bytes, right_bytes)
         }
+        (ValueView::ClosureItem(left_closure), ValueView::ClosureItem(right_closure)) => {
+            left_closure.is_same_closure(right_closure)
+        }
         _ => false,
     }
 }
@@ -406,10 +412,16 @@ pub enum OperationFailure {
     ScalarUnset,
     /// A key that is an array (`$list[[]]`): what it was a key for.
     ArrayAsKey(KeyUse),
+    /// [`Self::ArrayAsKey`] of a closure.
+    ClosureAsKey(KeyUse),
     /// `$list[] = 1` past the largest key.
     NextKeyTaken,
+    /// `$closure[0]`, to read or to change.
+    ClosureContainer,
     /// `++` or `--` on an array.
     ArrayStep(StepDirection),
+    /// `++` or `--` on a closure.
+    ClosureStep(StepDirection),
     /// `...<value>` of what is no array: the value as PHP names it, and
     /// whether it is in a call.
     NotUnpacked(&'static str, bool),
@@ -437,12 +449,15 @@ impl OperationFailure {
             OperationFailure::UnsupportedOffset
             | OperationFailure::NotUnpacked(_, true)
             | OperationFailure::ArrayAsKey(_)
+            | OperationFailure::ClosureAsKey(_)
+            | OperationFailure::ClosureStep(_)
             | OperationFailure::ArrayStep(_) => Some(ThrownClass::TypeError),
             OperationFailure::ValueByReference(_)
             | OperationFailure::NotUnpacked(_, false)
             | OperationFailure::EmptyOffsetText
             | OperationFailure::RefusedOffset(_)
             | OperationFailure::ScalarContainer
+            | OperationFailure::ClosureContainer
             | OperationFailure::NextKeyTaken
             | OperationFailure::ScalarUnset => Some(ThrownClass::Error),
             OperationFailure::TextTooLarge
@@ -531,6 +546,21 @@ impl OperationFailure {
                 KeyUse::UnsetKey => "Cannot unset offset of type array on array",
                 KeyUse::PlainKey => "Cannot access offset of type array on array",
             }),
+            OperationFailure::ClosureAsKey(key_use) => message_writer.write_str(match key_use {
+                KeyUse::TextOffset => "Cannot access offset of type Closure on string",
+                KeyUse::PresentTest => "Cannot access offset of type Closure in isset or empty",
+                KeyUse::UnsetKey => "Cannot unset offset of type Closure on array",
+                KeyUse::PlainKey => "Cannot access offset of type Closure on array",
+            }),
+            OperationFailure::ClosureContainer => {
+                message_writer.write_str("Cannot use object of type Closure as array")
+            }
+            OperationFailure::ClosureStep(StepDirection::StepUp) => {
+                message_writer.write_str("Cannot increment Closure")
+            }
+            OperationFailure::ClosureStep(StepDirection::StepDown) => {
+                message_writer.write_str("Cannot decrement Closure")
+            }
             OperationFailure::NextKeyTaken => message_writer.write_str(
                 "Cannot add element to the array as the next element is already occupied",
             ),
@@ -670,6 +700,7 @@ fn find_other_key(
             })
         }
         ValueView::ArrayItems(_) => return Err(OperationFailure::ArrayAsKey(key_use)),
+        ValueView::ClosureItem(_) => return Err(OperationFailure::ClosureAsKey(key_use)),
         // The caller looked at these.
         ValueView::IntegerNumber(key_number) => ArrayKey::WholeNumber(key_number),
         ValueView::TextBytes(_) => ArrayKey::TextKey(b""),
@@ -862,6 +893,7 @@ pub fn check_unset_offset(
                 Err(OperationFailure::RefusedOffset(offset_refusal))
             }
         },
+        ValueView::ClosureItem(_) => Err(OperationFailure::ClosureContainer),
         _ => Err(OperationFailure::ScalarUnset),
     }
 }
@@ -887,7 +919,14 @@ pub fn find_text_offset<'key>(
             _ if read_kind.is_quiet() => return Ok(None),
             _ => return Err(OperationFailure::UnsupportedOffset),
         },
-        ValueView::ArrayItems(_) if read_kind == OffsetReadKind::PresentTest => return Ok(None),
+        ValueView::ArrayItems(_) | ValueView::ClosureItem(_)
+            if read_kind == OffsetReadKind::PresentTest =>
+        {
+            return Ok(None);
+        }
+        ValueView::ClosureItem(_) => {
+            return Err(OperationFailure::ClosureAsKey(KeyUse::TextOffset));
+        }
         ValueView::ArrayItems(_) => {
             return Err(OperationFailure::ArrayAsKey(KeyUse::TextOffset));
         }
@@ -934,7 +973,9 @@ pub fn find_text_offset<'key>(
 /// warning, unless it is `null`; what it gives is `null`.
 #[cold]
 pub fn warn_other_source(source_view: ValueView<'_>, notice_list: &NoticeList) {
-    if source_view != ValueView::NullValue {
+    if let ValueView::ClosureItem(_) = source_view {
+        notice_list.add_notice(ValueNotice::ClosureContainer);
+    } else if source_view != ValueView::NullValue {
         notice_list.add_notice(ValueNotice::NoArraySource(find_type_name(source_view)));
     }
 }
@@ -946,7 +987,9 @@ pub fn warn_other_container(
     is_quiet: bool,
     notice_list: &NoticeList,
 ) {
-    if !is_quiet {
+    if let ValueView::ClosureItem(_) = container_view {
+        notice_list.add_notice(ValueNotice::ClosureContainer);
+    } else if !is_quiet {
         notice_list.add_notice(ValueNotice::NonTextOffset(match container_view {
             ValueView::BooleanValue(true) => "true",
             ValueView::BooleanValue(false) => "false",
@@ -968,6 +1011,7 @@ pub fn check_new_array(
             notice_list.add_notice(ValueNotice::FalseMadeArray);
             Ok(())
         }
+        Some(ValueView::ClosureItem(_)) => Err(OperationFailure::ClosureContainer),
         _ => Err(OperationFailure::ScalarContainer),
     }
 }
@@ -1016,6 +1060,7 @@ pub fn find_type_name(value_view: ValueView<'_>) -> &'static str {
         ValueView::FloatNumber(_) => "float",
         ValueView::TextBytes(_) => "string",
         ValueView::ArrayItems(_) => "array",
+        ValueView::ClosureItem(_) => "Closure",
     }
 }
 
@@ -1058,6 +1103,9 @@ pub fn compute_arithmetic(
             // A string is worked out byte by byte (`is_text_operation`).
             ValueView::TextBytes(_) => return Err(OperationFailure::UnsupportedBitNot("string")),
             ValueView::ArrayItems(_) => return Err(OperationFailure::UnsupportedBitNot("array")),
+            ValueView::ClosureItem(_) => {
+                return Err(OperationFailure::UnsupportedBitNot("Closure"));
+            }
             ValueView::NullValue => return Err(OperationFailure::UnsupportedBitNot("null")),
             ValueView::BooleanValue(true) => {
                 return Err(OperationFailure::UnsupportedBitNot("true"));
@@ -1218,6 +1266,18 @@ pub fn cast_value(
         ValueView::TextBytes(text_bytes) => parse_numeric_text(text_bytes).find_number(),
         ValueView::ArrayItems(array_view) => {
             NumberValue::IntegerNumber((array_view.count_elements() != 0).into())
+        }
+        ValueView::ClosureItem(_) => {
+            match cast_kind {
+                CastKind::IntegerNumber => {
+                    notice_list.add_notice(ValueNotice::ClosureNumber("int"))
+                }
+                CastKind::FloatNumber => {
+                    notice_list.add_notice(ValueNotice::ClosureNumber("float"))
+                }
+                _ => {}
+            }
+            NumberValue::IntegerNumber(1)
         }
         _ => convert_to_number(value_view).unwrap_or(NumberValue::IntegerNumber(0)),
     };
@@ -1478,43 +1538,50 @@ const MATH_CONSTANT_ITEMS: [(&[u8], u64); 17] = [
     (b"M_SQRT3", 0x3ffb_b67a_e858_4caa),
 ];
 
+/// PHP's own constants that nphp has, but for those of
+/// [`MATH_CONSTANT_ITEMS`]. A table takes a tenth of the code that comparing
+/// with each name in turn does.
+const NUMBER_CONSTANT_ITEMS: &[(&[u8], ValueView<'static>)] = &[
+    (b"PHP_INT_MAX", ValueView::IntegerNumber(i64::MAX)),
+    (b"PHP_INT_MIN", ValueView::IntegerNumber(i64::MIN)),
+    (b"PHP_FLOAT_EPSILON", ValueView::FloatNumber(f64::EPSILON)),
+    (b"PHP_FLOAT_MAX", ValueView::FloatNumber(f64::MAX)),
+    (b"PHP_FLOAT_MIN", ValueView::FloatNumber(f64::MIN_POSITIVE)),
+    (b"PHP_FLOAT_DIG", ValueView::IntegerNumber(15)),
+    (b"NAN", ValueView::FloatNumber(f64::NAN)),
+    (b"INF", ValueView::FloatNumber(f64::INFINITY)),
+    (b"PHP_EOL", ValueView::TextBytes(b"\n")),
+    (b"PHP_ROUND_HALF_UP", ValueView::IntegerNumber(1)),
+    (b"PHP_ROUND_HALF_DOWN", ValueView::IntegerNumber(2)),
+    (b"PHP_ROUND_HALF_EVEN", ValueView::IntegerNumber(3)),
+    (b"PHP_ROUND_HALF_ODD", ValueView::IntegerNumber(4)),
+    (b"MT_RAND_MT19937", ValueView::IntegerNumber(0)),
+    (b"COUNT_NORMAL", ValueView::IntegerNumber(0)),
+    (b"COUNT_RECURSIVE", ValueView::IntegerNumber(1)),
+    (b"EXTR_OVERWRITE", ValueView::IntegerNumber(0)),
+    (b"EXTR_SKIP", ValueView::IntegerNumber(1)),
+    (b"EXTR_PREFIX_SAME", ValueView::IntegerNumber(2)),
+    (b"EXTR_PREFIX_ALL", ValueView::IntegerNumber(3)),
+    (b"EXTR_PREFIX_INVALID", ValueView::IntegerNumber(4)),
+    (b"EXTR_PREFIX_IF_EXISTS", ValueView::IntegerNumber(5)),
+    (b"EXTR_IF_EXISTS", ValueView::IntegerNumber(6)),
+    (b"EXTR_REFS", ValueView::IntegerNumber(256)),
+];
+
 /// One of PHP's own constants of numbers that nphp has (epic 17, story 2;
 /// `M_...` and those of `round` and `mt_srand` with epic 20, story 6), by
 /// its name, which is written as PHP writes it.
 pub fn find_number_constant(constant_name: &[u8]) -> Option<ValueView<'static>> {
-    Some(match constant_name {
-        b"PHP_INT_MAX" => ValueView::IntegerNumber(i64::MAX),
-        b"PHP_INT_MIN" => ValueView::IntegerNumber(i64::MIN),
-        b"PHP_FLOAT_EPSILON" => ValueView::FloatNumber(f64::EPSILON),
-        b"PHP_FLOAT_MAX" => ValueView::FloatNumber(f64::MAX),
-        b"PHP_FLOAT_MIN" => ValueView::FloatNumber(f64::MIN_POSITIVE),
-        b"PHP_FLOAT_DIG" => ValueView::IntegerNumber(15),
-        b"NAN" => ValueView::FloatNumber(f64::NAN),
-        b"INF" => ValueView::FloatNumber(f64::INFINITY),
-        b"PHP_EOL" => ValueView::TextBytes(b"\n"),
-        b"PHP_ROUND_HALF_UP" => ValueView::IntegerNumber(1),
-        b"PHP_ROUND_HALF_DOWN" => ValueView::IntegerNumber(2),
-        b"PHP_ROUND_HALF_EVEN" => ValueView::IntegerNumber(3),
-        b"PHP_ROUND_HALF_ODD" => ValueView::IntegerNumber(4),
-        b"MT_RAND_MT19937" => ValueView::IntegerNumber(0),
-        [b'M', b'_', ..] => {
-            let (_, float_bits) = MATH_CONSTANT_ITEMS
-                .iter()
-                .find(|(math_name, _)| *math_name == constant_name)?;
-            ValueView::FloatNumber(f64::from_bits(*float_bits))
-        }
-        b"COUNT_NORMAL" => ValueView::IntegerNumber(0),
-        b"COUNT_RECURSIVE" => ValueView::IntegerNumber(1),
-        b"EXTR_OVERWRITE" => ValueView::IntegerNumber(0),
-        b"EXTR_SKIP" => ValueView::IntegerNumber(1),
-        b"EXTR_PREFIX_SAME" => ValueView::IntegerNumber(2),
-        b"EXTR_PREFIX_ALL" => ValueView::IntegerNumber(3),
-        b"EXTR_PREFIX_INVALID" => ValueView::IntegerNumber(4),
-        b"EXTR_PREFIX_IF_EXISTS" => ValueView::IntegerNumber(5),
-        b"EXTR_IF_EXISTS" => ValueView::IntegerNumber(6),
-        b"EXTR_REFS" => ValueView::IntegerNumber(256),
-        _ => return None,
-    })
+    if constant_name.starts_with(b"M_") {
+        let (_, float_bits) = MATH_CONSTANT_ITEMS
+            .iter()
+            .find(|(math_name, _)| *math_name == constant_name)?;
+        return Some(ValueView::FloatNumber(f64::from_bits(*float_bits)));
+    }
+    NUMBER_CONSTANT_ITEMS
+        .iter()
+        .find(|(listed_name, _)| *listed_name == constant_name)
+        .map(|(_, constant_value)| *constant_value)
 }
 
 /// `left ** right` on two whole numbers, as PHP works it out
@@ -1734,6 +1801,8 @@ pub enum StepOutcome {
     /// A string that is not a number, `++`: the next string, as
     /// [`increment_text`] makes it.
     IncrementedText,
+    /// A closure, which PHP refuses ([`OperationFailure::ClosureStep`]).
+    RefusedClosure,
     /// An array, which PHP refuses ([`OperationFailure::ArrayStep`]).
     RefusedArray,
 }
@@ -1778,6 +1847,7 @@ pub fn step_value(
             StepOutcome::IncrementedText
         }
         ValueView::ArrayItems(_) => StepOutcome::RefusedArray,
+        ValueView::ClosureItem(_) => StepOutcome::RefusedClosure,
         // PHP makes `null` 1 on `++`; `null--` only warns, and stays null.
         ValueView::NullValue if step_direction == StepDirection::StepUp => {
             StepOutcome::SteppedNumber(NumberValue::IntegerNumber(1))
@@ -1873,7 +1943,9 @@ pub fn convert_to_integer_argument(
             }
             _ => Err(refuse_argument(argument_spot, value_view)),
         },
-        ValueView::ArrayItems(_) => Err(refuse_argument(argument_spot, value_view)),
+        ValueView::ArrayItems(_) | ValueView::ClosureItem(_) => {
+            Err(refuse_argument(argument_spot, value_view))
+        }
     }
 }
 
@@ -1935,6 +2007,7 @@ pub fn convert_to_boolean(value_view: ValueView<'_>) -> bool {
         ValueView::FloatNumber(float_value) => float_value != 0.0,
         ValueView::TextBytes(text_bytes) => !(text_bytes.is_empty() || text_bytes == b"0"),
         ValueView::ArrayItems(array_view) => array_view.count_elements() != 0,
+        ValueView::ClosureItem(_) => true,
     }
 }
 
@@ -1976,7 +2049,9 @@ pub fn compare_text_order(left_bytes: &[u8], right_bytes: &[u8]) -> i8 {
 /// `left < right`, 0 when they are equal (`==`), above 0 otherwise, and
 /// also when a float is NAN (so `<`, `==` and `>` are all false).
 pub fn compare_loosely(left_view: ValueView<'_>, right_view: ValueView<'_>) -> i8 {
-    use ValueView::{ArrayItems, BooleanValue, FloatNumber, IntegerNumber, NullValue, TextBytes};
+    use ValueView::{
+        ArrayItems, BooleanValue, ClosureItem, FloatNumber, IntegerNumber, NullValue, TextBytes,
+    };
     match (left_view, right_view) {
         (IntegerNumber(left_integer), IntegerNumber(right_integer)) => {
             compare_ordered(left_integer, right_integer)
@@ -2017,6 +2092,19 @@ pub fn compare_loosely(left_view: ValueView<'_>, right_view: ValueView<'_>) -> i
         (ArrayItems(left_array), ArrayItems(right_array)) => {
             compare_arrays(left_array, right_array, false)
         }
+        // Two closures have no order; a closure is above an array and a
+        // string, and 1 beside a number.
+        (ClosureItem(left_closure), ClosureItem(right_closure)) => {
+            i8::from(!left_closure.is_equal_closure(right_closure))
+        }
+        (ClosureItem(_), IntegerNumber(_) | FloatNumber(_)) => {
+            compare_loosely(IntegerNumber(1), right_view)
+        }
+        (IntegerNumber(_) | FloatNumber(_), ClosureItem(_)) => {
+            compare_loosely(left_view, IntegerNumber(1))
+        }
+        (ClosureItem(_), _) => 1,
+        (_, ClosureItem(_)) => -1,
         // An array is above anything that is none.
         (ArrayItems(_), _) => 1,
         (_, ArrayItems(_)) => -1,
@@ -2288,7 +2376,7 @@ pub fn convert_to_number(value_view: ValueView<'_>) -> Option<NumberValue> {
             TextNumber::WholeText(number_value) => Some(number_value),
             _ => None,
         },
-        ValueView::ArrayItems(_) => None,
+        ValueView::ArrayItems(_) | ValueView::ClosureItem(_) => None,
     }
 }
 
@@ -2330,6 +2418,10 @@ pub fn format_value<'value>(
         ValueView::ArrayItems(_) => {
             notice_list.add_notice(ValueNotice::ArrayText);
             b"Array"
+        }
+        ValueView::ClosureItem(_) => {
+            notice_list.add_notice(ValueNotice::ClosureText);
+            b""
         }
     }
 }
@@ -2403,7 +2495,7 @@ pub fn read_plain_number(value_view: ValueView) -> Option<NumberValue> {
             TextNumber::WholeText(number_value) => Some(number_value),
             _ => None,
         },
-        ValueView::ArrayItems(_) => None,
+        ValueView::ArrayItems(_) | ValueView::ClosureItem(_) => None,
     }
 }
 
@@ -5375,6 +5467,23 @@ pub fn match_upper_bytes(text_number: u64) -> u64 {
         & (BYTE_ONES << 7)
 }
 
+/// The number a call of a closure has, which says where its block is: no
+/// function's own number is as large.
+pub fn number_closure(closure_view: ClosureView<'_>) -> i64 {
+    CLOSURE_NUMBER_BASE | closure_view.find_address() as i64
+}
+
+/// The block of the closure a number of [`number_closure`] is; `None` for
+/// any other function's.
+#[inline(always)]
+pub fn find_closure_address(function_number: i64) -> Option<u64> {
+    (function_number >= CLOSURE_NUMBER_BASE)
+        .then_some((function_number & !CLOSURE_NUMBER_BASE) as u64)
+}
+
+/// Past every address: Linux gives a process those below 2^47.
+pub const CLOSURE_NUMBER_BASE: i64 = 1 << 60;
+
 /// What a value names, when a function is looked for by it: the
 /// function's number (its index, or one of nphp's own), `None` when
 /// `function_exists` or `is_callable` find nothing, or why the call
@@ -5389,6 +5498,14 @@ pub fn find_named_function<'name>(
 ) -> Result<Option<i64>, FunctionFailure<'name>> {
     let name_bytes = match (name_view, find_kind) {
         (ValueView::TextBytes(name_bytes), _) => name_bytes,
+        (ValueView::ClosureItem(closure_view), _) if find_kind != FindKind::ExistsCheck => {
+            return Ok(Some(number_closure(closure_view)));
+        }
+        (ValueView::ArrayItems(callback_view), _) if names_closure_method(callback_view) => {
+            return Err(FunctionFailure::MissingForm(
+                "a closure's method as a function ([$closure, 'method'])",
+            ));
+        }
         // `is_callable` finds no method either: nphp has no classes yet.
         (ValueView::ArrayItems(callback_view), _) if find_kind != FindKind::CallableCheck => {
             return Err(fail_array_callback(callback_view, find_kind));
@@ -5476,6 +5593,19 @@ pub fn find_named_function<'name>(
         }
         (Some(function_number), _) => Ok(Some(function_number)),
     }
+}
+
+/// Whether an array names a method of a closure: `[$closure, '__invoke']`.
+#[cold]
+fn names_closure_method(callback_view: ArrayView<'_>) -> bool {
+    let find_member = |key_number| {
+        callback_view
+            .find_item(ArrayKey::WholeNumber(key_number))
+            .map(|item_value| item_value.view_value())
+    };
+    callback_view.count_elements() == 2
+        && matches!(find_member(0), Some(ValueView::ClosureItem(_)))
+        && matches!(find_member(1), Some(ValueView::TextBytes(_)))
 }
 
 /// Why an array can't be called: `['Name', 'method']` names a class, which
@@ -5569,7 +5699,7 @@ pub fn convert_exit_argument<'text>(
         Some(ValueView::IntegerNumber(integer_value)) => integer_value,
         Some(ValueView::BooleanValue(boolean_value)) => i64::from(boolean_value),
         // Refused before ([`refuse_own_argument`]).
-        Some(ValueView::ArrayItems(_)) => 0,
+        Some(ValueView::ArrayItems(_) | ValueView::ClosureItem(_)) => 0,
     };
     ExitRequest::GiveStatus(status_number as u8)
 }
@@ -5638,7 +5768,7 @@ pub fn refuse_own_argument<'value>(
     let refused_index = (0..argument_count).find(|&argument_index| {
         find_own_parameter(function_number, argument_index).is_some_and(|(_, type_name)| {
             match find_argument(argument_index) {
-                ValueView::ArrayItems(_) => true,
+                ValueView::ArrayItems(_) | ValueView::ClosureItem(_) => true,
                 argument_view => is_strict && !is_type_named(type_name, argument_view),
             }
         })
@@ -5685,6 +5815,8 @@ fn is_type_named(type_name: &str, value_view: ValueView<'_>) -> bool {
         ValueView::FloatNumber(_) => b'f',
         ValueView::TextBytes(_) => b's',
         ValueView::ArrayItems(_) => b'a',
+        // None of them takes one.
+        ValueView::ClosureItem(_) => b'C',
     };
     let mut starts_name = true;
     type_name.bytes().any(|name_byte| {
@@ -6354,6 +6486,15 @@ fn write_shown_name(name_bytes: &[u8], message_writer: &mut impl Write) -> core:
         message_writer.write_str("...")?;
     }
     Ok(())
+}
+
+/// The start of the names of the variables that hold a closure's `static`
+/// ones, which no list of variables shows.
+pub const CLOSURE_STATIC_MARK: &str = "\0static ";
+
+/// Whether a list of a scope's variables has this one.
+pub fn is_listed_name(name_bytes: &[u8]) -> bool {
+    !name_bytes.starts_with(CLOSURE_STATIC_MARK.as_bytes())
 }
 
 #[cfg(test)]

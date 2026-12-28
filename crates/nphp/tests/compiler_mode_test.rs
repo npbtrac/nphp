@@ -761,7 +761,7 @@ fn refuse_like_interpreter_mode() {
     let test_folder = create_test_folder("refuse");
     std::fs::write(
         test_folder.join("main.php"),
-        "<?php\n$a = 1;\necho $a |> 1;",
+        "<?php\n$a = 1;\necho $a |= new B;",
     )
     .expect("test file");
     let interpreter_output = run_nphp_in(&test_folder, &["main.php"]);
@@ -770,28 +770,17 @@ fn refuse_like_interpreter_mode() {
     assert_eq!(compile_output.stderr, interpreter_output.stderr);
     assert_eq!(
         String::from_utf8_lossy(&compile_output.stderr),
-        "nphp: not supported: the operator \"|>\" in main.php on line 3\n"
+        "nphp: not supported: the keyword \"new\" in main.php on line 3\n"
     );
     assert!(!test_folder.join("main").exists());
-    // References to what a call gives and to variables found by their
-    // names, objects, classes, constants and the forms the list leaves
-    // out.
+    // References to what a call gives, objects, classes, constants and the forms the list leaves out.
     for (script_text, refusal_text) in [
         (
             "<?php function f() { return [1]; } [&$a, $b] = f();",
             "a reference (\"&\") to an element of what a call gives",
         ),
-        (
-            "<?php $a = 'b'; $c = &$$a;",
-            "a reference (\"&\") to a variable found by its name",
-        ),
-        (
-            "<?php $a = &$b; eval('$a = 1;');",
-            "\"&\", global or static beside eval, or a file whose name is worked out",
-        ),
         ("<?php $a = new Foo();", "the keyword \"new\""),
         ("<?php class A {}", "the keyword \"class\""),
-        ("<?php $f = function () {};", "a function without a name"),
         ("<?php $a = 1; echo $a->b;", "the operator \"->\""),
         ("<?php A::b();", "the name \"A\""),
         ("<?php echo PHP_VERSION;", "the constant PHP_VERSION"),
@@ -1042,7 +1031,11 @@ fn keep_small_program() {
         // through wherever a value of any type is read, compared, copied
         // or let go of. This script runs none of it; the pages it does
         // run hold 16 to 24 KB more.
-        program_bytes.len() < 248 * 1024,
+        // Story 5 adds closures, a tenth kind of value: one more place in
+        // the tables by which code goes on for a value's kind (3 KB, which
+        // takes the constant data to one more page; 249.9 KB in all). The
+        // code itself is 2 KB smaller.
+        program_bytes.len() < 251 * 1024,
         "the file is {} bytes",
         program_bytes.len()
     );
@@ -1098,8 +1091,9 @@ fn keep_small_program() {
         // Improvement 18.3 adds its code named above and, in the fixed
         // memory, the 32 recent places of large tables, the strings of
         // short keys and the last missed key (0.5 KB; 373.1 KB in all).
-        // Epic 19, story 3 adds its code named above (393 KB in all).
-        memory_total < 395 * 1024,
+        // Epic 19, story 3 adds its code named above (393 KB in all),
+        // and story 5 the page of its tables (396.4 KB in all).
+        memory_total < 398 * 1024,
         "the program asks for {memory_total} bytes"
     );
 }

@@ -1205,10 +1205,6 @@ fn refuse_scope_forms() {
             "extract() with EXTR_REFS is not supported by nphp yet",
         ),
         (
-            "$first_value = &$GLOBALS['a'];",
-            "not supported: a reference (\"&\")",
-        ),
-        (
             "extract(['_GET' => 1]);",
             "the variable $_GET is an array in PHP, which nphp doesn't support yet",
         ),

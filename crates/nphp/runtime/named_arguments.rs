@@ -14,7 +14,8 @@
 
 use core::fmt::Write;
 
-use crate::native_layout::CALL_RULE_ADDRESS;
+use crate::closure_calls::{enter_closure, resolve_closure};
+use crate::native_layout::{CALL_RULE_ADDRESS, PLACE_PATH_OFFSET};
 use crate::value_types::CallRule;
 use crate::function_names::{find_function_number, find_function_record};
 use crate::native_layout::{
@@ -51,6 +52,7 @@ unsafe fn find_parameter_place(
     function_number: i64,
     argument_name: &[u8],
 ) -> Option<ParameterPlace> {
+    let function_number = resolve_closure(function_number);
     if function_number < 0 {
         return find_own_place(function_number, argument_name);
     }
@@ -201,7 +203,7 @@ pub unsafe extern "C" fn nphp_place_arguments(
     let named_state = unsafe { &mut *named_state };
     let name_list = NameList { list_start };
     let first_cell = named_state.argument_cells as *const ValueCell;
-    let mut function_number = named_state.function_number;
+    let mut function_number = enter_closure(named_state.function_number);
     named_state.place_block = 0;
     named_state.user_cells = 0;
     named_state.user_names = 0;
@@ -220,7 +222,7 @@ pub unsafe extern "C" fn nphp_place_arguments(
         // Safety: as this function's contract.
         match unsafe { find_user_function(&mut left_values, function_table, switch_base) } {
             Ok(found_places) => {
-                function_number = found_places.function_number;
+                function_number = enter_closure(found_places.function_number);
                 user_places = Some(found_places);
             }
             Err(message_length) => return message_length,
@@ -604,11 +606,12 @@ pub unsafe extern "C" fn nphp_write_few_arguments(
 
 /// A record of a place, as nphp writes one in the constant data
 /// (`runtime/stop_reports.rs`): the line, the length of the file's part
-/// below the site's root, 8 bytes for no copied call, the part. It stays:
-/// the script ends with it. Null when there is no memory for it, which
+/// below the site's root, 8 bytes for no copied call, the part's address;
+/// here the part follows. It stays: the script ends with it. Null when there is no memory for it, which
 /// says the place the script stops at.
 fn create_place_record(site_part: &[u8], line_number: u32) -> *const u8 {
-    let place_block = allocate_uncounted(16 + site_part.len() as u64);
+    const PART_OFFSET: usize = PLACE_PATH_OFFSET + 8;
+    let place_block = allocate_uncounted((PART_OFFSET + site_part.len()) as u64);
     if place_block.is_null() {
         return core::ptr::null();
     }
@@ -619,7 +622,9 @@ fn create_place_record(site_part: &[u8], line_number: u32) -> *const u8 {
         (record_start as *mut u32).write_unaligned(line_number);
         (record_start.add(4) as *mut u32).write_unaligned(site_part.len() as u32);
         (record_start.add(8) as *mut u64).write_unaligned(0);
-        core::ptr::copy_nonoverlapping(site_part.as_ptr(), record_start.add(16), site_part.len());
+        let part_start = record_start.add(PART_OFFSET);
+        (record_start.add(PLACE_PATH_OFFSET) as *mut u64).write_unaligned(part_start as u64);
+        core::ptr::copy_nonoverlapping(site_part.as_ptr(), part_start, site_part.len());
         record_start
     }
 }

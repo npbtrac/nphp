@@ -26,12 +26,14 @@ pub const RUNTIME_ADDRESS: u64 = CODE_ADDRESS + 0x1000;
 pub const DATA_ADDRESS: u64 = 0x4000_0000;
 /// Where the runtime's piece for variables found by name
 /// (`runtime/names_runtime.rs`) is loaded, in a program that has one:
-/// 1 MiB below the program's memory.
-pub const NAMES_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x10_0000;
+/// 1 MiB below the program's memory, but for 16 KiB: of its 88 KiB of
+/// constant data, what most programs read is in the last 40 (`build.rs`),
+/// and Linux maps 64 KiB at a time, from a multiple of 64 KiB on.
+pub const NAMES_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x10_0000 + 0x4000;
 /// Where the runtime's piece for PHP's functions on numbers
 /// (`runtime/numbers_runtime.rs`) is loaded, in a program that can call
 /// one: the 1 MiB below the piece for names.
-pub const NUMBERS_RUNTIME_ADDRESS: u64 = NAMES_RUNTIME_ADDRESS - 0x10_0000;
+pub const NUMBERS_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x20_0000;
 /// Where the runtime's piece for PHP's functions on arrays
 /// (`runtime/arrays_runtime.rs`) is loaded, in a program that can call one:
 /// the 1 MiB below the piece for numbers.
@@ -267,11 +269,18 @@ const _: () = assert!(HASH_SEED_FIELD + 16 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE
 pub const STRICT_SCOPE_USE: u64 = 0x100;
 /// The script's own scope (epic 18, story 6): the address of its first
 /// variable and of its table of names, 0 in a program that finds none of
-/// its variables by name; then whether a function of the program can reach
-/// them through `$GLOBALS`, or run code that arrives, which can (not 0).
+/// its variables by name; then what the runtime's piece for `eval` has to
+/// know of the program ([`REACHES_GLOBALS_USE`] and the two after it).
 pub const GLOBAL_BASE_FIELD: u32 = CALL_RULE_FIELD + 8;
 pub const GLOBAL_TABLE_FIELD: u32 = CALL_RULE_FIELD + 16;
 pub const GLOBAL_USE_FIELD: u32 = CALL_RULE_FIELD + 24;
+/// A function of the program can reach the script's variables through
+/// `$GLOBALS`, or run code that arrives, which can.
+pub const REACHES_GLOBALS_USE: u64 = 1;
+/// One may give one of those a reference (`ScriptProgram::links_globals`).
+pub const LINKS_GLOBALS_USE: u64 = 2;
+/// The program makes references at all.
+pub const MAKES_REFERENCES_USE: u64 = 4;
 pub const GLOBAL_BASE_ADDRESS: u64 = DATA_ADDRESS + GLOBAL_BASE_FIELD as u64;
 pub const GLOBAL_TABLE_ADDRESS: u64 = DATA_ADDRESS + GLOBAL_TABLE_FIELD as u64;
 pub const GLOBAL_USE_ADDRESS: u64 = DATA_ADDRESS + GLOBAL_USE_FIELD as u64;
@@ -346,6 +355,25 @@ pub const WALK_RECORD_ADDRESS: u64 = DATA_ADDRESS + WALK_RECORD_FIELD as u64;
 /// (`UserCall` in `runtime/value_cells.rs`): right only until something
 /// else is called, so the extension's piece reads it first.
 pub const USER_CALL_FIELD: u32 = WALK_RECORD_FIELD + 8;
+/// In place of the length of a name in the table of the script's
+/// functions: that of a closure, which no name finds.
+pub const HIDDEN_NAME_LENGTH: u32 = u32::MAX;
+/// In the table of the script's functions: with the length of a
+/// parameter's name, that it is `&$name`; with the count of the parameters
+/// a call must give, that the function has `&...$rest`, and that it gives a
+/// reference.
+pub const SHARED_PARAMETER_FLAG: u32 = 1 << 31;
+pub const SHARED_REST_FLAG: u32 = 1 << 30;
+pub const SHARED_RESULT_FLAG: u32 = 1 << 31;
+/// The address of the closure called last, whose values its function
+/// takes when it starts (epic 19, story 5).
+pub const CALLED_CLOSURE_FIELD: u32 = USER_CALL_FIELD + 8;
+pub const CALLED_CLOSURE_ADDRESS: u64 = DATA_ADDRESS + CALLED_CLOSURE_FIELD as u64;
+/// The routine of the piece for `eval` that finds the functions of the
+/// closures of code from `eval`; 0 until that piece starts.
+pub const EVAL_CLOSURE_FIELD: u32 = CALLED_CLOSURE_FIELD + 8;
+pub const EVAL_CLOSURE_ADDRESS: u64 = DATA_ADDRESS + EVAL_CLOSURE_FIELD as u64;
+const _: () = assert!(EVAL_CLOSURE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 #[allow(dead_code)]
 pub const USER_CALL_ADDRESS: u64 = DATA_ADDRESS + USER_CALL_FIELD as u64;
 /// The fields of the heap, of arrays, of scopes, of the piece for
@@ -438,13 +466,16 @@ pub const FLOAT_TAG: u8 = 5;
 pub const TEXT_TAG: u8 = 6;
 /// An array (epic 18): its payload is its block ([`crate::array_blocks`]).
 /// The types whose payload is a counted block are those from [`TEXT_TAG`]
-/// to [`REFERENCE_TAG`], so one comparison finds them.
+/// to [`CLOSURE_TAG`], so one comparison finds them.
 pub const ARRAY_TAG: u8 = 7;
 /// A reference (`&`, epic 19): its payload is its block
 /// ([`crate::reference_blocks`]). Only a variable used with `&` has it.
 pub const REFERENCE_TAG: u8 = ARRAY_TAG + 1;
+/// A closure (epic 19): its payload is its block
+/// ([`crate::closure_blocks`]).
+pub const CLOSURE_TAG: u8 = REFERENCE_TAG + 1;
 /// The first tag past those of values.
-pub const FIRST_OTHER_TAG: u8 = REFERENCE_TAG + 1;
+pub const FIRST_OTHER_TAG: u8 = CLOSURE_TAG + 1;
 /// Not a value: the hidden cell of a scope that has made variables by
 /// name (`$$name = ...`), whose payload is where they are kept.
 pub const STORE_TAG: u8 = 0x40;
@@ -465,6 +496,9 @@ pub const GIVEN_COUNT_SLOT: u32 = u32::MAX - 1;
 pub const STRICT_PLACE_FLAG: u32 = 1 << 31;
 pub const INTERNAL_PLACE_FLAG: u32 = 1 << 30;
 pub const PLACE_LENGTH_MASK: u32 = INTERNAL_PLACE_FLAG - 1;
+
+/// Where a place's record has the address of its file's path.
+pub const PLACE_PATH_OFFSET: usize = 16;
 
 /// The use count of a string that is never freed: one written in the
 /// script, kept in the program's constant data.

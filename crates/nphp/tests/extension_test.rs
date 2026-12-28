@@ -28,6 +28,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long building nphp may take.
@@ -86,9 +87,14 @@ impl Drop for TestFolder {
 }
 
 impl TestFolder {
+    /// Tests that run at once may ask for one name: each folder has a number.
     fn create_folder(folder_name: &str) -> TestFolder {
-        let folder_path =
-            std::env::temp_dir().join(format!("nphp-calls-{}-{folder_name}", std::process::id()));
+        static FOLDER_COUNT: AtomicUsize = AtomicUsize::new(0);
+        let folder_number = FOLDER_COUNT.fetch_add(1, Ordering::Relaxed);
+        let folder_path = std::env::temp_dir().join(format!(
+            "nphp-calls-{}-{folder_number}-{folder_name}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&folder_path);
         std::fs::create_dir_all(&folder_path).expect("a folder");
         TestFolder { folder_path }
@@ -176,15 +182,14 @@ fn run_together<Item: Sync, Given: Send>(
     given_items: &[Item],
     run_item: impl Fn(usize, &Item) -> Given + Sync,
 ) -> Vec<Given> {
-    let next_index = std::sync::atomic::AtomicUsize::new(0);
+    let next_index = AtomicUsize::new(0);
     let mut found_items: Vec<(usize, Given)> = std::thread::scope(|thread_scope| {
         let run_threads: Vec<_> = (0..WORKER_COUNT)
             .map(|_| {
                 thread_scope.spawn(|| {
                     let mut thread_items = Vec::new();
                     loop {
-                        let item_index =
-                            next_index.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let item_index = next_index.fetch_add(1, Ordering::Relaxed);
                         let Some(given_item) = given_items.get(item_index) else {
                             return thread_items;
                         };
