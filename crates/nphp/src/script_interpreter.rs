@@ -65,6 +65,8 @@ use crate::php_settings::{
 };
 #[cfg(not(nphp_runtime))]
 use crate::quick_arrays::call_quick_array;
+#[cfg(not(nphp_runtime))]
+use crate::quick_texts::call_quick_text;
 use crate::random_source::{RandomSource, measure_range};
 use crate::reference_blocks::{ReferenceValue, SpreadSharing, find_unbuilt_text};
 use crate::scope_names::{ScopeNames, find_name_key, sort_by_order};
@@ -15633,7 +15635,15 @@ impl<'run> ScriptInterpreter<'run> {
             is_strict: call_bits & STRICT_CALL_BIT != 0,
         };
         #[cfg(not(nphp_runtime))]
-        if let Some(given_value) = &mut call_quick_target(
+        if is_text_function(array_call.function_number) {
+            if let Some(given_value) =
+                self.call_text_quickly(target_slot, array_call, argument_items)
+            {
+                release_call_operands(&mut self.slot_cells, argument_items, call_bits);
+                self.write_slot(target_slot, given_value);
+                return Ok(());
+            }
+        } else if let Some(given_value) = &mut call_quick_target(
             array_call,
             (&mut self.slot_cells, target_slot),
             self.constant_values,
@@ -15683,6 +15693,56 @@ impl<'run> ScriptInterpreter<'run> {
         };
         release_call_operands(&mut self.slot_cells, argument_items, call_bits);
         self.give_call_result(target_slot, given_value)
+    }
+
+    /// [`call_quick_text`] with the values of a call's operands. A short
+    /// string only the target has is made that of the new one.
+    #[cfg(not(nphp_runtime))]
+    #[inline(always)]
+    fn call_text_quickly(
+        &mut self,
+        target_slot: u32,
+        text_call: ArrayCall,
+        argument_items: &[PartOperand],
+    ) -> Option<ScriptValue> {
+        let reads_target = argument_items
+            .iter()
+            .any(|argument_operand| argument_operand.find_slot() == Some(target_slot));
+        let mut spare_value = match &mut self.slot_cells[target_slot as usize] {
+            target_cell @ ScriptValue::TextString(_) if !reads_target => target_cell.take_value(),
+            _ => ScriptValue::NoValue,
+        };
+        let mut argument_cells = [&ScriptValue::NoValue; SHORT_ARGUMENT_COUNT];
+        for (argument_cell, argument_operand) in argument_cells.iter_mut().zip(argument_items) {
+            *argument_cell = match argument_operand.find_slot() {
+                Some(slot_index) => &self.slot_cells[slot_index as usize],
+                None => &self.constant_values[argument_operand.find_constant_index()],
+            };
+        }
+        let has_values = argument_cells[..argument_items.len()]
+            .iter()
+            .all(|argument_cell| !matches!(argument_cell, ScriptValue::NoValue));
+        let given_item = has_values.then_some(()).and_then(|()| {
+            call_quick_text(
+                text_call,
+                |argument_index| {
+                    view_argument(argument_cells[argument_index as usize % SHORT_ARGUMENT_COUNT])
+                },
+                |made_bytes| {
+                    if let ScriptValue::TextString(spare_text) = &mut spare_value
+                        && (spare_text.replace_short(&[made_bytes], made_bytes.len())
+                            || spare_text.replace_long(&[made_bytes], made_bytes.len()))
+                    {
+                        return Some(spare_value.take_value());
+                    }
+                    TextValue::copy_bytes(made_bytes).map(ScriptValue::TextString)
+                },
+            )
+        });
+        if given_item.is_none() && !matches!(spare_value, ScriptValue::NoValue) {
+            self.slot_cells[target_slot as usize] = spare_value;
+        }
+        given_item
     }
 
     /// Calls a function of an extension with the values of these slots,

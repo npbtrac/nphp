@@ -3,6 +3,7 @@
 //! value's payload and its tag: for the piece of the runtime for them
 //! (`texts_runtime.rs`), and for the one for `eval`, which has them too.
 
+use crate::array_items::ItemValue;
 use crate::error_handlers::LATE_OUTPUT_FLAG;
 use crate::native_layout::{DATA_ADDRESS, FAILED_CALL_TAG, OUTPUT_LINK_FIELD, PENDING_ADDRESS};
 use crate::number_cells::{NumberPair, give_pair};
@@ -42,15 +43,19 @@ pub(crate) fn call_text_cells<'cell>(
     read_argument: &dyn Fn(u32) -> ValueView<'cell>,
 ) -> NumberPair {
     match call_text_function(text_call, read_argument, &mut ProgramOutlet) {
-        Ok(given_item) => {
-            let given_cell = given_item.into_cell();
-            give_pair(given_cell.cell_payload, given_cell.cell_tag as u8)
-        }
+        Ok(given_item) => give_item(given_item),
         Err(function_failure) => {
             let message_length = write_text_failure(text_call, function_failure, read_argument);
             give_pair(message_length, FAILED_CALL_TAG)
         }
     }
+}
+
+/// A value's payload and its tag, for the compiled code.
+#[inline(always)]
+pub(crate) fn give_item(given_item: ItemValue) -> NumberPair {
+    let given_cell = given_item.into_cell();
+    give_pair(given_cell.cell_payload, given_cell.cell_tag as u8)
 }
 
 /// Prints bytes with the program's own routine.

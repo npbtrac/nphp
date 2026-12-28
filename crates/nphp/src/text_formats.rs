@@ -747,7 +747,7 @@ impl Write for FloatText {
 /// bits. The float is a whole number of 53 bits times a power of two, so
 /// 128 bits hold every digit of the product.
 #[inline(always)]
-fn scale_exactly(size_value: f64, decimal_count: usize) -> Option<u64> {
+pub(crate) fn scale_exactly(size_value: f64, decimal_count: usize) -> Option<u64> {
     let ten_power = u128::from(*TEN_WHOLE_POWERS.get(decimal_count)?);
     let float_bits = size_value.to_bits();
     let exponent_bits = (float_bits >> 52) as i32;
@@ -777,7 +777,7 @@ fn scale_exactly(size_value: f64, decimal_count: usize) -> Option<u64> {
 }
 
 /// 10^0 to 10^15.
-const TEN_WHOLE_POWERS: [u64; 16] = {
+pub(crate) const TEN_WHOLE_POWERS: [u64; 16] = {
     let mut power_items = [1; 16];
     let mut power_index = 1;
     while power_index < power_items.len() {

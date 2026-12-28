@@ -1481,12 +1481,15 @@ pub fn parse_numeric_text(text_bytes: &[u8]) -> TextNumber {
             byte_offset = exponent_offset + exponent_digits;
         }
     }
-    // Only ASCII so far, so this is text.
-    let number_text = core::str::from_utf8(&text_bytes[number_start..byte_offset]).unwrap_or("0");
-    let number_value = match number_text.parse::<i64>() {
-        Ok(integer_value) if !is_float => NumberValue::IntegerNumber(integer_value),
-        _ => NumberValue::FloatNumber(number_text.parse::<f64>().unwrap_or(0.0)),
-    };
+    let number_bytes = &text_bytes[number_start..byte_offset];
+    let number_value = read_short_number(number_bytes).unwrap_or_else(|| {
+        // Only ASCII so far, so this is text.
+        let number_text = core::str::from_utf8(number_bytes).unwrap_or("0");
+        match number_text.parse::<i64>() {
+            Ok(integer_value) if !is_float => NumberValue::IntegerNumber(integer_value),
+            _ => NumberValue::FloatNumber(number_text.parse::<f64>().unwrap_or(0.0)),
+        }
+    });
     while byte_offset < text_bytes.len() && is_space(text_bytes[byte_offset]) {
         byte_offset += 1;
     }
@@ -1503,7 +1506,8 @@ static SHORT_POWERS: [f64; 16] = [
 ];
 
 /// The number of a string of digits only, or of up to 15 digits with a `.`
-/// before, between or after them: most of the numbers in strings. Both the
+/// before, between or after them: most of the numbers in strings. `None` for
+/// any other string. Both the
 /// digits as a whole number and the power of ten are floats with nothing
 /// rounded, so their quotient is the float nearest to the number.
 #[inline(always)]

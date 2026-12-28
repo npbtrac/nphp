@@ -72,6 +72,13 @@ pub(crate) fn call_text_function<'value>(
             "sscanf() with variables, called by a name found while the script runs,",
         ));
     }
+    // Asked first with how many variables there are alone, for what
+    // `quick_texts.rs` reads: `null` has the call ask again.
+    if text_call.function_number == SCAN_VARIABLES_FUNCTION
+        && matches!(read_argument(2), ValueView::IntegerNumber(_))
+    {
+        return Ok(ItemValue::NULL_VALUE);
+    }
     let argument_reader = ArgumentReader {
         own_function,
         argument_count: text_call.argument_count,

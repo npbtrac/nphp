@@ -21,9 +21,9 @@ fn refuse_format(error_message: &'static str) -> FunctionFailure<'static> {
 
 /// Bytes read one by one, which end with zeros.
 #[derive(Clone, Copy)]
-struct ByteReader<'text> {
+pub(crate) struct ByteReader<'text> {
     text_bytes: &'text [u8],
-    text_offset: usize,
+    pub(crate) text_offset: usize,
 }
 
 impl<'text> ByteReader<'text> {
@@ -38,23 +38,34 @@ impl<'text> ByteReader<'text> {
         }
     }
 
+    /// One that reads zero bytes too.
     #[inline(always)]
-    fn peek_byte(&self) -> u8 {
+    pub(crate) fn create_whole(text_bytes: &'text [u8]) -> ByteReader<'text> {
+        ByteReader {
+            text_bytes,
+            text_offset: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn peek_byte(&self) -> u8 {
         self.text_bytes.get(self.text_offset).copied().unwrap_or(0)
     }
 
     #[inline(always)]
-    fn read_byte(&mut self) -> u8 {
+    pub(crate) fn read_byte(&mut self) -> u8 {
         let next_byte = self.peek_byte();
         self.text_offset += 1;
         next_byte
     }
 
-    fn is_ended(&self) -> bool {
+    #[inline(always)]
+    pub(crate) fn is_ended(&self) -> bool {
         self.text_offset >= self.text_bytes.len()
     }
 
-    fn skip_spaces(&mut self) {
+    #[inline(always)]
+    pub(crate) fn skip_spaces(&mut self) {
         while is_space(self.peek_byte()) {
             self.text_offset += 1;
         }
@@ -109,7 +120,8 @@ impl<'text> ByteReader<'text> {
     }
 }
 
-fn is_space(text_byte: u8) -> bool {
+#[inline(always)]
+pub(crate) fn is_space(text_byte: u8) -> bool {
     matches!(text_byte, b' ' | b'\t'..=b'\r')
 }
 
@@ -225,7 +237,8 @@ fn check_format(
 
 /// The bytes between `[` and `]`, and whether those not among them are
 /// meant; `None` when there is no `]`.
-fn read_byte_set<'format>(
+#[inline]
+pub(crate) fn read_byte_set<'format>(
     format_reader: &mut ByteReader<'format>,
 ) -> Option<(&'format [u8], bool)> {
     let is_excluding = format_reader.peek_byte() == b'^';
@@ -245,7 +258,8 @@ fn read_byte_set<'format>(
 
 /// Whether a set of bytes ([`read_byte_set`]) has `text_byte`, with
 /// `a-z` as all from the one to the other.
-fn has_byte(set_bytes: &[u8], text_byte: u8) -> bool {
+#[inline]
+pub(crate) fn has_byte(set_bytes: &[u8], text_byte: u8) -> bool {
     let mut set_index = 0;
     // A `-` that is first is itself.
     if let Some(&first_byte @ (b']' | b'-')) = set_bytes.first() {

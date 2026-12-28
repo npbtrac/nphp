@@ -11,6 +11,8 @@ use core::mem::MaybeUninit;
 const ROOM_SIZE: usize = 512;
 /// How many bytes [`TextMaker::push_repeated`] adds at once.
 const REPEATED_STEP: usize = 64;
+/// How many of them are written at once when they are few.
+const SHORT_STEP: usize = 16;
 
 /// Where the bytes go that don't wait any more.
 pub(crate) type OutputSink<'sink> = &'sink mut dyn FnMut(&[u8]);
@@ -58,7 +60,8 @@ impl<'sink> TextMaker<'sink> {
         else {
             return self.push_long_bytes(pushed_bytes);
         };
-        copy_short_bytes(free_bytes, pushed_bytes);
+        // Safety: there is room for them.
+        unsafe { copy_short_bytes(free_bytes.as_mut_ptr().cast::<u8>(), pushed_bytes) };
         self.used_count += pushed_bytes.len();
     }
 
@@ -79,7 +82,23 @@ impl<'sink> TextMaker<'sink> {
     }
 
     /// A byte `byte_count` times.
+    #[inline(always)]
     pub(crate) fn push_repeated(&mut self, repeated_byte: u8, byte_count: usize) {
+        // Most are a few: written at once, with what comes next over the rest.
+        if byte_count <= SHORT_STEP
+            && let Some(free_bytes) = self
+                .room_bytes
+                .get_mut(self.used_count..self.used_count + SHORT_STEP)
+        {
+            free_bytes.write_copy_of_slice(&[repeated_byte; SHORT_STEP]);
+            self.used_count += byte_count;
+            return;
+        }
+        self.push_many(repeated_byte, byte_count);
+    }
+
+    #[inline(never)]
+    fn push_many(&mut self, repeated_byte: u8, byte_count: usize) {
         let step_bytes = [repeated_byte; REPEATED_STEP];
         let mut left_count = byte_count;
         while left_count > 0 && !self.is_failed {
@@ -166,13 +185,14 @@ fn write_out(
     }
 }
 
-/// Copies as many bytes as there is room for. Most are a few: two copies, of
-/// the first ones and of the last, take less than a call.
+/// Copies bytes. Most are a few: two copies, of the first ones and of the
+/// last, take less than a call.
+///
+/// # Safety
+/// There is room for them at `target_start`.
 #[inline(always)]
-fn copy_short_bytes(free_bytes: &mut [MaybeUninit<u8>], copied_bytes: &[u8]) {
+pub(crate) unsafe fn copy_short_bytes(target_start: *mut u8, copied_bytes: &[u8]) {
     let byte_count = copied_bytes.len();
-    debug_assert_eq!(byte_count, free_bytes.len());
-    let target_start = free_bytes.as_mut_ptr().cast::<u8>();
     let source_start = copied_bytes.as_ptr();
     // Safety: both have `byte_count` bytes, and each copy is inside them.
     unsafe {
@@ -182,6 +202,7 @@ fn copy_short_bytes(free_bytes: &mut [MaybeUninit<u8>], copied_bytes: &[u8]) {
             2..4 => copy_both_ends::<u16>(target_start, source_start, byte_count),
             4..8 => copy_both_ends::<u32>(target_start, source_start, byte_count),
             8..=16 => copy_both_ends::<u64>(target_start, source_start, byte_count),
+            17..=32 => copy_both_ends::<[u64; 2]>(target_start, source_start, byte_count),
             _ => core::ptr::copy_nonoverlapping(source_start, target_start, byte_count),
         }
     }

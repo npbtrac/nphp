@@ -6419,7 +6419,9 @@ impl<'reader> FileParser<'reader> {
 
     /// `sscanf(<string>, <format>, $first, $second)`: the function is also
     /// given what the variables have, and gives an array of how many it
-    /// read and what each variable has then, which is taken apart.
+    /// read and what each variable has then, which is taken apart. When
+    /// the string and the format are at hand, it is asked first without
+    /// what the variables have, and gives `null` unless it read them all.
     fn create_text_scan(
         &mut self,
         mut argument_items: Vec<ScriptExpression>,
@@ -6439,22 +6441,7 @@ impl<'reader> FileParser<'reader> {
             is_spread: false,
             line_number,
         };
-        argument_items.push(ScriptExpression::ArrayLiteral {
-            element_items: given_items
-                .into_iter()
-                // One with no value is `null`, of which PHP says nothing.
-                .map(|given_value| {
-                    create_plain(ScriptExpression::FallbackValue {
-                        checked_value: Box::new(given_value),
-                        other_value: Box::new(ScriptExpression::ConstantValue(
-                            ScriptConstant::NullValue,
-                        )),
-                    })
-                })
-                .collect(),
-            line_number,
-        });
-        let scan_call = ScriptExpression::CallByName {
+        let create_call = |argument_items| ScriptExpression::CallByName {
             name_value: Box::new(ScriptExpression::ConstantValue(
                 ScriptConstant::IntegerNumber(SCAN_VARIABLES_FUNCTION),
             )),
@@ -6463,6 +6450,47 @@ impl<'reader> FileParser<'reader> {
             find_kind: FindKind::VariableCall,
             is_named: true,
             line_number,
+        };
+        let create_quiet = |read_value| ScriptExpression::FallbackValue {
+            checked_value: Box::new(read_value),
+            other_value: Box::new(ScriptExpression::ConstantValue(ScriptConstant::NullValue)),
+        };
+        let first_call = argument_items
+            .iter()
+            .all(|argument_value| {
+                matches!(
+                    argument_value,
+                    ScriptExpression::ConstantValue(_) | ScriptExpression::VariableRead { .. }
+                )
+            })
+            .then(|| {
+                let mut first_items: Vec<ScriptExpression> = argument_items
+                    .iter()
+                    .map(|argument_value| match argument_value {
+                        ScriptExpression::ConstantValue(_) => argument_value.clone(),
+                        _ => create_quiet(argument_value.clone()),
+                    })
+                    .collect();
+                first_items.push(ScriptExpression::ConstantValue(
+                    ScriptConstant::IntegerNumber(given_items.len() as i64),
+                ));
+                create_call(first_items)
+            });
+        argument_items.push(ScriptExpression::ArrayLiteral {
+            element_items: given_items
+                .into_iter()
+                // One with no value is `null`, of which PHP says nothing.
+                .map(|given_value| create_plain(create_quiet(given_value)))
+                .collect(),
+            line_number,
+        });
+        let whole_call = create_call(argument_items);
+        let scan_call = match first_call {
+            Some(first_call) => ScriptExpression::FallbackValue {
+                checked_value: Box::new(first_call),
+                other_value: Box::new(whole_call),
+            },
+            None => whole_call,
         };
         let pattern_items = core::iter::once(None)
             .chain(assign_targets.into_iter().map(|assign_target| {

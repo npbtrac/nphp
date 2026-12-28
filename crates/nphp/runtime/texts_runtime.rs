@@ -48,6 +48,8 @@ mod text_functions;
 mod text_maker;
 #[path = "../src/text_scans.rs"]
 mod text_scans;
+#[path = "../src/quick_texts.rs"]
+mod quick_texts;
 #[path = "../src/value_printers.rs"]
 mod value_printers;
 #[path = "../src/seeded_source.rs"]
@@ -118,10 +120,12 @@ mod text_cells;
 #[path = "runtime_support.rs"]
 mod runtime_support;
 
+use array_items::{ItemValue, KeyBlock};
 use native_layout::{CALL_RULE_ADDRESS, STRICT_CALL_FACT};
 use number_cells::NumberPair;
 use own_arguments::OwnCall;
-use text_cells::call_text_cells;
+use quick_texts::call_quick_text;
+use text_cells::{call_text_cells, give_item};
 use value_cells::{ValueCell, view_cell};
 use value_types::CallRule;
 
@@ -149,9 +153,13 @@ pub unsafe extern "C" fn nphp_call_text(
         is_strict: call_facts & STRICT_CALL_FACT != 0,
     };
     // Safety: a function reads only the values it got.
-    call_text_cells(text_call, &|argument_index| unsafe {
-        view_cell(argument_cells[argument_index as usize % 4])
-    })
+    let read_argument =
+        |argument_index: u32| unsafe { view_cell(argument_cells[argument_index as usize % 4]) };
+    let make_text = |made_bytes: &[u8]| KeyBlock::copy_bytes(made_bytes).map(ItemValue::create_text);
+    match call_quick_text(text_call, read_argument, make_text) {
+        Some(given_item) => give_item(given_item),
+        None => call_text_cells(text_call, &read_argument),
+    }
 }
 
 /// The same function with its values in cells one after the other, however

@@ -60,6 +60,7 @@ mod php_messages;
 mod php_name_catalogue;
 mod php_settings;
 mod quick_arrays;
+mod quick_texts;
 mod random_source;
 mod request_protocol;
 mod scope_names;
