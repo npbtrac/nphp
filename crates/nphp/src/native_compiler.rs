@@ -2376,6 +2376,9 @@ impl NativeCompiler<'_> {
         // No function's frame: a stack trace ends here.
         assembler.emit_bytes(&[0x31, 0xED]); // xor ebp, ebp
         assembler.emit_store_constant(INCLUDE_TOP_FIELD, 0);
+        // 8 bytes, so the block finds the stack aligned
+        // (`CodeAssembler::begin_body`).
+        assembler.emit_push(RCX_REGISTER);
         assembler.emit_call_register(RAX_REGISTER);
         // The functions for the end (epic 16, story 3), on the script's
         // stack, whose top is aligned for the call.
@@ -2916,9 +2919,9 @@ impl NativeCompiler<'_> {
         // script's code a function may run (a file it includes) finds its
         // slots through them.
         assembler.emit_keep_windows(false);
-        // Twice: the routine is called with the stack as a block of the
-        // script has it (`CodeAssembler::begin_body`).
-        assembler.emit_push(RCX_REGISTER);
+        // The place, for a stack trace; the routine is then called with the
+        // stack as a block of the script has it
+        // (`CodeAssembler::begin_body`).
         assembler.emit_push(RCX_REGISTER);
         assembler.emit_bytes(&[0x4C, 0x89, 0xC5]); // mov rbp, r8
         assembler.emit_load_constant(RBX_REGISTER, DATA_ADDRESS as i64);
@@ -2927,7 +2930,7 @@ impl NativeCompiler<'_> {
         assembler.emit_call(found_label);
         self.add_trace_entry(HANDLER_KIND, 0);
         let assembler = &mut self.code_assembler;
-        assembler.emit_move_stack(16, true);
+        assembler.emit_move_stack(8, true);
         assembler.emit_keep_windows(true);
         assembler.emit_pop(RBP_REGISTER);
         assembler.emit_pop(RBX_REGISTER);
@@ -8818,10 +8821,12 @@ impl NativeCompiler<'_> {
         assembler.emit_load_windows(DATA_ADDRESS);
         assembler.emit_register_operation(MOV_OPCODE, RAX_REGISTER, RDI_REGISTER);
         // From here as from a block, whose stack the function's block
-        // counts on (`CodeAssembler::begin_body`).
+        // counts on (`CodeAssembler::begin_body`): 8 more bytes.
+        assembler.emit_push(RDI_REGISTER);
         assembler.emit_call(eval_labels.function_dispatch);
         self.add_trace_entry(EVAL_KIND, 0);
         let assembler = &mut self.code_assembler;
+        assembler.emit_move_stack(8, true);
         assembler.emit_keep_windows(true);
         assembler.emit_pop(RBP_REGISTER);
         assembler.emit_pop(RBX_REGISTER);
@@ -12246,6 +12251,17 @@ impl NativeCompiler<'_> {
                     );
                 }
             }
+            self.code_assembler
+                .emit_jump_if(OVERFLOW_CONDITION, general_label);
+            self.emit_store_slot(target_slot, RAX_REGISTER);
+            self.code_assembler.emit_jump(done_label);
+            return;
+        }
+        if arithmetic_operator == ArithmeticOperator::MultiplyOperator
+            && let ValueOperand::ConstantValue(constant_value) = right_operand
+            && let Ok(small_value) = i32::try_from(constant_value)
+        {
+            self.code_assembler.emit_multiply_constant(small_value);
             self.code_assembler
                 .emit_jump_if(OVERFLOW_CONDITION, general_label);
             self.emit_store_slot(target_slot, RAX_REGISTER);
