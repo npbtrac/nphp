@@ -282,6 +282,111 @@ fn handle_as_php_does() {
     ]);
 }
 
+/// A step that warns gives its result after the handler has run: the
+/// handler finds the variable as it was, and what it writes there is
+/// written over. `comparison/same_output/late_results.php` has more of
+/// these.
+#[test]
+fn store_results_after_handlers() {
+    check_answers(&[(
+        "late-results",
+        &[(
+            "main.php",
+            r#"<?php
+function take_warning($warning_level, $warning_text) {
+    echo '<', $warning_text, ' was ', $GLOBALS['kept'], ">\n";
+    $GLOBALS['kept'] = 7;
+    return true;
+}
+set_error_handler('take_warning');
+$mixed_text = '5x';
+$short_list = [1];
+$huge_number = 1e300 * 1e300;
+for ($turn_number = 0; $turn_number < 2; $turn_number++) {
+    $kept = 'old';
+    $kept = $mixed_text + 1;
+    echo $kept, "\n";
+    $kept = 'ab' . $short_list;
+    echo $kept, "\n";
+    $kept = (int) $huge_number;
+    echo $kept, "\n";
+    $kept = 1.5 % 2;
+    echo $kept, "\n";
+    $kept = $short_list[5];
+    echo $kept, "|\n";
+    $kept = $short_list['name']['other'];
+    echo $kept, "|\n";
+    $kept = $missing;
+    echo $kept, "|\n";
+    $other_items = [1, 2];
+    $kept = $other_items[1.5] = 3;
+    echo $kept, "\n";
+    $kept = 'start';
+    $kept .= $short_list;
+    echo $kept, "\n";
+    $kept = true;
+    $kept--;
+    echo $kept, "\n";
+    $kept = null;
+    $old_value = $kept--;
+    echo $kept, $old_value, "|\n";
+}
+"#,
+        )],
+        (
+            0,
+            r#"<A non-numeric value encountered was old>
+6
+<Array to string conversion was 6>
+abArray
+<The float INF is not representable as an int, cast occurred was abArray>
+0
+<Implicit conversion from float 1.5 to int loses precision was 0>
+1
+<Undefined array key 5 was 1>
+|
+<Undefined array key "name" was >
+<Trying to access array offset on null was 7>
+|
+<Undefined variable $missing was >
+|
+<Implicit conversion from float 1.5 to int loses precision was >
+3
+<Array to string conversion was start>
+startArray
+<Decrement on type bool has no effect, this will change in the next major version of PHP was 1>
+1
+<Decrement on type null has no effect, this will change in the next major version of PHP was >
+|
+<A non-numeric value encountered was old>
+6
+<Array to string conversion was 6>
+abArray
+<The float INF is not representable as an int, cast occurred was abArray>
+0
+<Implicit conversion from float 1.5 to int loses precision was 0>
+1
+<Undefined array key 5 was 1>
+|
+<Undefined array key "name" was >
+<Trying to access array offset on null was 7>
+|
+<Undefined variable $missing was >
+|
+<Implicit conversion from float 1.5 to int loses precision was >
+3
+<Array to string conversion was start>
+startArray
+<Decrement on type bool has no effect, this will change in the next major version of PHP was 1>
+1
+<Decrement on type null has no effect, this will change in the next major version of PHP was >
+|
+"#,
+            "",
+        ),
+    )]);
+}
+
 /// Broken and hostile uses: 20,000 handlers and functions for the end,
 /// a chain of 10,000 functions for the end that each set the next,
 /// `E_USER_ERROR` inside a handler, levels of every type, wrong counts

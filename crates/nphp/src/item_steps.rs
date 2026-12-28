@@ -2472,6 +2472,7 @@ pub(super) fn run_item_quickly(
                     .then(|| {
                         remake_array(
                             slot_cells,
+                            constant_values,
                             target_slot,
                             (step_items, next_index),
                             array_shape,
@@ -2711,6 +2712,7 @@ fn spread_items(
 #[cfg_attr(not(nphp_borrows_lists), inline(always))]
 fn remake_array(
     slot_cells: &mut [ScriptValue],
+    constant_values: ConstantValues<'_>,
     target_slot: u32,
     (step_items, next_index): (&[RunInstruction], usize),
     array_shape: (bool, usize),
@@ -2719,6 +2721,11 @@ fn remake_array(
     let is_plain_key = |key_operand: ValueOperand| match key_operand {
         ValueOperand::SlotValue(key_slot) => matches!(
             slot_cells[key_slot as usize],
+            ScriptValue::IntegerNumber(_) | ScriptValue::TextString(_)
+        ),
+        // `null` and a fraction give PHP's warnings.
+        ValueOperand::ConstantItem(constant_index) => matches!(
+            constant_values[constant_index as usize],
             ScriptValue::IntegerNumber(_) | ScriptValue::TextString(_)
         ),
         _ => true,

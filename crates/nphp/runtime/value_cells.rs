@@ -7,7 +7,7 @@ use crate::array_blocks::{ArrayValue, ArrayView};
 use crate::array_items::ItemValue;
 use crate::native_layout::{
     ARRAY_TAG, CLOSURE_TAG, FALSE_TAG, FLOAT_TAG, HEAP_STATE_ADDRESS, INTEGER_TAG, MESSAGE_ADDRESS, MESSAGE_SIZE, REFERENCE_TAG,
-    PENDING_ADDRESS, PENDING_SIZE, TEXT_TAG, TRUE_TAG,
+    PENDING_ADDRESS, PENDING_SIZE, TEXT_TAG, TRUE_TAG, UNSET_TAG,
 };
 use crate::php_messages::{NoticeList, ThrownClass, write_call_frame};
 use crate::closure_blocks::{ClosureValue, ClosureView};
@@ -311,6 +311,21 @@ pub unsafe fn copy_cell(target_cell: *mut ValueCell, source_cell: *const ValueCe
         release_value(target_cell);
         (*target_cell) = source_words;
     }
+}
+
+/// A cell's value, counted once more, for a cell that gets it later.
+///
+/// # Safety
+/// As [`copy_cell`]'s source.
+#[allow(dead_code)]
+pub unsafe fn copy_cell_words(source_cell: *const ValueCell) -> ValueCell {
+    let mut copied_cell = ValueCell {
+        cell_payload: 0,
+        cell_tag: u64::from(UNSET_TAG),
+    };
+    // Safety: the caller's promise; the copy holds nothing.
+    unsafe { copy_cell(&mut copied_cell, source_cell) };
+    copied_cell
 }
 
 /// Puts a new string in a cell. 0, or the length of the message of why it
@@ -677,6 +692,97 @@ pub fn keep_message_bytes(error_level: i64, message_bytes: &[u8]) {
         );
         *(pending_bytes as *mut u64) = (used_length - 16 + entry_length) as u64;
     }
+}
+
+/// Whether messages wait for the compiled code to show them.
+#[allow(dead_code)]
+#[inline(always)]
+pub fn has_waiting_messages() -> bool {
+    // Safety: a field of the program's memory, 0 when none waits.
+    unsafe { *(PENDING_ADDRESS as *const u64) != 0 }
+}
+
+/// Keeps what an operation that warns gives, to be put in its cell once
+/// the warnings are shown: an error handler still finds what the cell held.
+#[allow(dead_code)]
+#[cold]
+#[inline(never)]
+pub fn keep_late_value(target_cell: *mut ValueCell, late_cell: ValueCell) {
+    let late_words = [target_cell as u64, late_cell.cell_payload, late_cell.cell_tag];
+    // Safety: the bytes of three words.
+    let late_bytes = unsafe { core::slice::from_raw_parts(late_words.as_ptr().cast::<u8>(), 24) };
+    keep_message_bytes(crate::error_handlers::LATE_VALUE_FLAG, late_bytes);
+}
+
+/// Puts what an operation gives in its cell, which lets go of what it
+/// held: at once, or, when messages wait, once they are shown
+/// ([`keep_late_value`]).
+///
+/// # Safety
+/// `target_cell` is a cell of the program's memory, no local one, and
+/// the use of `given_cell`'s value is this call's.
+#[allow(dead_code)]
+#[inline(always)]
+pub unsafe fn give_cell_value(target_cell: *mut ValueCell, given_cell: ValueCell) {
+    if has_waiting_messages() {
+        keep_late_value(target_cell, given_cell);
+        return;
+    }
+    // Safety: the caller's promise.
+    unsafe {
+        release_value(target_cell);
+        (*target_cell) = given_cell;
+    }
+}
+
+/// [`give_cell_value`] of what `write_value` writes in the cell it is
+/// given, which holds nothing; gives what that gives: 0, or the length of
+/// the message of why it fails, and then the target stays as it is.
+///
+/// # Safety
+/// As [`give_cell_value`].
+#[allow(dead_code)]
+#[inline(always)]
+pub unsafe fn give_made_value(
+    target_cell: *mut ValueCell,
+    write_value: impl FnOnce(*mut ValueCell) -> u64,
+) -> u64 {
+    let mut made_cell = ValueCell {
+        cell_payload: 0,
+        cell_tag: u64::from(UNSET_TAG),
+    };
+    let message_length = write_value(&mut made_cell);
+    if message_length == 0 {
+        // Safety: the caller's promise; the value moves.
+        unsafe { move_made_value(target_cell, &made_cell) };
+    }
+    message_length
+}
+
+/// [`give_cell_value`], in one place for all that make a value aside.
+///
+/// # Safety
+/// As [`give_cell_value`]; the made cell isn't used after it.
+#[allow(dead_code)]
+#[inline(never)]
+unsafe fn move_made_value(target_cell: *mut ValueCell, made_cell: &ValueCell) {
+    let given_cell = ValueCell {
+        cell_payload: made_cell.cell_payload,
+        cell_tag: made_cell.cell_tag,
+    };
+    // Safety: the caller's promise.
+    unsafe { give_cell_value(target_cell, given_cell) };
+}
+
+/// [`write_text`], once the messages that wait are shown
+/// ([`give_cell_value`]).
+///
+/// # Safety
+/// As both.
+#[allow(dead_code)]
+pub unsafe fn give_text(target_cell: *mut ValueCell, text_bytes: &[u8]) -> u64 {
+    // Safety: the caller's promise.
+    unsafe { give_made_value(target_cell, |made_cell| write_text(made_cell, text_bytes)) }
 }
 
 /// Takes the messages that wait, for code that keeps its own.

@@ -94,6 +94,10 @@ A function set by `set_error_handler()` takes the warnings first, and
 the functions given to `register_shutdown_function()` run when the
 script ends (story 3): after its last line, after `exit` (epic 17, story
 7) or after an error ends it. `exit` in one of them skips the others.
+The step that warned gives its result after the function has run
+(`$total = "5x" + 1`, `$name[5]`, `(int)`, `.`, `--`, ...): the function
+finds the variable as it was, and what it writes there itself is written
+over.
 
 nphp's own limits stop a script with nphp's message on the error output
 (`nphp: error: ...`), naming the file and the line, and exit code 255:
@@ -358,7 +362,15 @@ What differs from PHP, in both modes:
   shows the handler's call with the two values the script's handler
   takes, where PHP shows `[internal function]` and all four;
 - a script whose handlers or functions for the end pass the memory
-  limit: the bytes it asked for are nphp's own numbers.
+  limit: the bytes it asked for are nphp's own numbers;
+- an error handler that changes the very variable the step that warned
+  works on. A step that changes an element of an array or a byte of a
+  string (`$list[7] += 1`, `$list[1.5] = 2`, `$text[1] = "xy"`) has
+  changed it when the handler runs, and what the handler finds and
+  leaves there may not be PHP's; and a value a step reads twice, or on
+  the other side of the one that warned (`$list . $name`,
+  `[$name, 1.5 => $name]`), may be the one from before the handler where
+  PHP reads the one after it, or the other way round.
 
 ### Float power
 

@@ -21,7 +21,8 @@ use crate::call_places::{
     CallOrigin, PATH_END, PATH_START, find_call_origin, is_strict_place, read_inline_place, read_place,
 };
 use crate::value_cells::{
-    STOP_PLACE_MARK, ValueCell, keep_notices, release_value, view_cell, write_stop, write_text,
+    STOP_PLACE_MARK, ValueCell, give_cell_value, give_text, keep_notices, release_value, view_cell,
+    write_stop, write_text,
 };
 use crate::value_rules::{
     CallFailure, NumberValue, ValueBuffer, ValueView, find_given_name, format_integer,
@@ -126,7 +127,7 @@ pub unsafe extern "C" fn nphp_check_type(
         }
         ValueView::TextBytes(text_bytes) => {
             // Safety: the text is in the buffer, not in the target.
-            return unsafe { write_text(target_cell, text_bytes) };
+            return unsafe { give_text(target_cell, text_bytes) };
         }
         ValueView::NullValue | ValueView::ArrayItems(_) | ValueView::ClosureItem(_) => {
             unreachable!("a conversion gives a number, a boolean or a string")
@@ -134,7 +135,15 @@ pub unsafe extern "C" fn nphp_check_type(
     };
     // Safety: the source's view, maybe of the same cell, is not used any
     // more.
-    unsafe { put_number(target_cell, cell_payload, cell_tag) };
+    unsafe {
+        give_cell_value(
+            target_cell,
+            ValueCell {
+                cell_payload,
+                cell_tag: u64::from(cell_tag),
+            },
+        );
+    }
     0
 }
 

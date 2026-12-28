@@ -11496,6 +11496,15 @@ impl NativeCompiler<'_> {
                 self.code_assembler
                     .emit_jump_if(EQUAL_CONDITION, none_label);
             }
+            if let Some(ValueOperand::ConstantItem(constant_index)) = key_operand
+                && !matches!(
+                    bytecode_program.constant_items.get(constant_index as usize),
+                    Some(ScriptConstant::IntegerNumber(_) | ScriptConstant::TextBytes(_))
+                )
+            {
+                // `null` and a fraction give PHP's warnings.
+                self.code_assembler.emit_jump(none_label);
+            }
             if let Some(ValueOperand::SlotValue(key_slot)) = key_operand {
                 let key_tag = find_tag_field(self.slot_base, key_slot);
                 let plain_label = self.code_assembler.create_label();
@@ -11580,6 +11589,22 @@ impl NativeCompiler<'_> {
         let assembler = &mut self.code_assembler;
         assembler.emit_compare_byte(kept_tag, ARRAY_TAG);
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, store_label);
+        // A variable with no value gives PHP's warning, and its handler
+        // is to find the array the variable still holds.
+        for fill_step in &instruction_items[copy_index + 1..move_index] {
+            if let CodeInstruction::SetPlace {
+                source_operand: ValueOperand::SlotValue(source_slot),
+                is_moved: false,
+                ..
+            } = *fill_step
+                && !self.is_surely_whole(source_slot)
+            {
+                let source_tag = find_tag_field(self.slot_base, source_slot);
+                self.code_assembler.emit_compare_byte(source_tag, UNSET_TAG);
+                self.code_assembler
+                    .emit_jump_if(EQUAL_CONDITION, store_label);
+            }
+        }
         if let Some(written_shape) = written_shape {
             self.code_assembler
                 .emit_load_memory(RDX_REGISTER, kept_cell);

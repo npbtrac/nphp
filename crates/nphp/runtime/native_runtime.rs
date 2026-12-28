@@ -98,13 +98,13 @@ use native_layout::{
 };
 use array_blocks::{ArrayKey, ArrayValue, ArrayView, ByteKey};
 use array_items::{ItemValue, KeyBlock, KeyText};
-use error_handlers::LATE_VALUE_FLAG;
 use pointer_uses::{read_pointed_item, refuse_pointer_value};
 use array_paths::{PathAction, PathReader, change_path, find_read_item};
 use text_heap::TextBlock;
 use php_messages::{E_WARNING, NoticeList, ValueNotice};
 use value_cells::{
-    ValueCell, copy_cell, find_heap_state, is_same_view, keep_message, keep_notices, release_value,
+    ValueCell, copy_cell, find_heap_state, give_cell_value, give_made_value, give_text,
+    has_waiting_messages, is_same_view, keep_late_value, keep_message, keep_notices, release_value,
     view_cell, view_text_pair, write_failure, write_text,
 };
 use value_rules::{PointerUse, 
@@ -138,18 +138,6 @@ fn create_number_cell(number_value: NumberValue) -> ValueCell {
             cell_tag: u64::from(FLOAT_TAG),
         },
     }
-}
-
-
-/// Keeps what an operation that warns gives, to be put in its cell once
-/// the warnings are shown: an error handler still finds what the cell held.
-#[cold]
-#[inline(never)]
-fn keep_late_value(target_cell: *mut ValueCell, late_cell: ValueCell) {
-    let late_words = [target_cell as u64, late_cell.cell_payload, late_cell.cell_tag];
-    // Safety: the bytes of three words.
-    let late_bytes = unsafe { core::slice::from_raw_parts(late_words.as_ptr().cast::<u8>(), 24) };
-    value_cells::keep_message_bytes(LATE_VALUE_FLAG, late_bytes);
 }
 
 /// Puts a value an array may hold in a cell, letting go of what it held.
@@ -621,8 +609,15 @@ pub unsafe extern "C" fn nphp_step_value(
         value_rules::step_value(step_direction, unsafe { view_cell(variable_cell) }, &notice_list);
     let has_warned = notice_list.has_notices();
     keep_notices(&notice_list);
+    // What `old_cell` gets, when the warnings are shown first.
+    // Safety: the variable has a value, counted once more here.
+    let late_old_cell = (has_warned && !old_cell.is_null())
+        .then(|| unsafe { value_cells::copy_cell_words(variable_cell) });
     if core::ptr::eq(old_cell, variable_cell) {
         // `$value = $value++`: the value before is what it ends with.
+        if let Some(late_old_cell) = late_old_cell {
+            keep_late_value(old_cell, late_old_cell);
+        }
         return 0;
     }
     // Safety: the cells are the code's. The old value is copied before
@@ -630,7 +625,7 @@ pub unsafe extern "C" fn nphp_step_value(
     // before the variable lets go of it, and the new block holds one byte
     // more than that string, as many as increment_text may write.
     unsafe {
-        if !old_cell.is_null() {
+        if !old_cell.is_null() && !has_warned {
             nphp_copy_value(old_cell, variable_cell);
         }
         match step_outcome {
@@ -638,6 +633,10 @@ pub unsafe extern "C" fn nphp_step_value(
                 keep_late_value(variable_cell, create_number_cell(number_value));
             }
             StepOutcome::SteppedNumber(number_value) => write_number(variable_cell, number_value),
+            // Kept, whatever an error handler does to the variable.
+            StepOutcome::KeptValue if has_warned => {
+                keep_late_value(variable_cell, value_cells::copy_cell_words(variable_cell));
+            }
             StepOutcome::KeptValue => {}
             StepOutcome::RefusedArray => {
                 return write_failure(OperationFailure::ArrayStep(step_direction));
@@ -671,6 +670,10 @@ pub unsafe extern "C" fn nphp_step_value(
                 }
             }
         }
+    }
+    if let Some(late_old_cell) = late_old_cell {
+        // After the variable, as PHP does.
+        keep_late_value(old_cell, late_old_cell);
     }
     0
 }
@@ -908,8 +911,32 @@ pub unsafe extern "C" fn nphp_read_offset(
     container_cell: *const ValueCell,
     key_cell: *const ValueCell,
 ) -> u64 {
-    // Nearly always: a character the string has, at a whole number, which
-    // counts from the end below 0.
+    // Safety: the caller's promise.
+    if let Some(message_length) =
+        unsafe { read_known_character(target_cell, container_cell, key_cell) }
+    {
+        return message_length;
+    }
+    if value_cells::read_tag(container_cell) == ARRAY_TAG {
+        // Safety: the caller's promise, and the tag.
+        return unsafe { read_array_item(target_cell, container_cell, key_cell) };
+    }
+    // Safety: the caller's promise.
+    unsafe { read_warned_offset(target_cell, container_cell, key_cell) }
+}
+
+/// [`nphp_read_offset`] of a character the string has, at a whole number,
+/// which counts from the end below 0: nearly always. `None`, with nothing
+/// done, for anything else.
+///
+/// # Safety
+/// As [`nphp_read_offset`].
+#[inline(always)]
+unsafe fn read_known_character(
+    target_cell: *mut ValueCell,
+    container_cell: *const ValueCell,
+    key_cell: *const ValueCell,
+) -> Option<u64> {
     if value_cells::read_tag(container_cell) == TEXT_TAG
         && value_cells::read_tag(key_cell) == INTEGER_TAG
     {
@@ -927,16 +954,11 @@ pub unsafe extern "C" fn nphp_read_offset(
             };
             if byte_offset < text_length {
                 let text_byte = *text_heap::find_text_bytes(text_block).add(byte_offset as usize);
-                return write_character(target_cell, text_byte);
+                return Some(write_character(target_cell, text_byte));
             }
         }
     }
-    if value_cells::read_tag(container_cell) == ARRAY_TAG {
-        // Safety: the caller's promise, and the tag.
-        return unsafe { read_array_item(target_cell, container_cell, key_cell) };
-    }
-    // Safety: the caller's promise.
-    unsafe { read_other_offset(target_cell, container_cell, key_cell) }
+    None
 }
 
 /// [`nphp_read_offset`] of an array: apart from it, so that a character
@@ -972,11 +994,49 @@ unsafe fn read_array_item(
         }
     }
     // Safety: the caller's promise.
-    unsafe { read_other_offset(target_cell, container_cell, key_cell) }
+    unsafe { read_warned_offset(target_cell, container_cell, key_cell) }
 }
 
-/// [`nphp_read_offset`] for the rest: apart from it, so that a character
-/// needs nothing saved.
+/// [`nphp_read_offset`] for the rest, which nearly always warns: the
+/// target has its value once the warnings are shown.
+///
+/// # Safety
+/// As [`nphp_read_offset`].
+#[cold]
+#[inline(never)]
+unsafe fn read_warned_offset(
+    target_cell: *mut ValueCell,
+    container_cell: *const ValueCell,
+    key_cell: *const ValueCell,
+) -> u64 {
+    // Safety: the caller's promise.
+    unsafe {
+        give_made_value(target_cell, |made_cell| {
+            read_other_offset(made_cell, container_cell, key_cell)
+        })
+    }
+}
+
+/// [`nphp_read_offset`] for a cell no error handler can see, such as a
+/// local one: written at once, whether messages wait or not.
+///
+/// # Safety
+/// As [`nphp_read_offset`].
+#[inline(never)]
+unsafe fn read_inner_offset(
+    target_cell: *mut ValueCell,
+    container_cell: *const ValueCell,
+    key_cell: *const ValueCell,
+) -> u64 {
+    // Safety: the caller's promise.
+    unsafe {
+        read_known_character(target_cell, container_cell, key_cell)
+            .unwrap_or_else(|| read_other_offset(target_cell, container_cell, key_cell))
+    }
+}
+
+/// `target = container[key]` whatever the values are, with the target
+/// written at once: it is no variable an error handler can see.
 ///
 /// # Safety
 /// As [`nphp_read_offset`].
@@ -1010,7 +1070,9 @@ pub unsafe extern "C" fn nphp_check_offset(
         if read_kind.is_quiet() {
             read_any_offset::<true>(read_kind, target_cell, container_cell, key_cell)
         } else {
-            read_any_offset::<false>(read_kind, target_cell, container_cell, key_cell)
+            give_made_value(target_cell, |made_cell| {
+                read_any_offset::<false>(read_kind, made_cell, container_cell, key_cell)
+            })
         }
     }
 }
@@ -1235,6 +1297,30 @@ pub unsafe extern "C" fn nphp_change_path(
     path_record: *const u8,
     first_slot: *const ValueCell,
 ) -> u64 {
+    if !result_cell.is_null() {
+        // The value before `$name[<key>]++` is given before the step warns.
+        // Safety: the caller's promise.
+        return unsafe {
+            give_made_value(result_cell, |made_cell| {
+                change_cell_path(action_number, root_cell, made_cell, path_record, first_slot)
+            })
+        };
+    }
+    // Safety: as above.
+    unsafe { change_cell_path(action_number, root_cell, result_cell, path_record, first_slot) }
+}
+
+/// [`nphp_change_path`], with the result written at once.
+///
+/// # Safety
+/// As there.
+unsafe fn change_cell_path(
+    action_number: u64,
+    root_cell: *mut ValueCell,
+    result_cell: *mut ValueCell,
+    path_record: *const u8,
+    first_slot: *const ValueCell,
+) -> u64 {
     // Safety: the caller's promise; a cell is an item's.
     unsafe {
         let key_count = *(path_record as *const u32);
@@ -1336,7 +1422,7 @@ pub unsafe extern "C" fn nphp_read_path(
             let message_length = if last_kind.is_quiet() {
                 nphp_check_offset(next_item.find_cell_mut(), current_cell, key_cell, read_kind as u64)
             } else {
-                nphp_read_offset(next_item.find_cell_mut(), current_cell, key_cell)
+                read_inner_offset(next_item.find_cell_mut(), current_cell, key_cell)
             };
             if message_length != 0 {
                 return message_length;
@@ -1346,7 +1432,15 @@ pub unsafe extern "C" fn nphp_read_path(
         }
     }
     // Safety: the element is copied before anything is let go of.
-    unsafe { copy_read_item(target_cell, current_cell, last_kind) };
+    unsafe {
+        if has_waiting_messages() {
+            return give_made_value(target_cell, |made_cell| {
+                copy_read_item(made_cell, current_cell, last_kind);
+                0
+            });
+        }
+        copy_read_item(target_cell, current_cell, last_kind);
+    }
     0
 }
 
@@ -2936,17 +3030,19 @@ unsafe fn cast_any_value(
                     value_rules::format_value(source_view, &mut value_buffer, &notice_list);
                 keep_notices(&notice_list);
                 // Safety: the text is in the buffer, not in the target.
-                return unsafe { write_text(target_cell, value_text) };
+                return unsafe { give_text(target_cell, value_text) };
             }
         };
     keep_notices(&notice_list);
     // Safety: the view is not used any more.
     unsafe {
-        release_value(target_cell);
-        (*target_cell) = ValueCell {
-            cell_payload,
-            cell_tag: u64::from(cell_tag),
-        };
+        give_cell_value(
+            target_cell,
+            ValueCell {
+                cell_payload,
+                cell_tag: u64::from(cell_tag),
+            },
+        );
     }
     0
 }
@@ -2967,9 +3063,16 @@ pub unsafe extern "C" fn nphp_write_offset(
     source_cell: *const ValueCell,
     name_record: *const u8,
 ) -> u64 {
+    if !result_cell.is_null() {
+        // Safety: the caller's promise.
+        return unsafe {
+            give_made_value(result_cell, |made_cell| {
+                write_other_offset(made_cell, container_cell, key_cell, source_cell, name_record)
+            })
+        };
+    }
     // Nearly always: a character the string has, changed where it is.
     if value_cells::read_tag(container_cell) == TEXT_TAG
-        && result_cell.is_null()
         && value_cells::read_tag(key_cell) == INTEGER_TAG
         && value_cells::read_tag(source_cell) == TEXT_TAG
     {
@@ -2992,11 +3095,11 @@ pub unsafe extern "C" fn nphp_write_offset(
     if value_cells::read_tag(container_cell) == ARRAY_TAG {
         // Safety: the caller's promise, and the tag.
         return unsafe {
-            write_array_item(result_cell, container_cell, key_cell, source_cell, name_record)
+            write_array_item(container_cell, key_cell, source_cell, name_record)
         };
     }
     // Safety: the caller's promise.
-    unsafe { write_other_offset(result_cell, container_cell, key_cell, source_cell, name_record) }
+    unsafe { write_other_offset(core::ptr::null_mut(), container_cell, key_cell, source_cell, name_record) }
 }
 
 /// [`nphp_write_offset`] of an array: an element of an array this cell
@@ -3007,7 +3110,6 @@ pub unsafe extern "C" fn nphp_write_offset(
 /// As [`nphp_write_offset`]; the container holds an array.
 #[inline(never)]
 unsafe fn write_array_item(
-    result_cell: *mut ValueCell,
     container_cell: *mut ValueCell,
     key_cell: *const ValueCell,
     source_cell: *const ValueCell,
@@ -3015,8 +3117,7 @@ unsafe fn write_array_item(
 ) -> u64 {
     // Safety: the tags say what the payloads are.
     unsafe {
-        if result_cell.is_null()
-            && value_cells::read_tag(key_cell) == INTEGER_TAG
+        if value_cells::read_tag(key_cell) == INTEGER_TAG
             && value_cells::read_tag(source_cell) != UNSET_TAG
             && let Some(array_value) = (*(container_cell as *mut ItemValue)).find_array_mut()
             && array_value.is_unshared()
@@ -3028,7 +3129,7 @@ unsafe fn write_array_item(
             *array_value.find_place_mut(place_index) = new_item;
             return 0;
         }
-        write_other_offset(result_cell, container_cell, key_cell, source_cell, name_record)
+        write_other_offset(core::ptr::null_mut(), container_cell, key_cell, source_cell, name_record)
     }
 }
 
@@ -3285,8 +3386,12 @@ unsafe fn join_any_values(
     let left_text = unsafe { format_join_part(left_cell, left_buffer, &notice_list) };
     // Safety: as above.
     let right_text = unsafe { format_join_part(right_cell, right_buffer, &notice_list) };
-    keep_notices(&notice_list);
     let joined_length = left_text.len() + right_text.len();
+    if notice_list.has_notices() {
+        keep_notices(&notice_list);
+        // Safety: the target is a cell of the program.
+        return unsafe { join_warned_text(target_cell, &[left_text, right_text], joined_length) };
+    }
     // `$a .= ...` on a string nothing else uses: the string grows where it
     // is. (`$a .= $a` reads the string it would move.)
     if core::ptr::eq(target_cell, left_cell)
@@ -3524,6 +3629,26 @@ unsafe fn format_join_part<'cell>(
             }
             _ => value_rules::format_value(view_cell(value_cell), value_buffer, notice_list),
         }
+    }
+}
+
+/// [`write_joined_text`] of parts that warned: a new string, which the
+/// target gets once the warnings are shown.
+///
+/// # Safety
+/// `target_cell` is a cell of the program's memory, no local one.
+#[cold]
+#[inline(never)]
+unsafe fn join_warned_text(
+    target_cell: *mut ValueCell,
+    text_items: &[&[u8]],
+    joined_length: usize,
+) -> u64 {
+    // Safety: the caller's promise; no part is in the new cell.
+    unsafe {
+        give_made_value(target_cell, |made_cell| {
+            write_joined_text(made_cell, text_items, joined_length, false)
+        })
     }
 }
 
@@ -3840,6 +3965,13 @@ unsafe fn join_long_parts(
     // Safety: the target is a cell, which no part is in unless
     // `is_target_read`.
     unsafe {
+        if has_waiting_messages() {
+            return join_warned_text(
+                target_cell,
+                &text_items[..joined_parts.len()],
+                joined_length,
+            );
+        }
         write_joined_text(
             target_cell,
             &text_items[..joined_parts.len()],

@@ -24,7 +24,7 @@ use crate::reference_blocks::ReferenceValue;
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
     FATAL_KIND, OWN_LIMIT_KIND, ValueCell, allocate_uncounted, copy_cell, find_held_cell,
-    keep_message, keep_notices, read_cell_words, read_tag, release_uncounted, release_value, view_cell,
+    give_cell_value, give_made_value, has_waiting_messages, keep_message, keep_notices, read_cell_words, read_tag, release_uncounted, release_value, view_cell,
     write_failure, write_stop,
 };
 use crate::value_rules::{
@@ -456,11 +456,13 @@ unsafe fn read_by_name_slowly(
         // Safety: the target is the compiled code's cell; the name's bytes
         // (maybe of the target's own string) are not used after this.
         unsafe {
-            release_value(target_cell);
-            (*target_cell) = ValueCell {
-                cell_payload: 0,
-                cell_tag: u64::from(NULL_TAG),
-            };
+            give_cell_value(
+                target_cell,
+                ValueCell {
+                    cell_payload: 0,
+                    cell_tag: u64::from(NULL_TAG),
+                },
+            );
         }
         return 0;
     }
@@ -475,6 +477,12 @@ unsafe fn read_by_name_slowly(
         let found_cell = find_held_cell(found_cell);
         if read_flags & TAKEN_FLAG != 0 {
             take_found_cell(target_cell, found_cell);
+        } else if has_waiting_messages() {
+            // The name was an array: an error handler comes first.
+            return give_made_value(target_cell, |made_cell| {
+                copy_cell(made_cell, found_cell);
+                0
+            });
         } else {
             copy_cell(target_cell, found_cell);
         }

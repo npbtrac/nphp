@@ -1274,6 +1274,7 @@ fn create_interpreter<'run>(
         pending_message_items: Vec::new(),
         user_message_text: None,
         late_result: None,
+        late_old_value: None,
         running_block: 0,
         include_record_items: Vec::new(),
         trace_base: (0, 0),
@@ -6106,10 +6107,13 @@ struct ScriptInterpreter<'run> {
     /// index), kept as the script's string: its handler takes it with no
     /// copy, and the message waiting is empty.
     user_message_text: Option<(usize, TextValue)>,
-    /// The slot and the value of a call that gave messages: written once
+    /// The slot and the value of a step that gave messages: written once
     /// they are shown, as an error handler may read or write the variable
     /// before.
     late_result: Option<(u32, ScriptValue)>,
+    /// The same of the value before of `$target = $name++`, written after
+    /// what `$name` is then ([`Self::late_result`]).
+    late_old_value: Option<(u32, ScriptValue)>,
     /// The block whose instructions run.
     running_block: usize,
     /// The includes that run, the last started last.
@@ -11178,8 +11182,12 @@ impl<'run> ScriptInterpreter<'run> {
                     return Err(InstructionFailure::UnsetOperand(0));
                 };
                 let not_result = !test_condition(source_view, &self.notice_list);
-                self.write_boolean(target_slot, not_result);
-                self.check_notices()
+                if self.notice_list.has_notices() {
+                    self.give_step_result(target_slot, ScriptValue::BooleanValue(not_result))
+                } else {
+                    self.write_boolean(target_slot, not_result);
+                    Ok(())
+                }
             }
             CodeInstruction::CastValue {
                 cast_kind,
@@ -11240,8 +11248,7 @@ impl<'run> ScriptInterpreter<'run> {
                         }
                     },
                 };
-                self.write_slot(target_slot, cast_result);
-                self.check_notices()
+                self.give_step_result(target_slot, cast_result)
             }
             CodeInstruction::UnsetSlot {
                 variable_slot,
@@ -11377,8 +11384,7 @@ impl<'run> ScriptInterpreter<'run> {
                     && !matches!(container_view, ValueView::ArrayItems(_))
                 {
                     warn_other_source(container_view, &self.notice_list);
-                    self.write_null(target_slot);
-                    self.check_notices()?;
+                    self.give_step_result(target_slot, ScriptValue::NullValue)?;
                     return Ok(next_index);
                 }
                 let ValueView::TextBytes(text_bytes) = container_view else {
@@ -11388,8 +11394,7 @@ impl<'run> ScriptInterpreter<'run> {
                             read_kind.is_quiet(),
                             &self.notice_list,
                         );
-                        self.write_null(target_slot);
-                        self.check_notices()?;
+                        self.give_step_result(target_slot, ScriptValue::NullValue)?;
                         return Ok(next_index);
                     };
                     let (array_key, found_item) =
@@ -11403,8 +11408,7 @@ impl<'run> ScriptInterpreter<'run> {
                     if let Some(missing_message) = missing_message {
                         self.add_message(E_WARNING, missing_message);
                     }
-                    self.write_slot(target_slot, found_value);
-                    self.check_messages()?;
+                    self.give_step_result(target_slot, found_value)?;
                     return Ok(next_index);
                 };
                 let Some(text_offset) = find_text_offset(key_view, read_kind, &self.notice_list)?
@@ -11421,18 +11425,29 @@ impl<'run> ScriptInterpreter<'run> {
                 if let Some(illegal_message) = illegal_message {
                     self.add_message(E_WARNING, illegal_message);
                 }
-                match found_byte {
-                    Some(text_byte) => self.write_character(target_slot, text_byte)?,
-                    None if read_kind.is_quiet() => self.write_null(target_slot),
+                let found_value = match found_byte {
+                    Some(text_byte) => {
+                        // A string the target has is written over, unless
+                        // an error handler comes first.
+                        if self.check_messages().is_ok() {
+                            self.write_character(target_slot, text_byte)?;
+                            return Ok(next_index);
+                        }
+                        ScriptValue::TextString(
+                            TextValue::create_joined(&[text_byte], b"")
+                                .ok_or_else(create_text_failure)?,
+                        )
+                    }
+                    None if read_kind.is_quiet() => ScriptValue::NullValue,
                     None => {
                         self.notice_list
                             .add_notice(ValueNotice::UninitializedOffset(offset_value));
-                        let empty_text =
-                            TextValue::create_joined(b"", b"").expect("no byte is always allowed");
-                        self.write_text(target_slot, empty_text);
+                        ScriptValue::TextString(
+                            TextValue::create_joined(b"", b"").expect("no byte is always allowed"),
+                        )
                     }
-                }
-                self.check_messages()
+                };
+                self.give_step_result(target_slot, found_value)
             }
             CodeInstruction::WriteOffset {
                 result_slot,
@@ -11495,8 +11510,8 @@ impl<'run> ScriptInterpreter<'run> {
                     read_kind,
                     (&self.notice_list, &mut self.pending_message_items),
                 );
-                self.write_slot(target_slot, read_result?);
-                self.check_messages()
+                let read_value = read_result?;
+                self.give_step_result(target_slot, read_value)
             }
             // The step before it reads it, and goes past it.
             CodeInstruction::PathKey { .. } => Ok(()),
@@ -11711,8 +11726,9 @@ impl<'run> ScriptInterpreter<'run> {
                         &self.slot_cells[right_slot as usize]
                 {
                     let shared_value = right_value.clone();
-                    self.write_text(target_slot, shared_value);
-                    return self.check_notices().map(|_| next_index);
+                    return self
+                        .give_step_result(target_slot, ScriptValue::TextString(shared_value))
+                        .map(|_| next_index);
                 }
                 // The bytes are counted, and refused past the limit, before
                 // any memory is taken for them.
@@ -11722,8 +11738,12 @@ impl<'run> ScriptInterpreter<'run> {
                             crate::script_memory::find_text_failure(),
                         )
                     })?;
-                self.write_text(target_slot, text_value);
-                self.check_notices()
+                if self.notice_list.has_notices() {
+                    self.give_step_result(target_slot, ScriptValue::TextString(text_value))
+                } else {
+                    self.write_text(target_slot, text_value);
+                    Ok(())
+                }
             }
             CodeInstruction::JoinParts {
                 target_slot,
@@ -11786,7 +11806,7 @@ impl<'run> ScriptInterpreter<'run> {
                 let picked_number = self
                     .random_source
                     .pick_number(minimum_number, maximum_number);
-                self.give_call_result(target_slot, ScriptValue::IntegerNumber(picked_number))
+                self.give_step_result(target_slot, ScriptValue::IntegerNumber(picked_number))
             }
             CodeInstruction::StepSlot {
                 variable_slot,
@@ -11803,8 +11823,12 @@ impl<'run> ScriptInterpreter<'run> {
                 if target_slot == variable_slot {
                     self.late_result = None;
                 }
+                if let Err(instruction_failure) = self.check_notices() {
+                    self.late_old_value = Some((target_slot, old_value));
+                    return Err(instruction_failure);
+                }
                 self.write_slot(target_slot, old_value);
-                self.check_notices()
+                Ok(())
             }
             CodeInstruction::JumpIfLess {
                 left_operand,
@@ -11919,8 +11943,9 @@ impl<'run> ScriptInterpreter<'run> {
                         (checked_place.frame_index, checked_place.file_index),
                         checked_place.line_number,
                     )?;
-                    self.write_slot(target_slot, file_value);
-                    return self.check_messages().map(|()| next_index);
+                    return self
+                        .give_step_result(target_slot, file_value)
+                        .map(|()| next_index);
                 }
                 let was_included = self
                     .shared_world
@@ -12282,8 +12307,7 @@ impl<'run> ScriptInterpreter<'run> {
                         - parameter_count) as usize]
                         .clone()
                 };
-                self.write_slot(target_slot, argument_value);
-                self.check_notices()
+                self.give_step_result(target_slot, argument_value)
             }
             CodeInstruction::EvalCode {
                 target_slot,
@@ -12315,8 +12339,7 @@ impl<'run> ScriptInterpreter<'run> {
                     (frame_index, file_index),
                     line_number,
                 )?;
-                self.write_slot(target_slot, file_value);
-                self.check_messages()
+                self.give_step_result(target_slot, file_value)
             }
             CodeInstruction::DeclareFunction { function_index } => {
                 self.declare_function(function_index as usize)
@@ -12386,10 +12409,11 @@ impl<'run> ScriptInterpreter<'run> {
         self.check_notices()
     }
 
-    /// What a call of one of nphp's own functions gives: into the slot,
-    /// or after the messages it gave are shown ([`Self::late_result`]).
+    /// What a step that may warn gives (one of nphp's own functions, a
+    /// join, a cast, the read of an element): into the slot, or, when
+    /// messages wait, once they are shown ([`Self::late_result`]).
     #[inline(always)]
-    fn give_call_result(
+    fn give_step_result(
         &mut self,
         target_slot: u32,
         given_value: ScriptValue,
@@ -12439,10 +12463,10 @@ impl<'run> ScriptInterpreter<'run> {
         if is_moved && let Some(stored_operand) = slot_change.stored_operand {
             self.release_operand(stored_operand);
         }
-        if let Some(result_value) = result_value {
-            self.write_slot(result_slot, result_value);
+        match result_value {
+            Some(result_value) => self.give_step_result(result_slot, result_value),
+            None => self.check_messages(),
         }
-        self.check_messages()
     }
 
     /// `[..., <key> => <source>]`: one more element.
@@ -13058,8 +13082,7 @@ impl<'run> ScriptInterpreter<'run> {
                 ScriptValue::NullValue
             }
         };
-        self.write_slot(target_slot, found_value);
-        self.check_messages()
+        self.give_step_result(target_slot, found_value)
     }
 
     /// `$$name = ...`: gives the variable named by `name_operand` a value.
@@ -13496,8 +13519,7 @@ impl<'run> ScriptInterpreter<'run> {
                 ScriptValue::NullValue
             }
         };
-        self.write_slot(target_slot, found_value);
-        self.check_messages()
+        self.give_step_result(target_slot, found_value)
     }
 
     /// `$GLOBALS['name'] = ...`, a variable the script names.
@@ -13537,8 +13559,7 @@ impl<'run> ScriptInterpreter<'run> {
                 ScriptValue::NullValue
             }
         };
-        self.write_slot(target_slot, found_value);
-        self.check_messages()
+        self.give_step_result(target_slot, found_value)
     }
 
     /// The slot of the script's own variable with the plain name
@@ -14113,7 +14134,7 @@ impl<'run> ScriptInterpreter<'run> {
                 ScriptValue::ArrayItems(result_array)
             }
         };
-        self.give_call_result(target_slot, given_value)
+        self.give_step_result(target_slot, given_value)
     }
 
     /// Gives the scope that runs this code, the script's own, its variables
@@ -14735,7 +14756,7 @@ impl<'run> ScriptInterpreter<'run> {
             // frame.
             let is_strict = self.is_running_strict();
             let own_value = self.call_own_function(EXISTS_FUNCTION, &[checked_value], is_strict)?;
-            return self.give_call_result(target_slot, own_value);
+            return self.give_step_result(target_slot, own_value);
         }
         let is_found = self.check_function(view_argument(&checked_value), find_kind)?;
         self.write_boolean(target_slot, is_found);
@@ -15186,7 +15207,7 @@ impl<'run> ScriptInterpreter<'run> {
             self.random_source,
             &self.notice_list,
         )?;
-        self.give_call_result(target_slot, given_value)
+        self.give_step_result(target_slot, given_value)
     }
 
     /// Calls the function whose number is in `callee_slot` with the
@@ -15284,7 +15305,7 @@ impl<'run> ScriptInterpreter<'run> {
                 let argument_values = self.slot_cells[argument_range].to_vec();
                 self.call_own_function(function_number, &argument_values, is_strict)?
             };
-            return self.give_call_result(target_slot, own_value);
+            return self.give_step_result(target_slot, own_value);
         }
         #[cfg(not(nphp_runtime))]
         if let Some(function_index) = find_numbered_function(function_number) {
@@ -15308,8 +15329,7 @@ impl<'run> ScriptInterpreter<'run> {
                         );
                         instruction_failure
                     })?;
-                self.write_slot(target_slot, given_value);
-                return self.check_messages();
+                return self.give_step_result(target_slot, given_value);
             }
             return self.call_extension_slots(
                 target_slot,
@@ -15330,8 +15350,7 @@ impl<'run> ScriptInterpreter<'run> {
             };
             let found_value =
                 self.call_outside_function(&lower_name, argument_values, call_rule)?;
-            self.write_slot(target_slot, found_value);
-            return self.check_messages();
+            return self.give_step_result(target_slot, found_value);
         }
         let function_index = function_number as u32;
         self.start_call(function_index)?;
@@ -15403,8 +15422,7 @@ impl<'run> ScriptInterpreter<'run> {
                 instruction_failure.expect("the function says why"),
             ));
         }
-        self.write_slot(extension_step.target_slot, given_value);
-        match self.check_messages() {
+        match self.give_step_result(extension_step.target_slot, given_value) {
             Ok(()) => Ok(None),
             Err(instruction_failure) => Err(Box::new(instruction_failure)),
         }
@@ -15487,8 +15505,7 @@ impl<'run> ScriptInterpreter<'run> {
                 }
             }
         }
-        self.write_slot(target_slot, given_value);
-        self.check_messages()
+        self.give_step_result(target_slot, given_value)
     }
 
     /// Calls a function on arrays with its values where they are
@@ -15542,7 +15559,7 @@ impl<'run> ScriptInterpreter<'run> {
             &mut self.pending_message_items,
         )?;
         release_call_operands(&mut self.slot_cells, argument_items, call_bits);
-        self.give_call_result(target_slot, given_value)
+        self.give_step_result(target_slot, given_value)
     }
 
     /// Calls a function of an extension with the values of these slots,
@@ -15561,8 +15578,7 @@ impl<'run> ScriptInterpreter<'run> {
             .map(|argument_cell| argument_cell.take_value())
             .collect();
         let given_value = self.call_extension_values(function_index, argument_values, is_strict)?;
-        self.write_slot(target_slot, given_value);
-        self.check_messages()
+        self.give_step_result(target_slot, given_value)
     }
 
     /// Calls a function of an extension with these values; one with none
@@ -15783,7 +15799,7 @@ impl<'run> ScriptInterpreter<'run> {
             }
             instruction_failure
         });
-        self.give_call_result(target_slot, call_result?)
+        self.give_step_result(target_slot, call_result?)
     }
 
     /// The function that really runs, and its values, of a call by number:
@@ -16123,10 +16139,7 @@ impl<'run> ScriptInterpreter<'run> {
             let call_result =
                 self.call_extension_values(function_index, argument_values, is_strict);
             return match call_result {
-                Ok(given_value) => {
-                    self.write_slot(target_slot, given_value);
-                    self.check_messages()
-                }
+                Ok(given_value) => self.give_step_result(target_slot, given_value),
                 Err(instruction_failure) => Err(instruction_failure),
             };
         }
@@ -16154,8 +16167,7 @@ impl<'run> ScriptInterpreter<'run> {
                 };
                 let found_value =
                     self.call_outside_function(&lower_name, argument_values, call_rule)?;
-                self.write_slot(target_slot, found_value);
-                return self.check_messages();
+                return self.give_step_result(target_slot, found_value);
             }
             let function_index = function_number as u32;
             let argument_count = argument_values.len() as u32;
@@ -16238,7 +16250,7 @@ impl<'run> ScriptInterpreter<'run> {
             }
             self.call_own_function(function_number, &argument_values, is_strict)?
         };
-        self.give_call_result(target_slot, own_value)
+        self.give_step_result(target_slot, own_value)
     }
 
     /// A call of one of nphp's own functions (but `call_user_func`):
@@ -17698,13 +17710,13 @@ impl<'run> ScriptInterpreter<'run> {
         let instruction_place =
             self.bytecode_program.block_items[block_index].place_items[instruction_index];
         let file_path = self.find_place_file(block_index, instruction_place.inline_site);
-        let late_result = self.late_result.take();
+        let late_items = [self.late_result.take(), self.late_old_value.take()];
         self.print_messages(
             file_path,
             instruction_place.instruction_line,
             (block_index, instruction_index),
         )?;
-        if let Some((target_slot, given_value)) = late_result {
+        for (target_slot, given_value) in late_items.into_iter().flatten() {
             self.write_slot(target_slot, given_value);
         }
         Ok(())
@@ -17766,8 +17778,7 @@ impl<'run> ScriptInterpreter<'run> {
                 })));
             }
         };
-        self.write_slot(target_slot, converted_value);
-        self.check_notices()
+        self.give_step_result(target_slot, converted_value)
     }
 
     /// Whether the value of an operand is one `is_callable` takes.
