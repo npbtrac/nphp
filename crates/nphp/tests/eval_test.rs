@@ -178,6 +178,57 @@ fn run_same_code_again() {
     );
 }
 
+/// Short functions called across `eval` run with no interpreter once they
+/// were read, when the values allow it (`quick_bodies.rs`): PHP 8.5.13
+/// prints the same for whole numbers, for what is none, for a number too
+/// large, for a value past the parameters, and for a trace.
+#[test]
+fn call_short_functions_again() {
+    let function_text = "eval('function add_to(&$total, $added) { $total += $added; return $total; } function read_own($given) { return $own - $given; } function &pick_item(&$list, $key) { return $list[$key]; }');\nfunction own_add(&$total, $added) { $total += $added; }\n";
+    check_answer(
+        "short-values",
+        &format!(
+            "<?php\n{function_text}foreach ([1, 2.5, '7', 1, PHP_INT_MAX, 1] as $given) {{\n    $total = 1;\n    echo add_to($total, $given), ' ', $total, ' ';\n    eval('own_add($total, $given);');\n    echo $total, ' ', add_to($given, $given), \"\\n\";\n}}\n"
+        ),
+        (
+            0,
+            "2 2 3 2\n3.5 3.5 6 5\n8 8 15 14\n2 2 3 2\n9.2233720368548E+18 9.2233720368548E+18 1.844674407371E+19 1.844674407371E+19\n2 2 3 2\n",
+            "",
+        ),
+    );
+    check_answer(
+        "short-elements",
+        &format!(
+            "<?php\n{function_text}$copies = [];\nfor ($turn = 0; $turn < 3; $turn++) {{\n    $list = [1, 'k' => 2];\n    $copy = $list;\n    foreach ([0, 'k', 'new'] as $key) {{\n        $item = &pick_item($list, $key);\n        $item = $turn . $key;\n        unset($item);\n    }}\n    echo $list[0], $list['k'], $list['new'], $copy[0], $copy['k'], count($copy), \"\\n\";\n}}\n"
+        ),
+        (0, "000k0new122\n101k1new122\n202k2new122\n", ""),
+    );
+    let warning_text =
+        "\nWarning: Undefined variable $own in ROOT/main.php(2) : eval()'d code on line 1\n";
+    check_answer(
+        "short-extras",
+        &format!(
+            "<?php\n{function_text}for ($turn = 0; $turn < 3; $turn++) {{ echo read_own($turn, 100), \"\\n\"; }}\n"
+        ),
+        (
+            0,
+            &format!("{warning_text}0\n{warning_text}-1\n{warning_text}-2\n"),
+            "",
+        ),
+    );
+    check_answer(
+        "short-trace",
+        &format!(
+            "<?php\n{function_text}$total = 1;\nfor ($turn = 0; $turn < 3; $turn++) {{\n    add_to($total, $turn);\n    if ($turn === 2) {{ add_to($total, []); }}\n}}\n"
+        ),
+        (
+            255,
+            "\nFatal error: Uncaught TypeError: Unsupported operand types: int + array in ROOT/main.php(2) : eval()'d code:1\nStack trace:\n#0 ROOT/main.php(7): add_to(4, Array)\n#1 {main}\n  thrown in ROOT/main.php(2) : eval()'d code on line 1\n",
+            "",
+        ),
+    );
+}
+
 /// More texts than there is room to keep, texts too long to keep, and kept
 /// code that makes a variable in two scopes: what PHP 8.5.13 gives.
 #[test]
