@@ -4,13 +4,20 @@
 use crate::array_items::ItemValue;
 use crate::closure_blocks::{ClosureValue, ClosureView};
 use crate::native_layout::{CALLED_CLOSURE_ADDRESS, EVAL_CLOSURE_ADDRESS, REFERENCE_TAG, UNSET_TAG};
-use crate::reference_blocks::ReferenceValue;
-use crate::value_cells::{ValueCell, copy_cell, read_cell_words, read_tag, release_value, write_failure};
+use crate::php_messages::{E_WARNING, ThrownClass};
+use crate::reference_blocks::{AskedUse, ReferenceValue, SpreadSharing, find_unbuilt_text};
+use crate::value_cells::{
+    OWN_LIMIT_KIND, ValueCell, copy_cell, keep_message, read_cell_words, read_tag, release_value, write_failure, write_stop,
+};
 use crate::value_rules::{EVAL_FUNCTION_BASE, find_closure_address};
 
+/// See [`EvalClosureRoutine`].
+pub const SHARING_QUESTION: u64 = 2;
+
 /// The routine of the piece for `eval` for its closures: a mark, and 0, to
-/// find the number of the mark's function; or the number of a function
-/// and 1, to find its mark.
+/// find the number of the mark's function; the number of a function and 1,
+/// to find its mark; or that and [`SHARING_QUESTION`], for the address of
+/// where the bytes are that say what it takes by reference, or 0.
 pub type EvalClosureRoutine = extern "C" fn(u64, u64) -> i64;
 
 /// The number of the function to call for the number a call found: a
@@ -41,12 +48,136 @@ pub(crate) fn resolve_closure(function_number: i64) -> i64 {
     }
 }
 
-fn ask_eval_piece(given_number: u64, is_naming: u64) -> i64 {
+/// What a function takes and gives by reference that a call found, by its
+/// number; `None` for one that takes and gives values, and for the
+/// program's own, of which its code knows.
+fn find_sharing_bytes(function_number: i64) -> Option<FoundSharing> {
+    let function_number = resolve_closure(function_number);
+    if function_number < EVAL_FUNCTION_BASE {
+        return None;
+    }
+    let sharing_address = ask_eval_piece((function_number - EVAL_FUNCTION_BASE) as u64, SHARING_QUESTION);
+    // Safety: that piece keeps it for good, or gives 0.
+    unsafe { (sharing_address as *const FoundSharing).as_ref().copied() }
+}
+
+fn find_outside_sharing(function_number: i64) -> Option<SpreadSharing<'static>> {
+    let found_sharing = find_sharing_bytes(function_number)?;
+    // Safety: the bytes are kept for good, and stay as they are while the
+    // question is answered.
+    Some(SpreadSharing::read_bytes(unsafe {
+        core::slice::from_raw_parts(found_sharing.sharing_bytes, found_sharing.sharing_length as usize)
+    }))
+}
+
+/// [`crate::script_bytecode::CodeInstruction::AskParameter`] of the
+/// function `function_number`: its parameter with the name of
+/// `place_number` bytes at `parameter_name`, or, when that is null, the one
+/// at that place; -1 stands for anything it takes or gives by reference.
+///
+/// # Safety
+/// The name's bytes are readable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_ask_parameter(
+    function_number: i64,
+    parameter_name: *const u8,
+    place_number: i64,
+    asked_use: u64,
+) -> AskedAnswer {
+    let no_answer = AskedAnswer {
+        message_length: 0,
+        is_shared: 0,
+    };
+    let Some(spread_sharing) = find_outside_sharing(function_number) else {
+        return no_answer;
+    };
+    let argument_position = if !parameter_name.is_null() {
+        // Safety: the caller's promise.
+        let name_bytes = unsafe { core::slice::from_raw_parts(parameter_name, place_number as usize) };
+        spread_sharing.find_position(name_bytes)
+    } else {
+        usize::try_from(place_number).ok()
+    };
+    let refuse_callee = || write_stop(OWN_LIMIT_KIND, |message_writer| {
+        message_writer.write_bytes(find_unbuilt_text(false).as_bytes())
+    });
+    let message_length = match argument_position {
+        None if parameter_name.is_null() => refuse_callee(),
+        Some(argument_position) if spread_sharing.is_shared(argument_position) => match asked_use {
+            _ if asked_use == AskedUse::RefuseValue as u64 => write_stop(ThrownClass::Error as u8, |message_writer| {
+                spread_sharing.write_refusal(argument_position, message_writer)
+            }),
+            _ if asked_use == AskedUse::WarnValue as u64 => {
+                keep_message(E_WARNING, |message_writer| {
+                    spread_sharing.write_warning(argument_position, message_writer)
+                });
+                0
+            }
+            _ if asked_use == AskedUse::RefuseUnbuilt as u64 => refuse_callee(),
+            _ => 0,
+        },
+        _ => return no_answer,
+    };
+    AskedAnswer {
+        message_length,
+        is_shared: 1,
+    }
+}
+
+/// Refuses a function of other code that takes or gives anything by
+/// reference, where PHP itself is to call it: 0, or the length of the
+/// message.
+pub(crate) fn refuse_shared_callee(function_number: i64) -> u64 {
+    match find_sharing_bytes(function_number) {
+        Some(_) => write_stop(OWN_LIMIT_KIND, |message_writer| {
+            message_writer.write_bytes(find_unbuilt_text(true).as_bytes())
+        }),
+        None => 0,
+    }
+}
+
+/// What [`nphp_ask_parameter`] gives, in two registers.
+#[repr(C)]
+pub struct AskedAnswer {
+    message_length: u64,
+    is_shared: u64,
+}
+
+/// The bytes that say how the function `function_number`, one of other
+/// code, takes the values of a call in the way `sharing_way`: what
+/// `nphp_share_spread` reads. No bytes when it takes and gives values.
+#[unsafe(no_mangle)]
+pub extern "C" fn nphp_find_sharing(function_number: i64, sharing_way: u64) -> FoundSharing {
+    let Some(found_sharing) = find_sharing_bytes(function_number) else {
+        return FoundSharing {
+            sharing_length: 0,
+            sharing_bytes: core::ptr::null_mut(),
+        };
+    };
+    // Safety: the bytes are kept for good, and nothing else looks at them
+    // meanwhile.
+    let sharing_bytes = unsafe {
+        core::slice::from_raw_parts_mut(found_sharing.sharing_bytes, found_sharing.sharing_length as usize)
+    };
+    SpreadSharing::write_way(sharing_bytes, sharing_way as u8);
+    found_sharing
+}
+
+/// Where the bytes are that [`SpreadSharing`] reads: the piece for `eval`
+/// keeps one for each function asked about.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct FoundSharing {
+    pub(crate) sharing_length: u64,
+    pub(crate) sharing_bytes: *mut u8,
+}
+
+fn ask_eval_piece(given_number: u64, asked_kind: u64) -> i64 {
     // Safety: only the piece for `eval`, which made what is asked about,
     // writes this field, with a routine of this type.
     let closure_routine: EvalClosureRoutine =
         unsafe { core::mem::transmute(*(EVAL_CLOSURE_ADDRESS as *const u64)) };
-    closure_routine(given_number, is_naming)
+    closure_routine(given_number, asked_kind)
 }
 
 /// Makes a closure of the program's function `function_index` in

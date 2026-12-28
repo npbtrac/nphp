@@ -23,14 +23,14 @@ use crate::extension_registry::FunctionIndex;
 #[cfg(not(nphp_runtime))]
 use crate::looked_results::gives_looked;
 use crate::php_messages::{E_NOTICE, E_WARNING, NoticeList};
-use crate::reference_blocks::SpreadSharing;
+use crate::reference_blocks::{AskedUse, SpreadSharing};
 use crate::scope_names::{ScopeNames, find_text_key};
 use crate::script_program::{
-    ArgumentName, ArrayElement, AssignShared, AssignTarget, CapturedValue, ClosureCreation,
-    CombineOperator, FixedKind, FoundArgument, FunctionBody, FunctionParameter, IncludeKind,
-    LinkedPlace, LinkedVariable, LogicOperator, MatchArm, NameMap, NamedCall, PatternElement,
-    ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction, ScriptProgram, ScriptStatement,
-    SharedCall, SharedUse, StaticStart, SwitchCase, TemplatePart, UnsetScope,
+    ArgumentName, ArrayElement, AskedParameter, AssignShared, AssignTarget, CapturedValue,
+    ClosureCreation, CombineOperator, FixedKind, FoundArgument, FunctionBody, FunctionParameter,
+    IncludeKind, LinkedPlace, LinkedVariable, LogicOperator, MatchArm, NameMap, NamedCall,
+    PatternElement, ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction, ScriptProgram,
+    ScriptStatement, SharedCall, SharedUse, StaticStart, SwitchCase, TemplatePart, UnsetScope,
 };
 use crate::shared_variables::{
     SharedScope, SharedSlotMap, list_given_slots, list_shared_variables, mark_shared_variables,
@@ -860,11 +860,21 @@ pub enum CodeInstruction {
     /// reference become references; the call's values before them are in
     /// `array_slot`, if any. Before the call, with none: the array of its
     /// values in `array_slot` gets them as the function takes them.
-    /// `text_index`: what [`crate::reference_blocks::SpreadSharing`] reads.
     ShareSpread {
         array_slot: u32,
         source_slot: u32,
-        text_index: u32,
+        sharing_source: SharingSource,
+    },
+    /// Asks the function whose number is in `callee_slot` about a parameter,
+    /// when it is one of other code than the program's
+    /// ([`crate::shared_arguments::describe_sharing`]): 1 goes to
+    /// `target_slot` when it takes a reference, 0 when it doesn't or is the
+    /// program's own. `asked_use` says what else is done with a yes.
+    AskParameter {
+        target_slot: u32,
+        callee_slot: u32,
+        asked_place: AskedPlace,
+        asked_use: AskedUse,
     },
     /// What a call gave, in `source_slot`: a reference becomes that of
     /// `target_slot`, any other value goes to that variable; with
@@ -1185,6 +1195,27 @@ impl CodeInstruction {
             _ => unreachable!("the instruction gives no value"),
         }
     }
+}
+
+/// Who says what a call with `...$values` gives by reference
+/// ([`crate::reference_blocks::SpreadSharing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SharingSource {
+    /// The bytes of one of the program's strings.
+    WrittenText(u32),
+    /// The function whose number is in the slot, when it is one of other
+    /// code, called in this way.
+    FoundCallee { callee_slot: u32, sharing_way: u8 },
+}
+
+/// The parameter a [`CodeInstruction::AskParameter`] asks about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskedPlace {
+    PlaceNumber(u32),
+    /// The one with the name that is this string of the program's.
+    NamedText(u32),
+    /// Anything the function takes or gives by reference.
+    AnyPlace,
 }
 
 /// What a [`CodeInstruction::UseClosure`] does.
@@ -2426,9 +2457,13 @@ struct BlockCompiler {
     piped_slots: Vec<u32>,
     /// Whether some function has a parameter by reference.
     has_references: bool,
+    /// The call compiled next is one of a function the program declares in
+    /// a branch, and gives values: other code may have declared the name's
+    /// function with `&`, which is refused.
+    refuses_outside: bool,
     /// What a call with `...` that is compiled next takes by reference
     /// ([`SpreadCall`](crate::script_program::SpreadCall)).
-    spread_sharing: Option<(SharingTexts, bool)>,
+    spread_sharing: Option<SpreadSources>,
     /// The function whose body is compiled, by index, and the type of what
     /// it returns; the body for calls to copy when the last is `true`.
     returned_check: Option<(u32, TypeSet, bool)>,
@@ -2820,6 +2855,7 @@ fn list_changed_slots(code_instruction: CodeInstruction) -> Option<[Option<u32>;
         | CodeInstruction::WriteShared { .. }
         | CodeInstruction::ShareSlot { .. }
         | CodeInstruction::ShareSpread { .. }
+        | CodeInstruction::AskParameter { .. }
         | CodeInstruction::BindResult { .. }
         | CodeInstruction::StartSharedWalk { .. }
         | CodeInstruction::WalkShared { .. }
@@ -3806,6 +3842,7 @@ fn create_inline_body(
         | CodeInstruction::ShareGlobal { .. }
         | CodeInstruction::LinkByName { .. }
         | CodeInstruction::ShareSpread { .. }
+        | CodeInstruction::AskParameter { .. }
         | CodeInstruction::BindResult { .. }
         | CodeInstruction::StartSharedWalk { .. }
         | CodeInstruction::WalkShared { .. }
@@ -5494,6 +5531,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
         | CodeInstruction::ShareGlobal { .. }
         | CodeInstruction::LinkByName { .. }
         | CodeInstruction::ShareSpread { .. }
+        | CodeInstruction::AskParameter { .. }
         | CodeInstruction::BindResult { .. }
         | CodeInstruction::StartSharedWalk { .. }
         | CodeInstruction::WalkShared { .. }
@@ -7707,6 +7745,7 @@ impl BlockCompiler {
             CodeInstruction::CountItems { target_slot, .. }
             | CodeInstruction::RandomInto { target_slot, .. }
             | CodeInstruction::FindFunction { target_slot, .. }
+            | CodeInstruction::AskParameter { target_slot, .. }
             | CodeInstruction::CountArguments { target_slot, .. }
             | CodeInstruction::SilenceStart {
                 saved_slot: target_slot,
@@ -8239,6 +8278,7 @@ impl BlockCompiler {
         }
         let name_value =
             ScriptExpression::ConstantValue(ScriptConstant::TextBytes(looked_name.into_bytes()));
+        self.refuses_outside = self.uses_eval || self.is_arriving_code;
         if name_items.is_empty() {
             let call_expression = ScriptExpression::CallByName {
                 name_value: Box::new(name_value),
@@ -9741,6 +9781,14 @@ impl BlockCompiler {
     /// call another, in a script with parameters by reference: PHP warns
     /// of each value such a one gives a function by them.
     fn refuse_found_callers(&mut self, callee_slot: u32, line_number: u32) {
+        if core::mem::take(&mut self.refuses_outside) {
+            self.ask_parameter(
+                callee_slot,
+                AskedPlace::AnyPlace,
+                AskedUse::RefuseUnbuilt,
+                line_number,
+            );
+        }
         if !self.has_references {
             return;
         }
@@ -10002,6 +10050,7 @@ impl BlockCompiler {
             has_closures: false,
             piped_slots: Vec::new(),
             has_references: false,
+            refuses_outside: false,
             spread_sharing: None,
             returned_check: None,
             known_types: KnownTypes::default(),
@@ -13135,12 +13184,17 @@ impl BlockCompiler {
     #[inline(never)]
     fn share_spread(
         &mut self,
-        spread_sharing: &Option<(SharingTexts, bool)>,
+        spread_sharing: &Option<SpreadSources>,
         callee_slot: u32,
         (array_slot, line_number): (u32, u32),
         spread_value: Option<&ScriptExpression>,
     ) {
-        let Some((sharing_items, is_found)) = spread_sharing else {
+        let Some(SpreadSources {
+            sharing_items,
+            is_found,
+            asked_way,
+        }) = spread_sharing
+        else {
             return;
         };
         let source_slot = match spread_value {
@@ -13167,13 +13221,81 @@ impl BlockCompiler {
                 CodeInstruction::ShareSpread {
                     array_slot,
                     source_slot,
-                    text_index,
+                    sharing_source: SharingSource::WrittenText(text_index),
                 },
                 create_place(line_number, [0, 0]),
             );
             if let Some(next_jump) = next_jump {
                 let next_index = self.instruction_items.len() as u32;
                 self.patch_jump(next_jump, next_index);
+            }
+        }
+        if let &Some(sharing_way) = asked_way
+            && (spread_value.is_none() || sharing_way == SpreadSharing::ELEMENT_WAY)
+        {
+            self.emit_instruction(
+                CodeInstruction::ShareSpread {
+                    array_slot,
+                    source_slot,
+                    sharing_source: SharingSource::FoundCallee {
+                        callee_slot,
+                        sharing_way,
+                    },
+                },
+                create_place(line_number, [0, 0]),
+            );
+        }
+    }
+
+    /// [`CodeInstruction::AskParameter`]; gives the slot of the answer.
+    fn ask_parameter(
+        &mut self,
+        callee_slot: u32,
+        asked_place: AskedPlace,
+        asked_use: AskedUse,
+        line_number: u32,
+    ) -> u32 {
+        let target_slot = self.allocate_temporary();
+        self.emit_instruction(
+            CodeInstruction::AskParameter {
+                target_slot,
+                callee_slot,
+                asked_place,
+                asked_use,
+            },
+            create_place(line_number, [0, 0]),
+        );
+        target_slot
+    }
+
+    /// Goes on elsewhere when the function in `callee_slot`, one of other
+    /// code, takes the parameter by reference (`jump_when`), or when it
+    /// doesn't.
+    fn emit_parameter_look(
+        &mut self,
+        callee_slot: u32,
+        asked_place: AskedPlace,
+        jump_when: bool,
+    ) -> usize {
+        let answer_slot = self.ask_parameter(callee_slot, asked_place, AskedUse::GiveAnswer, 0);
+        self.emit_instruction(
+            CodeInstruction::JumpIfCompare {
+                comparison_operator: ComparisonOperator::IsIdentical,
+                jump_when,
+                left_operand: ValueOperand::SlotValue(answer_slot),
+                right_operand: ValueOperand::ConstantValue(1),
+                target_index: 0,
+            },
+            InstructionPlace::default(),
+        )
+    }
+
+    fn find_asked_place(&mut self, asked_parameter: &AskedParameter) -> AskedPlace {
+        match asked_parameter {
+            AskedParameter::PlaceNumber(place_number) => AskedPlace::PlaceNumber(*place_number),
+            AskedParameter::ParameterName(parameter_name) => {
+                self.text_items.push(parameter_name.as_bytes().to_vec());
+                AskedPlace::NamedText(self.text_items.len() as u32 - 1)
             }
         }
     }
@@ -14436,6 +14558,7 @@ impl BlockCompiler {
                         let name_value = ScriptExpression::ConstantValue(
                             ScriptConstant::TextBytes(function_name.into_bytes()),
                         );
+                        self.refuses_outside = self.uses_eval || self.is_arriving_code;
                         self.compile_spread_call(
                             Some((&name_value, FindKind::VariableCall)),
                             0,
@@ -14625,8 +14748,11 @@ impl BlockCompiler {
                 self.compile_shared_call(shared_call, target_slot);
             }
             ScriptExpression::SpreadCall(spread_call) => {
-                self.spread_sharing =
-                    Some((spread_call.sharing_items.clone(), spread_call.is_found));
+                self.spread_sharing = Some(SpreadSources {
+                    sharing_items: spread_call.sharing_items.clone(),
+                    is_found: spread_call.is_found,
+                    asked_way: spread_call.asked_way,
+                });
                 self.compile_into(&spread_call.call_expression, target_slot);
             }
             // `count(get_defined_vars())`: the variables are counted
@@ -17007,23 +17133,40 @@ impl BlockCompiler {
         let FoundArgument {
             argument_value,
             sharing_items,
+            asked_parameter,
+            is_user_call,
             is_unbuilt,
             line_number,
         } = found_argument;
+        let asked_place = asked_parameter
+            .as_ref()
+            .map(|asked_parameter| self.find_asked_place(asked_parameter));
         // Only one of the two ways runs, each with its own keys.
-        let shared_target = match found_argument.is_user_call() || *is_unbuilt {
-            true => None,
-            false => find_changed_target(argument_value),
+        let shared_target = match argument_value {
+            _ if *is_user_call || *is_unbuilt => None,
+            ScriptExpression::ShareElement { element_target, .. } => Some(element_target.clone()),
+            _ => find_changed_target(argument_value),
         };
         if let Some(shared_target) = shared_target {
-            let share_jumps: Vec<usize> = sharing_items
+            let mut share_jumps: Vec<usize> = sharing_items
                 .iter()
                 .map(|sharing_function| {
                     self.emit_function_look(callee_slot, sharing_function.function_index, true)
                 })
                 .collect();
+            if let Some(asked_place) = asked_place {
+                share_jumps.push(self.emit_parameter_look(callee_slot, asked_place, true));
+            }
             let mut branch_start = self.enter_branch();
-            self.compile_into(argument_value, target_slot);
+            if let ScriptExpression::ShareElement { .. } = argument_value {
+                // `name($list[])` of one that takes a value.
+                self.emit_instruction(
+                    CodeInstruction::RefuseUnbuilt { is_call: false },
+                    create_place(*line_number, [0, 0]),
+                );
+            } else {
+                self.compile_into(argument_value, target_slot);
+            }
             self.leave_branch(&mut branch_start);
             let end_jump = self.emit_instruction(
                 CodeInstruction::JumpTo { target_index: 0 },
@@ -17042,12 +17185,20 @@ impl BlockCompiler {
         }
         // A function that takes it by reference gets the call's reference.
         if let ScriptExpression::SharedCall(shared_call) = argument_value
-            && !found_argument.is_user_call()
+            && !*is_user_call
         {
             let mut end_jumps = Vec::new();
-            for sharing_function in sharing_items {
-                let next_jump =
-                    self.emit_function_look(callee_slot, sharing_function.function_index, false);
+            let look_items = sharing_items
+                .iter()
+                .map(|sharing_function| Ok(sharing_function.function_index))
+                .chain(asked_place.map(Err));
+            for look_item in look_items {
+                let next_jump = match look_item {
+                    Ok(function_index) => {
+                        self.emit_function_look(callee_slot, function_index, false)
+                    }
+                    Err(asked_place) => self.emit_parameter_look(callee_slot, asked_place, false),
+                };
                 let mut branch_start = self.enter_branch();
                 self.compile_into(&shared_call.call_expression, target_slot);
                 self.bind_result(
@@ -17096,6 +17247,27 @@ impl BlockCompiler {
             let next_index = self.instruction_items.len() as u32;
             self.patch_jump(next_jump, next_index);
         }
+        let Some(asked_place) = asked_place else {
+            return;
+        };
+        if !*is_unbuilt && !*is_user_call && argument_value.is_call_result() {
+            let next_jump = self.emit_parameter_look(callee_slot, asked_place, false);
+            self.bind_result(
+                NO_RESULT_SLOT,
+                target_slot,
+                (Some(PASSED_NOTICE), *line_number),
+            );
+            self.patch_jump_here(next_jump);
+            return;
+        }
+        let asked_use = if *is_unbuilt {
+            AskedUse::RefuseUnbuilt
+        } else if *is_user_call {
+            AskedUse::WarnValue
+        } else {
+            AskedUse::RefuseValue
+        };
+        self.ask_parameter(callee_slot, asked_place, asked_use, *line_number);
     }
 
     #[cold]
@@ -18594,9 +18766,13 @@ impl From<CombineOperator> for PathAction {
     }
 }
 
-/// For each function a call with `...` may be of, by index, what it takes
-/// by reference.
-type SharingTexts = Vec<(usize, Vec<u8>)>;
+/// What says which values a call with `...` gives by reference, as a
+/// [`SpreadCall`](crate::script_program::SpreadCall) has it.
+struct SpreadSources {
+    sharing_items: Vec<(usize, Vec<u8>)>,
+    is_found: bool,
+    asked_way: Option<u8>,
+}
 
 /// PHP's notice for what a call gives where a variable should be.
 const PASSED_NOTICE: &str = "Only variables should be passed by reference";
@@ -19486,8 +19662,9 @@ foreach ([1, 2] as $any) { echo $any(1); }
     #[test]
     fn inlines_small_calls() {
         // Without code from eval and files found while it runs: those could
-        // have a function that links one of the script's variables, and each
-        // loop would be there twice.
+        // have a function that links one of the script's variables, so that
+        // each loop would be there twice, or that `$label_function(...)`
+        // gives a reference.
         let script_text = include_str!("../../../comparison/same_output/every_feature.php")
             .replace("eval(", "defined(")
             .replace("include ", "")

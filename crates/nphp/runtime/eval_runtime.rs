@@ -110,6 +110,8 @@ mod reference_blocks;
 mod walk_records;
 #[path = "../src/program_walk.rs"]
 mod program_walk;
+#[path = "../src/shared_arguments.rs"]
+mod shared_arguments;
 #[path = "../src/shared_variables.rs"]
 mod shared_variables;
 #[path = "../src/scope_rules.rs"]

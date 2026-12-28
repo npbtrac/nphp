@@ -46,11 +46,11 @@ use crate::script_program::{
     ArgumentName, ArrayElement, AssignShared, AssignTarget, CapturedValue, CapturedVariable,
     ClosureCreation, CombineOperator, ConditionBranch, FixedKind, FunctionBody, FunctionParameter,
     IncludeKind, LinkedPlace, LinkedVariable, LogicOperator, MatchArm, NameMap, NamedCall,
-    PatternElement, ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction, ScriptProgram,
-    ScriptStatement, SharedCall, SharedUse, SlotSet, SwitchCase, TemplatePart, UnsetScope,
-    has_shared_pattern,
+    PatternElement, PlainFinder, ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction,
+    ScriptProgram, ScriptStatement, SharedCall, SharedUse, SlotSet, SwitchCase, TemplatePart,
+    UnsetScope, has_shared_pattern,
 };
-use crate::shared_variables::{settle_global_names, share_arguments};
+use crate::shared_variables::{may_share_values, settle_global_names, share_arguments};
 use crate::source_files::{FileCheck, OpenedFile, read_file_second};
 use crate::source_lexer::{
     SourceNotice, SourceToken, SourceTokens, TemplateKey, TokenKind, read_source_tokens,
@@ -98,7 +98,7 @@ pub fn read_script_program(
         ScriptError::create_error(ErrorKind::FileProblem, error_text, file_name, 0)
     })?;
     program_reader.load_file(&script_path, file_name, &source_bytes, None)?;
-    program_reader.finish_program()
+    program_reader.finish_program(&mut |_| false)
 }
 
 /// Reads the script in `source_bytes` alone, for tests.
@@ -109,7 +109,7 @@ pub fn read_script_source(
 ) -> Result<ScriptProgram, ScriptError> {
     let mut program_reader = ProgramReader::create_reader();
     program_reader.load_file(file_name, file_name, source_bytes, None)?;
-    program_reader.finish_program()
+    program_reader.finish_program(&mut |_| false)
 }
 
 /// Reads the code `eval` runs (`code_bytes`, named `code_name` in
@@ -125,6 +125,7 @@ pub fn read_eval_code(
     code_name: &str,
     code_path: &str,
     (variable_names, is_linked): (&Rc<ScopeNames>, bool),
+    plain_finder: PlainFinder<'_>,
 ) -> Result<ScriptProgram, ScriptError> {
     let source_bytes = open_eval_code(code_bytes);
     let mut program_reader = ProgramReader::create_reader();
@@ -136,6 +137,7 @@ pub fn read_eval_code(
         &source_bytes,
         (code_name, code_path),
         (variable_names, is_linked),
+        plain_finder,
     )
 }
 
@@ -158,6 +160,7 @@ pub fn read_included_code(
     file_name: &str,
     (file_path, real_path): (&str, &str),
     (variable_names, is_linked): (&Rc<ScopeNames>, bool),
+    plain_finder: PlainFinder<'_>,
 ) -> Result<ScriptProgram, ScriptError> {
     let mut program_reader = ProgramReader::create_reader();
     program_reader.first_real_path = Some(real_path.to_string());
@@ -166,6 +169,7 @@ pub fn read_included_code(
         source_bytes,
         (file_name, file_path),
         (variable_names, is_linked),
+        plain_finder,
     )
 }
 
@@ -176,6 +180,7 @@ fn read_arriving_code(
     source_bytes: &[u8],
     (code_name, code_path): (&str, &str),
     (variable_names, is_linked): (&Rc<ScopeNames>, bool),
+    plain_finder: PlainFinder<'_>,
 ) -> Result<ScriptProgram, ScriptError> {
     program_reader.is_eval_code = true;
     if is_linked {
@@ -187,7 +192,7 @@ fn read_arriving_code(
     program_reader.named_shared_items = vec![false; variable_names.count_names()];
     program_reader.scope_items[0].finds_variables_by_name = true;
     program_reader.load_file(code_path, code_name, source_bytes, None)?;
-    program_reader.finish_program()
+    program_reader.finish_program(plain_finder)
 }
 
 /// Whether PHP 8.5.13 has a built-in constant of this name, or an
@@ -468,7 +473,10 @@ impl ProgramReader {
 
     /// The program, once every file is read: a call to a built-in
     /// function nphp doesn't have, which no file declares, is refused.
-    fn finish_program(mut self) -> Result<ScriptProgram, ScriptError> {
+    fn finish_program(
+        mut self,
+        plain_finder: PlainFinder<'_>,
+    ) -> Result<ScriptProgram, ScriptError> {
         for (script_function, first_call) in self.function_items.iter().zip(&self.first_call_items)
         {
             // One the script declares too, in code that never runs, is
@@ -578,10 +586,22 @@ impl ProgramReader {
                     .collect()
             }),
         };
+        // What a value that is called can be depends on it.
+        script_program.shares_names |= script_program
+            .function_items
+            .iter()
+            .filter_map(|script_function| script_function.function_body.as_ref())
+            .any(|function_body| function_body.has_references());
         #[cfg(not(nphp_runtime))]
-        let known_functions = (script_program.shares_names && !script_program.is_arriving_code)
-            .then(|| crate::known_functions::KnownFunctions::read_program(&mut script_program));
-        share_arguments(&mut script_program)?;
+        let known_functions = (!script_program.is_arriving_code
+            && (script_program.shares_names || may_share_values(&script_program)))
+        .then(|| crate::known_functions::KnownFunctions::read_program(&mut script_program));
+        share_arguments(
+            &mut script_program,
+            #[cfg(not(nphp_runtime))]
+            known_functions.as_ref(),
+            plain_finder,
+        )?;
         #[cfg(not(nphp_runtime))]
         if !script_program.is_arriving_code {
             crate::plain_names::keep_plain_names(&mut script_program);

@@ -27,10 +27,12 @@ use core::cell::{Cell, RefCell};
 use core::fmt::Write;
 
 use crate::closure_blocks::ClosureView;
+use crate::closure_calls::{FoundSharing, SHARING_QUESTION};
+use crate::shared_arguments::write_sharing_bytes;
 use crate::value_rules::{find_closure_address, number_closure};
 use crate::array_blocks::{ArrayFailure, ArrayValue};
 use crate::array_items::ItemValue;
-use crate::reference_blocks::ReferenceValue;
+use crate::reference_blocks::{ReferenceValue, SpreadSharing};
 use crate::error_handlers::{HandlerEntry, create_handler_state, find_handler_state};
 use crate::function_names::{
     find_function_record, find_table_function, find_table_place, visit_table_functions,
@@ -120,9 +122,11 @@ pub struct EvalSite {
 /// the program's heap (its address at [`EVAL_STATE_ADDRESS`]).
 struct EvalState {
     shared_world: Rc<RefCell<SharedWorld>>,
-    /// The names of the functions code from `eval` declared that the
-    /// compiled code found, by the number it got for them.
-    found_name_items: RefCell<Vec<Box<[u8]>>>,
+    /// [`EvalState::find_sharing_address`] of each function code from
+    /// `eval` declared that the compiled code asked about, by its number.
+    sharing_addresses: RefCell<Vec<Option<usize>>>,
+    /// The variables of a scope that has none, for calls.
+    empty_slots: Rc<[u32]>,
     /// The error handlers taken away while they run, the latest last.
     taken_handler_items: RefCell<Vec<HandlerEntry>>,
     /// How many interpreters this piece started, for their seeds.
@@ -167,7 +171,7 @@ impl CompiledHost {
     fn create_bare() -> CompiledHost {
         CompiledHost {
             frame_base: core::ptr::null_mut(),
-            slot_items: Rc::from([]),
+            slot_items: Rc::clone(&find_eval_state().empty_slots),
             name_table: core::ptr::null(),
             store_cell: core::ptr::null_mut(),
         }
@@ -692,6 +696,32 @@ impl EvalHost for CompiledHost {
         Some((create_site_path(part_bytes), declared_line))
     }
 
+    fn describe_host_function(&mut self, lower_name: &[u8]) -> Option<Box<[u8]>> {
+        let function_number = find_script_function(lower_name)?;
+        // Safety: the table is the program's, and the number was found in
+        // it.
+        let function_record =
+            unsafe { find_function_record(find_links().function_table, function_number)? };
+        let gives_reference = function_record.gives_reference;
+        if function_record.is_extension()
+            || !(gives_reference
+                || function_record.shares_rest
+                || function_record.list_shared_parameters().any(|(_, _, is_shared)| is_shared))
+        {
+            return None;
+        }
+        let mut parameter_items = function_record
+            .list_shared_parameters()
+            .map(|(_, parameter_name, is_shared)| (parameter_name, is_shared));
+        let mut sharing_bytes = write_sharing_bytes(
+            function_record.function_name,
+            &mut parameter_items,
+            (function_record.shares_rest, SpreadSharing::ELEMENT_WAY),
+        )?;
+        SpreadSharing::mark_result(&mut sharing_bytes, gives_reference);
+        Some(sharing_bytes.into())
+    }
+
     fn call_host_function(
         &mut self,
         lower_name: &[u8],
@@ -711,7 +741,7 @@ impl EvalHost for CompiledHost {
             }
             // Safety: a local cell with no value.
             if let Err(instruction_failure) =
-                unsafe { write_cell_value(&raw mut argument_cell, argument_value) }
+                unsafe { write_left_value(&raw mut argument_cell, argument_value) }
             {
                 release_cells(&mut argument_cells);
                 return Err(instruction_failure);
@@ -778,7 +808,7 @@ impl EvalHost for CompiledHost {
         let return_cell = RETURN_CELL_ADDRESS as *mut ValueCell;
         // Safety: the return cell is the program's; an unset one reads as
         // null.
-        let given_value = unsafe { read_cell_value(return_cell) };
+        let given_value = unsafe { read_variable_value(return_cell) };
         // Safety: as above; its value is let go of once, then it is unset.
         unsafe {
             release_value(return_cell);
@@ -1034,10 +1064,12 @@ pub unsafe extern "C" fn nphp_find_eval_function(name_start: *const u8, name_len
         unsafe { core::slice::from_raw_parts(name_start, name_length as usize) }.to_ascii_lowercase();
     // Only compiled code asks, which runs while no interpreter holds the
     // shared world (they let go of it before calling the program).
-    if !eval_state.shared_world.borrow().has_eval_function(&lower_name) {
-        return -1;
-    }
-    find_eval_index(lower_name)
+    // The number is the function's place among those `eval` declared.
+    eval_state
+        .shared_world
+        .borrow()
+        .find_eval_number(&lower_name)
+        .map_or(-1, i64::from)
 }
 
 /// Where the function code from `eval` declared of this name (any case)
@@ -1070,41 +1102,32 @@ pub unsafe extern "C" fn nphp_find_eval_place(
     }
 }
 
-/// The number the compiled code calls a function code from `eval`
-/// declared by (its name in lower case), from 0.
-fn find_eval_index(lower_name: Vec<u8>) -> i64 {
-    let mut found_name_items = find_eval_state().found_name_items.borrow_mut();
-    let found_index = found_name_items
-        .iter()
-        .position(|found_name| **found_name == *lower_name)
-        .unwrap_or_else(|| {
-            found_name_items.push(lower_name.into_boxed_slice());
-            found_name_items.len() - 1
-        });
-    found_index as i64
-}
-
 /// For a closure with a program's mark (`is_naming` 0): the number of its
 /// function, as a call by name finds it. For the function code from
 /// `eval` declared that has a number (`is_naming` 1): the mark closures
-/// of it have.
+/// of it have; or ([`SHARING_QUESTION`]) the address of where the bytes are
+/// that say what it takes and gives by reference, 0 when it does neither.
 #[unsafe(no_mangle)]
 pub extern "C" fn nphp_settle_eval_closure(given_number: u64, is_naming: u64) -> i64 {
     let eval_state = find_eval_state();
-    if is_naming != 0 {
-        let function_name = eval_state.found_name_items.borrow()[given_number as usize].clone();
-        return i64::from(eval_state.shared_world.borrow_mut().mark_closure_name(&function_name));
+    if is_naming == SHARING_QUESTION {
+        return eval_state.find_sharing_address(given_number as usize) as i64;
     }
-    let (closure_name, is_eval_function) = {
+    if is_naming != 0 {
+        let mut shared_world = eval_state.shared_world.borrow_mut();
+        let function_name = shared_world.find_eval_name(given_number as usize);
+        return i64::from(shared_world.mark_closure_name(&function_name));
+    }
+    let (closure_name, eval_place) = {
         let shared_world = eval_state.shared_world.borrow();
         let closure_name = shared_world
             .find_closure_name(given_number as u32)
             .expect("a mark is one of the list")
             .to_vec();
-        let is_eval_function = shared_world.has_eval_function(&closure_name);
-        (closure_name, is_eval_function)
+        let eval_place = shared_world.find_eval_number(&closure_name);
+        (closure_name, eval_place)
     };
-    find_handler_number(&closure_name, is_eval_function).expect("a function that was found stays")
+    find_handler_number(&closure_name, eval_place).expect("a function that was found stays")
 }
 
 /// Calls the function code from `eval` declared that
@@ -1122,9 +1145,9 @@ pub unsafe extern "C" fn nphp_call_eval_function(
     given_cell: *mut ValueCell,
 ) -> u64 {
     let eval_state = find_eval_state();
-    // The compiled code has only numbers [`find_eval_index`] gave, and
-    // the list only grows.
-    let lower_name = eval_state.found_name_items.borrow()[eval_number as usize].clone();
+    // The compiled code kept it just before its call.
+    // Safety: the field is in the program's memory.
+    let call_rule = CallRule::find_rule(unsafe { *(CALL_RULE_ADDRESS as *const u64) });
     let mut argument_values = Vec::with_capacity(argument_count as usize);
     for argument_index in 0..argument_count as usize {
         // Safety: the caller passes `argument_count` cells.
@@ -1135,22 +1158,27 @@ pub unsafe extern "C" fn nphp_call_eval_function(
             continue;
         }
         // Safety: as above.
-        match unsafe { read_cell_value(argument_cell) } {
+        match unsafe { read_variable_value(argument_cell.cast_mut()) } {
             Ok(argument_value) => argument_values.push(argument_value),
             Err(instruction_failure) => return handle_failure(instruction_failure),
         }
+    }
+    // Such a call gives values, and no step asked for them.
+    if call_rule == CallRule::InternalCall && eval_state.find_sharing_address(eval_number as usize) != 0 {
+        let refusal_text = String::from(crate::reference_blocks::find_unbuilt_text(true));
+        return handle_failure(InstructionFailure::DescribedFailure(refusal_text));
     }
     let call_result = call_eval_function(
         &mut CompiledHost::create_bare(),
         &eval_state.shared_world,
         eval_state.pick_seed(),
-        (&lower_name, argument_values),
-        // The compiled code kept it just before its call.
-        // Safety: the field is in the program's memory.
-        CallRule::find_rule(unsafe { *(CALL_RULE_ADDRESS as *const u64) }),
+        // The compiled code has only numbers [`nphp_find_eval_function`] gave, and
+        // the list only grows.
+        (eval_number as u32, argument_values),
+        call_rule,
     );
     // Safety: `given_cell` is the caller's unset cell.
-    match call_result.and_then(|given_value| unsafe { write_cell_value(given_cell, &given_value) }) {
+    match call_result.and_then(|given_value| unsafe { write_left_value(given_cell, &given_value) }) {
         Ok(()) => 0,
         Err(instruction_failure) => handle_failure(instruction_failure),
     }
@@ -1171,16 +1199,39 @@ pub unsafe extern "C" fn nphp_find_eval_parameter(
     let eval_state = find_eval_state();
     // Safety: as this function's contract.
     let parameter_name = unsafe { core::slice::from_raw_parts(name_bytes, name_length as usize) };
-    let found_name_items = eval_state.found_name_items.borrow();
+    let function_name = eval_state.shared_world.borrow().find_eval_name(eval_number as usize);
     find_eval_parameter(
         &eval_state.shared_world,
-        &found_name_items[eval_number as usize],
+        &function_name,
         parameter_name,
     )
     .map_or(-1, |parameter_index| parameter_index as i64)
 }
 
 impl EvalState {
+    /// For [`nphp_settle_eval_closure`]: worked out once for each function.
+    fn find_sharing_address(&self, eval_number: usize) -> usize {
+        let mut sharing_addresses = self.sharing_addresses.borrow_mut();
+        if sharing_addresses.len() <= eval_number {
+            sharing_addresses.resize(eval_number + 1, None);
+        }
+        *sharing_addresses[eval_number].get_or_insert_with(|| {
+            let shared_world = self.shared_world.borrow();
+            let sharing_bytes = shared_world.describe_eval_function(&shared_world.find_eval_name(eval_number));
+            match sharing_bytes {
+                Some(sharing_bytes) => {
+                    let sharing_bytes = Box::leak(sharing_bytes);
+                    let found_sharing = Box::new(FoundSharing {
+                        sharing_length: sharing_bytes.len() as u64,
+                        sharing_bytes: sharing_bytes.as_mut_ptr(),
+                    });
+                    Box::into_raw(found_sharing).addr()
+                }
+                None => 0,
+            }
+        })
+    }
+
     /// A seed for a new interpreter's `rand()`: the program's state for
     /// it, mixed with how many came before.
     fn pick_seed(&self) -> u64 {
@@ -1234,11 +1285,11 @@ pub(crate) fn read_error_handler() -> Option<ErrorHandler> {
 }
 
 /// `set_error_handler` for the program ([`SharedWorld::push_error_handler`]);
-/// `is_eval_function` when code from `eval` declared the handler. `None`
+/// `eval_place` when code from `eval` declared the handler. `None`
 /// when there is no memory to set the old one aside.
 pub(crate) fn push_error_handler(
     error_handler: Option<ErrorHandler>,
-    is_eval_function: bool,
+    eval_place: Option<u32>,
 ) -> Option<Option<ErrorHandler>> {
     let old_handler = read_error_handler();
     let new_entry = error_handler
@@ -1253,7 +1304,7 @@ pub(crate) fn push_error_handler(
                 ScriptValue::TextString(handler_name) => handler_name.find_bytes(),
                 _ => return None,
             };
-            let function_number = find_handler_number(handler_name, is_eval_function)?;
+            let function_number = find_handler_number(handler_name, eval_place)?;
             HandlerEntry::create_entry(function_number, level_mask, handler_name)
         })
         .unwrap_or(HandlerEntry::create_empty());
@@ -1295,13 +1346,13 @@ pub(crate) fn restore_error_handler() {
 
 /// `register_shutdown_function(...)` for the program: false when there
 /// is no memory for it.
-pub(crate) fn add_shutdown_call(shutdown_call: ShutdownCall, is_eval_function: bool) -> bool {
+pub(crate) fn add_shutdown_call(shutdown_call: ShutdownCall, eval_place: Option<u32>) -> bool {
     let function_number = match &shutdown_call.function_value {
         ScriptValue::ClosureItem(closure_value) => {
             Some(number_closure(closure_value.find_view()))
         }
         ScriptValue::TextString(function_name) => {
-            find_handler_number(function_name.find_bytes(), is_eval_function)
+            find_handler_number(function_name.find_bytes(), eval_place)
         }
         _ => None,
     };
@@ -1332,17 +1383,17 @@ pub(crate) fn add_shutdown_call(shutdown_call: ShutdownCall, is_eval_function: b
 
 /// The number the program's code calls the function of this name by (as
 /// a call by name finds it): the script's own first, then one code from
-/// `eval` declared (`is_eval_function`), then nphp's. It doesn't ask
+/// `eval` declared (`eval_place`, its place among them), then nphp's. It doesn't ask
 /// [`nphp_find_eval_function`]: the interpreter that asks holds the
 /// shared world.
-fn find_handler_number(function_name: &[u8], is_eval_function: bool) -> Option<i64> {
+fn find_handler_number(function_name: &[u8], eval_place: Option<u32>) -> Option<i64> {
     let bare_name = function_name.strip_prefix(b"\\").unwrap_or(function_name);
     let lower_name = bare_name.to_ascii_lowercase();
     if let Some(function_number) = find_script_function(&lower_name) {
         return Some(function_number);
     }
-    if is_eval_function {
-        return Some(EVAL_FUNCTION_BASE + find_eval_index(lower_name));
+    if let Some(eval_place) = eval_place {
+        return Some(EVAL_FUNCTION_BASE + i64::from(eval_place));
     }
     OWN_FUNCTION_ITEMS
         .iter()
@@ -1404,7 +1455,8 @@ fn find_eval_state() -> &'static EvalState {
                     [REACHES_GLOBALS_USE, LINKS_GLOBALS_USE, MAKES_REFERENCES_USE]
                         .map(|use_bit| *(GLOBAL_USE_ADDRESS as *const u64) & use_bit != 0),
                 ))),
-                found_name_items: RefCell::new(Vec::new()),
+                empty_slots: Rc::from([]),
+                sharing_addresses: RefCell::new(Vec::new()),
                 taken_handler_items: RefCell::new(Vec::new()),
                 seed_count: Cell::new(0),
                 static_count: Cell::new(0),

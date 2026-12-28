@@ -243,7 +243,10 @@ What needs no reference has none:
 
 - a call of a small function with `&` parameters is copied into its
   caller, and the parameter is the caller's own variable there; so is
-  the element a small `function &name()` gives;
+  the element a small `function &name()` gives. Not one that links its
+  parameter to something else than its own variables
+  (`$list[0] = &$given;`, `static $given;`): that needs the reference
+  (`SharedScope::links_others`);
 - the array a `foreach` by reference goes over stays in its variable,
   unless something in the loop may unset that;
 - a `foreach` by reference whose turns only calculate with numbers
@@ -355,8 +358,27 @@ functions it declares or calls can do that to the script's own:
   is each time, as `eval` may give the name another reference meanwhile.
 - **`static`** in the code itself starts anew each time the code runs, as
   in PHP, and stays while a function that code calls runs, though the
-  script has its variables back meanwhile (`eval_static_values.php`); in a function it declares, the value lives as long as the
-  function.
+  script has its variables back meanwhile (`eval_static_values.php`); in
+  a function it declares, the value lives as long as the function.
+- **Functions with `&` parameters, and those that give a reference**, may
+  be declared on one side and called from the other. Which parameters take
+  a reference isn't known before the call, so a call that may find a
+  function of other code asks when it runs (`AskParameter`): each
+  function says it in a few bytes, one bit for each parameter, one mark
+  for `function &name()`, and its name and its parameters' names for the
+  errors. A name in a call of the script asks only when the script itself
+  has no function of that name. Code read while the script runs asks when
+  it is read (`PlainFinder`), if the function is there by then: a call of
+  one that takes and gives plain values stays as short as it was.
+- **A function of such code runs in an interpreter of its own**, as before.
+  What it found the last time is kept for its next call
+  (`PreparedProgram::kept_run`).
+
+Refused, with a message that names it: a function with `&` parameters of
+other code given to `call_user_func`, `set_error_handler` or
+`register_shutdown_function` by a name; one with more than 63 parameters;
+and one declared in a branch of the script when other code declares the
+same name.
 
 ### `global` and `static` variables
 

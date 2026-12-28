@@ -137,32 +137,86 @@ fn share_with_arriving_code() {
     }
 }
 
-/// A function with `&` is not there yet beside such code, nor in it.
+/// Values that are no variables, given to a parameter `&$name` of a
+/// function other code declared: PHP's errors, when the call runs.
 #[test]
-fn refuse_beside_arriving_code() {
-    let refusal_text = "nphp: not supported: a function with \"&\" beside eval, or a file whose name is worked out in ";
-    for (test_name, script_line, output_text, place_text) in [
-        (
-            "beside-eval",
-            "function f(&$a) { $a = 1; } eval('$b = 1;');",
-            "",
-            "main.php on line 1\n",
-        ),
-        (
-            "in-eval",
-            "eval('function f(&$a) { $a = 1; }');",
-            "ran",
-            "main.php(1) : eval()'d code on line 1\n",
-        ),
+fn refuse_values_across_eval() {
+    let declaration_text = "function put(&$v, $k = 1) { $v = $k; } function rest(...$plain) {} function all(&...$given) {}";
+    for (test_name, call_text, argument_text) in [
+        ("number", "put(5);", "put(): Argument #1 ($v)"),
+        ("sum", "$x = 1; put($x + 1);", "put(): Argument #1 ($v)"),
+        ("name", "put(k: 2, v: 3);", "put(): Argument #1 ($v)"),
+        ("found", "$n = 'put'; $n('a');", "put(): Argument #1 ($v)"),
+        ("rest", "$x = 1; all($x, 3);", "all(): Argument #2"),
     ] {
-        let script_text = format!("<?php echo 'ran'; {script_line}\n");
+        for (way_name, script_text) in [
+            (
+                "script",
+                format!("<?php eval('{declaration_text}'); rest(1); echo 'ran'; {call_text}\n"),
+            ),
+            (
+                "eval",
+                format!(
+                    "<?php {declaration_text} rest(1); echo 'ran'; eval('{}');\n",
+                    call_text.replace('\'', "\\'")
+                ),
+            ),
+        ] {
+            let test_name = format!("across-{test_name}-{way_name}");
+            let run_answer = run_both_modes(&test_name, &[("main.php", &script_text)]);
+            assert_eq!(run_answer.exit_code, Some(255), "{test_name}");
+            let error_text = format!(
+                "ran\nFatal error: Uncaught Error: {argument_text} could not be passed by reference in "
+            );
+            assert!(
+                run_answer.output_text.starts_with(&error_text),
+                "{test_name}: {run_answer:?}"
+            );
+        }
+    }
+}
+
+/// Functions with `&` that PHP itself would call with values, and those
+/// other code can't be told of.
+#[test]
+fn refuse_shared_functions_called_by_php() {
+    let called_text = "nphp can't call a function that calls another by a name worked out while the script runs, in a script with a parameter by reference (\"&\"), yet in ";
+    let count_text = "nphp: not supported: a function of so many parameters with \"&\" beside eval, or a file whose name is worked out in ";
+    let many_parameters: Vec<String> = (0..64).map(|number| format!("$p{number}")).collect();
+    let many_text = format!(
+        "function many(&{}) {{}} eval('');",
+        many_parameters.join(", ")
+    );
+    for (test_name, script_line, refusal_text) in [
+        (
+            "handler",
+            "eval('function f($l, &$m) {}'); set_error_handler('f'); echo $missing;",
+            called_text,
+        ),
+        (
+            "handler-in-eval",
+            "function f($l, &$m) {} eval('set_error_handler(\"f\"); echo $missing;');",
+            called_text,
+        ),
+        (
+            "shutdown",
+            "eval('function f(&$x) {}'); register_shutdown_function('f', 1);",
+            called_text,
+        ),
+        (
+            "user-call",
+            "eval('function f(&$x) {}'); $n = 'call_' . 'user_func'; $n('f', 1);",
+            called_text,
+        ),
+        ("many-parameters", &many_text, count_text),
+    ] {
+        let script_text = format!("<?php {script_line}\n");
         let run_answer = run_both_modes(test_name, &[("main.php", &script_text)]);
         assert_eq!(run_answer.exit_code, Some(FAILURE_EXIT_CODE), "{test_name}");
-        assert_eq!(run_answer.output_text, output_text, "{test_name}");
-        assert_eq!(
-            run_answer.error_text,
-            format!("{refusal_text}{place_text}"),
-            "{test_name}"
+        assert_eq!(run_answer.output_text, "", "{test_name}");
+        assert!(
+            run_answer.error_text.contains(refusal_text),
+            "{test_name}: {run_answer:?}"
         );
     }
 }
@@ -383,8 +437,6 @@ fn refuse_unbuilt_parameters() {
         ("direct-shutdown", "register_shutdown_function('f', $a);"),
         ("spread-call", "$l = ['f', $a]; call_user_func(...$l);"),
         ("direct-twice", "call_user_func('call_user_func', 'f', $a);"),
-        ("argument-eval", "eval('f($a);');"),
-        ("argument-path", "$p = 'none.php'; include $p;"),
     ] {
         let script_text =
             format!("<?php echo 'ran'; function f(&$p) {{ return $p; }}\n$a = 1; {script_line}\n");

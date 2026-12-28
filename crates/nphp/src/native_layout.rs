@@ -358,6 +358,13 @@ pub const USER_CALL_FIELD: u32 = WALK_RECORD_FIELD + 8;
 /// In place of the length of a name in the table of the script's
 /// functions: that of a closure, which no name finds.
 pub const HIDDEN_NAME_LENGTH: u32 = u32::MAX;
+/// In the table of the script's functions: with the length of a
+/// parameter's name, that it is `&$name`; with the count of the parameters
+/// a call must give, that the function has `&...$rest`, and that it gives a
+/// reference.
+pub const SHARED_PARAMETER_FLAG: u32 = 1 << 31;
+pub const SHARED_REST_FLAG: u32 = 1 << 30;
+pub const SHARED_RESULT_FLAG: u32 = 1 << 31;
 /// The address of the closure called last, whose values its function
 /// takes when it starts (epic 19, story 5).
 pub const CALLED_CLOSURE_FIELD: u32 = USER_CALL_FIELD + 8;

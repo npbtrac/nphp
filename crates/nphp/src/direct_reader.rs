@@ -24,8 +24,8 @@ use crate::direct_lexer::{DirectKind, DirectToken, DirectTokens, read_direct_tok
 use crate::extension_registry::{find_constant, find_function_name};
 use crate::scope_names::ScopeNames;
 use crate::script_program::{
-    AssignTarget, CombineOperator, LogicOperator, ScriptConstant, ScriptFile, ScriptFunction,
-    ScriptProgram, UnsetScope,
+    AssignTarget, CombineOperator, LogicOperator, PlainFinder, ScriptConstant, ScriptFile,
+    ScriptFunction, ScriptProgram, UnsetScope,
 };
 use crate::script_reader::{
     create_extension_constant, find_folder_path, is_php_constant, is_php_function,
@@ -57,6 +57,7 @@ pub fn read_direct_program(
     code_name: &str,
     (code_path, real_path): (&str, &str),
     variable_names: &Rc<ScopeNames>,
+    plain_finder: PlainFinder<'_>,
 ) -> Option<(ScriptProgram, BytecodeProgram)> {
     let shared_count = variable_names.count_names();
     let mut scope_names = ScopeNames::share_names(variable_names);
@@ -92,6 +93,7 @@ pub fn read_direct_program(
         function_items: Vec::new(),
         switch_level_items: Vec::new(),
         last_match: (0, 0),
+        plain_finder,
     };
     while direct_reader.peek_token().token_kind != DirectKind::FileEnd {
         direct_reader.read_statement()?;
@@ -400,7 +402,7 @@ struct CasePlace {
     is_default: bool,
 }
 
-struct DirectReader<'code> {
+struct DirectReader<'code, 'finder> {
     source_bytes: &'code [u8],
     token_items: &'code [DirectToken],
     owned_text_items: &'code [Vec<u8>],
@@ -416,6 +418,7 @@ struct DirectReader<'code> {
     switch_level_items: Vec<bool>,
     /// The token that ends the `match` read last, and its last line.
     last_match: (usize, u32),
+    plain_finder: PlainFinder<'finder>,
 }
 
 /// How tightly each operator binds, as [`crate::script_reader`] has them.
@@ -550,7 +553,7 @@ fn find_combine_operator(mark_kind: MarkKind) -> Option<CombineOperator> {
 }
 
 // The tokens.
-impl<'code> DirectReader<'code> {
+impl<'code> DirectReader<'code, '_> {
     #[inline(always)]
     fn peek_token(&self) -> DirectToken {
         // The last token is always FileEnd, and nothing moves past it.
@@ -665,7 +668,7 @@ impl<'code> DirectReader<'code> {
 }
 
 // What is done with a value once its user is known.
-impl DirectReader<'_> {
+impl DirectReader<'_, '_> {
     /// Puts a value into `target_slot`.
     fn finish_into(&mut self, mut pending_value: PendingValue, target_slot: u32) -> Option<()> {
         let silence_slot = pending_value.silence_slot.take();
@@ -874,7 +877,7 @@ impl DirectReader<'_> {
 }
 
 // The statements.
-impl DirectReader<'_> {
+impl DirectReader<'_, '_> {
     fn read_statement(&mut self) -> Option<()> {
         let first_token = self.peek_token();
         let line_number = first_token.line_number;
@@ -1630,7 +1633,7 @@ impl DirectReader<'_> {
 }
 
 // The values.
-impl DirectReader<'_> {
+impl DirectReader<'_, '_> {
     /// A whole expression. When it is all that `wanted_slot` gets, what
     /// has several ends writes it there itself.
     fn read_expression(&mut self, wanted_slot: Option<u32>) -> Option<PendingValue> {
@@ -2137,13 +2140,9 @@ impl DirectReader<'_> {
                     _ => Some(read_value),
                 }
             }
-            Some(mark!("(")) => {
-                let called_value = self.read_found_call(variable_value, line_number)?;
-                if matches!(self.peek_token().find_mark(), Some(mark!("(") | mark!("["))) {
-                    return None;
-                }
-                Some(called_value)
-            }
+            // Which function it calls, and what that takes by reference, is
+            // known only then.
+            Some(mark!("(")) => None,
             Some(step_mark @ (mark!("++") | mark!("--"))) => {
                 self.skip_token();
                 Some(PendingValue::create_pending(
@@ -2462,7 +2461,9 @@ impl DirectReader<'_> {
         // An extension's is found by its name too, and is no function a
         // declaration could make.
         if !is_known && find_function_name(function_name).is_none() {
-            if is_php_function(function_name) {
+            // One that isn't declared yet, or that takes or gives a
+            // reference, is the other reader's.
+            if is_php_function(function_name) || !(self.plain_finder)(function_name) {
                 return None;
             }
             self.function_items.push(ScriptFunction {
@@ -2720,13 +2721,17 @@ impl DirectReader<'_> {
                 return None;
             }
             let name_value = self.read_expression(None)?;
-            // One of nphp's own functions by its name is the other's.
-            if name_value.find_written().is_some_and(|value_operand| {
-                matches!(
-                    self.block_compiler.find_constant(value_operand),
-                    Some(ScriptConstant::TextBytes(name_bytes)) if is_own_name(&name_bytes)
-                )
-            }) {
+            // One of nphp's own functions by its name is the other's, and so
+            // is one that may take a reference.
+            let written_value = self
+                .block_compiler
+                .find_constant(name_value.find_written()?);
+            let Some(ScriptConstant::TextBytes(name_bytes)) = written_value else {
+                return None;
+            };
+            if is_own_name(&name_bytes)
+                || !core::str::from_utf8(&name_bytes).is_ok_and(|name| (self.plain_finder)(name))
+            {
                 return None;
             }
             let mut name_compiled = self.finish_value(name_value)?;
@@ -3237,6 +3242,12 @@ mod direct_reader_tests {
         block_text
     }
 
+    /// Whether other code declared a function, which gives and takes values:
+    /// some names, for both answers.
+    fn is_plain_name(function_name: &str) -> bool {
+        !function_name.len().is_multiple_of(5)
+    }
+
     /// Reads the code both ways, which must give the same; gives whether
     /// the direct one knows it.
     fn check_code(source_bytes: &[u8], code_name: &str) -> bool {
@@ -3246,17 +3257,28 @@ mod direct_reader_tests {
         }
         let outer_names = Rc::new(outer_names);
         let code_places = (code_name, "/real/folder/code.php");
-        let Some((mut direct_program, direct_bytecode)) =
-            read_direct_program(source_bytes, false, code_name, code_places, &outer_names)
-        else {
+        let Some((mut direct_program, direct_bytecode)) = read_direct_program(
+            source_bytes,
+            false,
+            code_name,
+            code_places,
+            &outer_names,
+            &mut is_plain_name,
+        ) else {
             return false;
         };
         // Code that starts with `<?php ` reads the same from inside the
         // tags, as `eval` reads its code (improvement 15.1, #202).
         if let Some(code_bytes) = source_bytes.strip_prefix(b"<?php ") {
-            let (inside_program, inside_bytecode) =
-                read_direct_program(code_bytes, true, code_name, code_places, &outer_names)
-                    .unwrap_or_else(|| panic!("{code_name}: not read from inside the tags"));
+            let (inside_program, inside_bytecode) = read_direct_program(
+                code_bytes,
+                true,
+                code_name,
+                code_places,
+                &outer_names,
+                &mut is_plain_name,
+            )
+            .unwrap_or_else(|| panic!("{code_name}: not read from inside the tags"));
             assert_eq!(inside_program, direct_program, "{code_name}");
             assert_eq!(
                 describe_bytecode(&inside_bytecode),
@@ -3264,9 +3286,14 @@ mod direct_reader_tests {
                 "{code_name}"
             );
         }
-        let mut whole_program: ScriptProgram =
-            read_included_code(source_bytes, code_name, code_places, (&outer_names, false))
-                .unwrap_or_else(|script_error| panic!("{code_name}: {script_error}"));
+        let mut whole_program: ScriptProgram = read_included_code(
+            source_bytes,
+            code_name,
+            code_places,
+            (&outer_names, false),
+            &mut is_plain_name,
+        )
+        .unwrap_or_else(|script_error| panic!("{code_name}: {script_error}"));
         let whole_bytecode = compile_bytecode(&mut whole_program);
         // Their order says nothing: no instruction has their numbers.
         for script_program in [&mut direct_program, &mut whole_program] {

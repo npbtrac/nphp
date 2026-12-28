@@ -439,15 +439,10 @@ impl ScriptInterpreter<'_> {
                 .into();
         let mut shared_world = self.shared_world.borrow_mut();
         let program_mark = shared_world.mark_closure_name(&closure_name);
-        let declared_order = shared_world.eval_function_map.len() as u32;
-        shared_world
-            .eval_function_map
-            .entry(closure_name)
-            .or_insert_with(|| EvalFunction {
-                prepared_program: Rc::clone(arrived_program),
-                function_index,
-                declared_order,
-            });
+        let eval_functions = &mut shared_world.eval_functions;
+        if eval_functions.find_place(&closure_name).is_none() {
+            eval_functions.keep_function(closure_name, arrived_program, function_index);
+        }
         program_mark
     }
 
@@ -455,11 +450,11 @@ impl ScriptInterpreter<'_> {
     /// function this one's `function_number` is of.
     fn name_function(&mut self, function_number: i64) -> (i64, u32) {
         let lower_name: Box<[u8]> = if function_number >= OUTSIDE_FUNCTION_BASE
-            && let Some(outside_name) = self
-                .outside_name_items
+            && let Some(outside_function) = self
+                .outside_function_items
                 .get((function_number - OUTSIDE_FUNCTION_BASE) as usize)
         {
-            outside_name.clone()
+            (*outside_function.lower_name).into()
         } else if self.arrived_program.is_some() && is_script_number(function_number) {
             self.script_program.function_items[function_number as usize]
                 .function_name
