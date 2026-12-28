@@ -320,9 +320,9 @@ impl NumberRoutine {
     ) -> Option<NumberRoutine> {
         let given_operands = &operand_items[..(argument_count as usize).min(MOST_OPERANDS)];
         if is_part_function(function_number) {
-            let reads_target = given_operands
-                .iter()
-                .any(|packed_operand| packed_operand.0 & !MOVED_MARK == target_slot);
+            let reads_target = given_operands.iter().any(|packed_operand| {
+                u32::from(packed_operand.0 & !MOVED_MARK) == u32::from(target_slot)
+            });
             return NumberRoutine::find_text_call(function_number, argument_count, reads_target);
         }
         if gives_new_array(function_number)
