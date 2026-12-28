@@ -39,11 +39,17 @@ mod type_functions;
 #[path = "../src/own_arguments.rs"]
 #[allow(dead_code)]
 mod own_arguments;
+#[path = "../src/text_changes.rs"]
+mod text_changes;
+#[path = "../src/text_codes.rs"]
+mod text_codes;
 #[path = "../src/text_formats.rs"]
 mod text_formats;
 #[path = "../src/text_functions.rs"]
 #[allow(dead_code)]
 mod text_functions;
+#[path = "../src/text_lists.rs"]
+mod text_lists;
 #[path = "../src/text_maker.rs"]
 mod text_maker;
 #[path = "../src/text_parts.rs"]
@@ -368,4 +374,33 @@ create_part_entries! {
     extern "C" fn nphp_read_byte_part(READ_BYTE_FUNCTION);
     extern "C" fn nphp_create_byte_part(CREATE_BYTE_FUNCTION);
     extern "C" fn nphp_compare_versions_part(COMPARE_VERSIONS_FUNCTION);
+    extern "C" fn nphp_trim_both_part(TRIM_BOTH_FUNCTION);
+    extern "C" fn nphp_join_items_part(JOIN_ITEMS_FUNCTION);
+    extern "C" fn nphp_translate_text_part(TRANSLATE_TEXT_FUNCTION);
+    extern "C" fn nphp_replace_texts_part(REPLACE_TEXTS_FUNCTION);
+    extern "C" fn nphp_trim_start_part(TRIM_START_FUNCTION);
+    extern "C" fn nphp_trim_end_part(TRIM_END_FUNCTION);
+    extern "C" fn nphp_trim_end_alias_part(TRIM_END_ALIAS_FUNCTION);
+    extern "C" fn nphp_replace_any_case_part(REPLACE_ANY_CASE_FUNCTION);
+    extern "C" fn nphp_pad_text_part(PAD_TEXT_FUNCTION);
+    extern "C" fn nphp_repeat_text_part(REPEAT_TEXT_FUNCTION);
+    extern "C" fn nphp_reverse_text_part(REVERSE_TEXT_FUNCTION);
+    extern "C" fn nphp_lower_text_part(LOWER_TEXT_FUNCTION);
+    extern "C" fn nphp_upper_text_part(UPPER_TEXT_FUNCTION);
+    extern "C" fn nphp_upper_first_part(UPPER_FIRST_FUNCTION);
+    extern "C" fn nphp_lower_first_part(LOWER_FIRST_FUNCTION);
+    extern "C" fn nphp_upper_words_part(UPPER_WORDS_FUNCTION);
+    extern "C" fn nphp_wrap_words_part(WRAP_WORDS_FUNCTION);
+    extern "C" fn nphp_break_lines_part(BREAK_LINES_FUNCTION);
+    extern "C" fn nphp_split_chunks_part(SPLIT_CHUNKS_FUNCTION);
+    extern "C" fn nphp_join_items_alias_part(JOIN_ITEMS_ALIAS_FUNCTION);
+    extern "C" fn nphp_split_text_part(SPLIT_TEXT_FUNCTION);
+    extern "C" fn nphp_list_pieces_part(LIST_PIECES_FUNCTION);
+    extern "C" fn nphp_increment_text_part(INCREMENT_TEXT_FUNCTION);
+    extern "C" fn nphp_decrement_text_part(DECREMENT_TEXT_FUNCTION);
+    extern "C" fn nphp_count_alike_part(COUNT_ALIKE_FUNCTION);
+    extern "C" fn nphp_measure_distance_part(MEASURE_DISTANCE_FUNCTION);
+    extern "C" fn nphp_sound_code_part(SOUND_CODE_FUNCTION);
+    extern "C" fn nphp_phone_code_part(PHONE_CODE_FUNCTION);
+    extern "C" fn nphp_rotate_letters_part(ROTATE_LETTERS_FUNCTION);
 }

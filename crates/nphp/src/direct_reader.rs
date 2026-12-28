@@ -2759,6 +2759,9 @@ impl DirectReader<'_, '_> {
             || word_kind == word!("end")
             || word_kind == word!("settype")
             || (word_kind == word!("sscanf") && argument_count > 2)
+            || (word_kind == word!("similar_text") && argument_count > 2)
+            || ((word_kind == word!("str_replace") || word_kind == word!("str_ireplace"))
+                && argument_count > 3)
         {
             return None;
         }

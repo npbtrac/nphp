@@ -27330,7 +27330,7 @@ fn give_text_value<'value>(
                     let value_view = read_shown_value(text_call, argument_index, read_argument);
                     let mut value_buffer = ValueBuffer::default();
                     let shown_view = convert_shown_text(
-                        text_call.function_number,
+                        (text_call.function_number, text_call.argument_count),
                         &function_failure,
                         argument_index,
                         (value_view, &mut value_buffer),

@@ -1,7 +1,7 @@
 <?php
 // Everything epic 20 built so far, in a loop of 1,000,000 turns: the
 // functions on types (story 1), that print or format (story 2), that look
-// at a string (story 3) and on numbers (story 6). Every value comes from
+// at a string (story 3), that change one (story 4) and on numbers (story 6). Every value comes from
 // rand(), so no turn can use what another worked out. Totals that must be
 // the same are counted in two ways and printed in pairs.
 $seed_total = 0;
@@ -22,6 +22,8 @@ $format_total = 0;
 $format_check = 0;
 $text_total = 0;
 $text_check = 0;
+$change_total = 0;
+$change_check = 0;
 $turn_count = 0;
 for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $turn_count++;
@@ -101,6 +103,16 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $text_check += 7;
     if (str_contains($label_text, '9')) { $text_total++; }
     $text_check += $power_number % 10 === 9 || $power_number > 89 && $power_number < 100;
+
+    // The same string changed, joined with others and taken apart again.
+    if (strtoupper($label_text) === "ITEM$power_number") { $change_total++; }
+    if (str_replace('item', 'no. ', $label_text) === "no. $power_number") { $change_total++; }
+    if (trim(" $label_text\n") === $label_text) { $change_total++; }
+    $change_total += (int) str_pad("$power_number", 5, '0', STR_PAD_LEFT);
+    $change_check += 3 + $power_number;
+    $part_list = explode(',', implode(',', [$label_text, $power_number]));
+    $change_total += (int) $part_list[1];
+    $change_check += $power_number;
 }
 
 // A row of numbers made twice from one seed, which rand() gives: the
@@ -123,4 +135,5 @@ echo $base_total, ' ', $base_check, "\n";
 echo $seed_total, ' ', $seed_check, "\n";
 echo number_format($format_total, 0, '', ''), ' ', number_format($format_check, 0, '', ''), "\n";
 echo $text_total, ' ', $text_check, "\n";
+echo $change_total, ' ', $change_check, "\n";
 echo $turn_count, ' ', $turn_index, "\n";

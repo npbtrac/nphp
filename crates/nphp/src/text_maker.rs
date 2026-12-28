@@ -146,6 +146,27 @@ impl<'sink> TextMaker<'sink> {
         self.finish_long_text()
     }
 
+    /// [`Self::finish_text`] with `make_text` for a string that never left
+    /// the room.
+    #[inline(always)]
+    pub(crate) fn finish_with(
+        &mut self,
+        make_text: impl FnOnce(&[u8]) -> Option<ItemValue>,
+    ) -> Result<ItemValue, FunctionFailure<'static>> {
+        if self.made_text.is_some() || self.is_failed {
+            return self.finish_long_text();
+        }
+        // Safety: the bytes before `used_count` were written.
+        let made_bytes = unsafe {
+            core::slice::from_raw_parts(self.room_bytes.as_ptr().cast::<u8>(), self.used_count)
+        };
+        match made_bytes {
+            &[made_byte] => ItemValue::create_character(made_byte),
+            _ => make_text(made_bytes),
+        }
+        .ok_or_else(fail_text)
+    }
+
     #[cold]
     #[inline(never)]
     fn finish_long_text(&mut self) -> Result<ItemValue, FunctionFailure<'static>> {

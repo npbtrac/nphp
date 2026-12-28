@@ -14,6 +14,7 @@
 
 use core::fmt::Write;
 
+use crate::array_items::ItemValue;
 use crate::closure_calls::{enter_closure, resolve_closure};
 use crate::native_layout::{CALL_RULE_ADDRESS, PLACE_PATH_OFFSET};
 use crate::value_types::CallRule;
@@ -407,6 +408,12 @@ unsafe fn fill_own_defaults(
         let (cell_payload, cell_tag) = match find_own_default(function_number, argument_index as u32) {
             Ok(ValueView::IntegerNumber(default_number)) => (default_number as u64, INTEGER_TAG),
             Ok(ValueView::BooleanValue(false)) => (0, FALSE_TAG),
+            Ok(ValueView::TextBytes(text_bytes)) => {
+                // Safety: as above; nothing lets go of the call's cells,
+                // and the string is never counted.
+                unsafe { *place_cell = ItemValue::create_default_text(text_bytes).into_cell() };
+                continue;
+            }
             Ok(_) => (0, NULL_TAG),
             Err(function_failure) => {
                 let message_length = write_name_failure(function_failure);

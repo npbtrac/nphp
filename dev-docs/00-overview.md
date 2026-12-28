@@ -65,6 +65,7 @@ the file, the line and what is not supported.
 | Types of values | `is_array`, `is_bool`, `is_int`, `is_integer`, `is_long`, `is_float`, `is_double`, `is_string`, `is_null`, `is_object`, `is_resource`, `is_numeric`, `is_scalar`, `is_countable`, `is_iterable`; `gettype`, `get_debug_type`; `intval(value, base)`, `floatval`, `doubleval`, `boolval`, `strval`; `settype` of a variable or an element of one, to every type but `"object"` ([below](#types-of-values)) | epic 20 (#130), story 1 |
 | Printing a value | `var_dump` of one or more values, `print_r(value, return)`, `var_export(value, return)`; `printf`, `sprintf`, `vprintf`, `vsprintf` with every conversion, width, precision, padding and place (`%2$s`); `number_format`; `sscanf`, as a list and into variables and elements ([below](#printing-a-value)) | epic 20 (#130), story 2 |
 | Measuring, comparing, searching and cutting a string | `strlen`, `ord`, `chr`, `count_chars`, `str_word_count`; `strcmp`, `strncmp`, `strcasecmp`, `strncasecmp`, `strcoll`, `strnatcmp`, `strnatcasecmp`, `substr_compare`, `version_compare`; `strpos`, `stripos`, `strrpos`, `strripos`, `str_contains`, `str_starts_with`, `str_ends_with`, `substr_count`, `strspn`, `strcspn`; `substr`, `strstr` and `strchr`, `stristr`, `strrchr`, `strpbrk`, `strtok`, `substr_replace` (of a list of strings too) ([below](#measuring-comparing-searching-and-cutting-a-string)) | epic 20 (#130), story 3 |
+| Changing a string | `trim`, `ltrim`, `rtrim` and `chop`; `strtoupper`, `strtolower`, `ucfirst`, `lcfirst`, `ucwords`; `str_replace` and `str_ireplace` (of arrays too, with a variable for the count), `strtr` with bytes or an array; `implode` and `join`, `explode`, `str_split`, `str_getcsv`; `str_pad`, `str_repeat`, `strrev`, `wordwrap`, `nl2br`, `chunk_split`, `str_shuffle`, `str_rot13`, `str_increment`, `str_decrement`, `hebrev`, `strip_tags`; `similar_text` (with a variable for the percentage), `levenshtein`, `soundex`, `metaphone` ([below](#changing-a-string)) | epic 20 (#130), story 4 |
 | Functions that look into an array | `in_array`, `array_search`, `array_key_exists` and `key_exists`, `array_keys`, `array_values`, `array_key_first` and `array_key_last`, `array_first` and `array_last`, `array_is_list`, `array_count_values`, `array_sum` and `array_product`, `array_column`, `array_rand` and `range`, with every parameter, given by name too, and PHP's rules for each kind of value ([below](#functions-that-look-into-an-array)); `array_column` of rows that are arrays: objects come with classes (epic 22) | epic 21 (#131), story 1 |
 | Extensions | `get_loaded_extensions(zend_extensions)`, `extension_loaded(name)` and `get_extension_funcs(name)`, which say what nphp has: `Core`, `ctype`, `standard` and `random` ([the rule](10-extensions.md#names-php-knows-and-nphp-doesnt)). Every extension to come is added [in one way](10-extensions.md) | epic 34 (#155), story 1 |
 | `ctype` | `ctype_alnum`, `ctype_alpha`, `ctype_cntrl`, `ctype_digit`, `ctype_lower`, `ctype_graph`, `ctype_print`, `ctype_punct`, `ctype_space`, `ctype_upper` and `ctype_xdigit`, each with `$text`: whether a string has bytes and all are of that kind, as in the C locale; a value that is no string gives PHP's deprecation, a whole number from -128 to 255 being the code of a character | epic 34 (#155), story 3 |
@@ -106,7 +107,7 @@ with no memory limit or a very high one: PHP's limit stops a script
 first, [the memory limit](#the-memory-limit)), more than 1,048,576
 variables made by name in one scope or constants made by `define`, a
 superglobal found by its name (`${'_GET'}`, an array in PHP), a name PHP
-has that nphp doesn't yet (a function called, `$name = 'trim'`, or a
+has that nphp doesn't yet (a function called, `$name = 'serialize'`, or a
 constant, `PHP_VERSION`), `func_get_arg()` called
 by name, `define` with a third value, a file over 64 MiB, and `eval` and
 `include`, with calls between their code and the script, nested more
@@ -513,6 +514,36 @@ or format, and a compiled program carries them in the same runtime piece
   `str_word_count` knows the letters from A to Z only, as in PHP when no
   locale is set: there is no `setlocale` yet.
 
+### Changing a string
+
+The functions of epic 20 (#130), story 4 are called as those above, by the
+same two ways: `text_changes.rs` has those that give one string of
+another, `text_lists.rs` those that take an array or give one (`implode`,
+`explode`, `str_replace`, `strtr`, `str_getcsv`), and `text_codes.rs`
+those on how alike strings are or sound, `hebrev` and `strip_tags`.
+
+- **Written where it stays.** A string whose length is known first is
+  written into its own block; a short one of unknown length is made on
+  the stack and copied once.
+- **PHP's instructions.** `trim`, `implode`, `strtr` and `str_replace`
+  written by their names are instructions of PHP, which show a call's
+  values in an error as they were given and refuse some that the same
+  function takes by a name in a variable; so nphp has a number for each
+  of the two calls.
+- **A variable for a second result** (the count of `str_replace` and
+  `str_ireplace`, the percentage of `similar_text`): the call gives both
+  and the script's code writes the second one, as with `sscanf`. By a name
+  in a variable, with `...`, and with argument names out of order, nphp
+  says it can't yet.
+- **`str_shuffle`** takes its numbers from the seed the script gave
+  (`mt_srand`), in PHP's order, or else from the random numbers `rand()`
+  uses.
+- **`str_getcsv` reads UTF-8**, as PHP's command does: a separator or a
+  quote inside a character isn't one, and a byte that is part of none is
+  passed over when PHP looks for the end of a line.
+- **The C locale**, as above: only the letters from A to Z change.
+- Nothing is kept between calls but where the random numbers stand.
+
 ### Functions that look into an array
 
 The functions that look into an array (epic 21, #131, story 1) are
@@ -882,7 +913,7 @@ long loop: the loop would show only how fast a file is the second time.
 | `script-epic-17.php` | everything epic 17 built, in many cases: numbers in hex, binary, octal and with `_`, the operators on bits, `**`, every way to give a value, `? :`, `?:`, `??`, `<=>`, `xor`, strings with variables in them, heredoc, one character of a string read and changed, casts, `isset`, `empty`, `unset`, `switch`, `match`, `do ... while`, `break 2`, `continue 2`, `goto`, the forms with a colon, `print`, `<?=`, `const` and `__FUNCTION__` |
 | `script-epic-18.php` | what epic 18 has built, in many cases: arrays written with `[...]` and `array(...)`, a small array of labels written and read by its key, a list that grows, arrays in arrays made on the way, `isset`, `empty`, `??` and `unset` of a key, elements in a string, `count`, `sizeof`, an array as a condition, `(array)`, an array in a constant, an array given to a function that gives back a changed copy, `foreach` over the keys and values of a small array, `next`, `end` and `key`, and two values a function returns, taken apart, swapped and given to a function with `...$rest`, `compact` and `extract` once in each pass, and a total kept in `$GLOBALS`. Its 1,000,000 turns are 10,000 passes of a `foreach` over a list of 100 values from `rand()`, made anew for each pass. Its time and its memory meet the limits ([08-benchmarks.md](08-benchmarks.md)) |
 | `script-epic-19.php` | what epic 19 has built: a function with a default value, called with and without it, arguments given by name, out of order and with one left out, names given to a function found by its name, to `call_user_func` and to `count`, default values worked out at the call (a constant, and an array the function changes), a function declared inside `if (!function_exists(...))`, functions with a body in each branch, most with types of parameters and of the returned value, a loop by reference over a list, functions that change a list and a number they are given by reference, a counter in a `static` variable, a total of the script's own that a function adds into with `global`, and two totals whose names are worked out, reached with `global $$name` and given by reference |
-| `script-epic-20.php` | what epic 20 built so far, the functions on types (story 1): tests of a value's type and `intval` in each turn; `sprintf` in each turn and `number_format` (story 2); `strlen`, `substr`, `strpos` and `str_contains` in each turn (story 3); and the functions on numbers (story 6), in many cases: whole division, rounding, the least and the greatest value, functions on floats, numbers in other bases, and a row of numbers made twice from one seed |
+| `script-epic-20.php` | what epic 20 built so far, the functions on types (story 1): tests of a value's type and `intval` in each turn; `sprintf` in each turn and `number_format` (story 2); `strlen`, `substr`, `strpos` and `str_contains` in each turn (story 3); `strtoupper`, `str_replace`, `trim`, `str_pad`, and `implode` with `explode` in each turn (story 4); and the functions on numbers (story 6), in many cases: whole division, rounding, the least and the greatest value, functions on floats, numbers in other bases, and a row of numbers made twice from one seed |
 | `script-epic-21.php` | what epic 21 built so far, the functions that look into an array (story 1), in many cases: sums, the least and the greatest value, searches of whole numbers and of strings, keys that are there or not, all keys and values, first and last ones, counts, columns, keys at random and ranges |
 | `script-epic-34.php` | what epic 34 has built: the 11 functions of `ctype`, each on a string of its own put together from two random pieces (digits, letters, both, spaces, punctuation, control characters, or nothing) |
 | `script-overall.php` | some of what each epic built, together; each epic adds its lines |
@@ -2132,7 +2163,8 @@ values (epic 20, story 2: `printed_values.php`, `formatted_texts.php`,
 `scanned_texts.php`, `short_texts.php` and `known_types.php`), strings
 measured, compared, searched and cut (epic 20, story 3:
 `text_searches.php`, `text_tokens.php`, `text_orders.php` and
-`used_parts.php`),
+`used_parts.php`), strings changed (epic 20, story 4: `text_changes.php`,
+`text_lists.php` and `text_codes.php`),
 references of variables found by their names (epic 19, story 4:
 `found_references.php`, `found_globals.php`, `found_plain_names.php`,
 `found_shared_values.php`, `global_elements.php`, `link_orders.php`; in
@@ -2387,6 +2419,12 @@ crates/nphp/               the nphp program
                            the others that measure, compare, search and
                            cut a string (text_searches.rs: the loops over
                            bytes)
+  src/text_changes.rs      both modes: trim, strtoupper, str_pad and the
+                           others that change a string (text_lists.rs:
+                           implode, explode, str_replace, strtr and
+                           str_getcsv; text_codes.rs: similar_text,
+                           levenshtein, soundex, metaphone, hebrev and
+                           strip_tags)
   src/array_functions.rs   both modes: PHP's functions that look into an
                            array (quick_arrays.rs: the calls with nothing
                            to convert; item_scans.rs: loops over the

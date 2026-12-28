@@ -97,7 +97,7 @@ fn write_text_failure<'cell>(
             .next()
             .and_then(|value_buffer| {
                 convert_shown_text(
-                    text_call.function_number,
+                    (text_call.function_number, text_call.argument_count),
                     &function_failure,
                     argument_index,
                     (value_view, value_buffer),
@@ -110,4 +110,19 @@ fn write_text_failure<'cell>(
         find_own_name(text_call.function_number).unwrap_or("?"),
         views,
     )
+}
+
+/// What `use_source` makes of the program's own random numbers, those its
+/// compiled code takes too, for a script that gave no seed.
+pub fn use_random<Made>(
+    use_source: impl FnOnce(&mut crate::random_source::RandomSource) -> Made,
+) -> Made {
+    let random_state = crate::native_layout::DATA_ADDRESS as *mut u64;
+    // Safety: the first field of the program's memory.
+    let mut random_source =
+        crate::random_source::RandomSource::create_from_seed(unsafe { *random_state });
+    let made_value = use_source(&mut random_source);
+    // Safety: as above.
+    unsafe { *random_state = random_source.find_state() };
+    made_value
 }

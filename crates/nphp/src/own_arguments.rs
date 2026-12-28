@@ -41,6 +41,8 @@ impl OwnFunction {
     pub fn check_count(&self, given_count: u32) -> Result<(), FunctionFailure<'static>> {
         let expected_text = if given_count < u32::from(self.needed_count) {
             match (self.needed_count, self.needed_count == self.most_count) {
+                // Its two forms are counted apart.
+                (2, false) if self.function_name == "strtr" => "exactly 2 arguments",
                 (1, true) => "exactly 1 argument",
                 (2, true) => "exactly 2 arguments",
                 (3, true) => "exactly 3 arguments",
@@ -51,6 +53,7 @@ impl OwnFunction {
         } else if self.most_count != ANY_COUNT && given_count > u32::from(self.most_count) {
             match (self.most_count, self.needed_count == self.most_count) {
                 (0, _) => "exactly 0 arguments",
+                (3, false) if self.function_name == "strtr" => "exactly 3 arguments",
                 (1, _) => "exactly 1 argument",
                 (2, true) => "exactly 2 arguments",
                 (3, true) => "exactly 3 arguments",

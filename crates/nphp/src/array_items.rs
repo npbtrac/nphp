@@ -504,6 +504,16 @@ impl ScriptValue {
         TextValue::create_joined(&text_bytes[..text_length], b"").map(ScriptValue::TextString)
     }
 
+    /// A string of `text_length` bytes, all of which `write_bytes` writes;
+    /// `None` past a memory limit.
+    #[inline(always)]
+    pub fn create_exact(
+        text_length: usize,
+        write_bytes: impl FnOnce(&mut [u8]),
+    ) -> Option<ScriptValue> {
+        TextValue::create_exact(text_length, write_bytes).map(ScriptValue::TextString)
+    }
+
     /// The strings of `byte_count` bytes, each `byte_step` more than the
     /// one before, one byte each. `None` past a memory limit.
     pub fn create_character_list(
@@ -703,6 +713,29 @@ pub fn create_text_key(key_bytes: &[u8]) -> Option<KeyText> {
 #[inline(always)]
 fn find_layout(byte_count: usize) -> Option<Layout> {
     Layout::from_size_align(byte_count, 8).ok()
+}
+
+/// What `use_source` makes of this thread's own random numbers, for a
+/// script that gave no seed.
+pub fn use_random<Made>(
+    use_source: impl FnOnce(&mut crate::random_source::RandomSource) -> Made,
+) -> Made {
+    thread_local! {
+        /// The state of the source; 0 before the first use.
+        static RANDOM_STATE: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    }
+    RANDOM_STATE.with(|random_state| {
+        let mut state_number = random_state.get();
+        if state_number == 0 {
+            let mut state_bytes = [0; 8];
+            crate::seeded_source::fill_secure_bytes(&mut state_bytes);
+            state_number = u64::from_le_bytes(state_bytes);
+        }
+        let mut random_source = crate::random_source::RandomSource::create_from_seed(state_number);
+        let made_value = use_source(&mut random_source);
+        random_state.set(random_source.find_state());
+        made_value
+    })
 }
 
 /// Memory for an array, counted against the memory limit; null past it.

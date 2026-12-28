@@ -38,8 +38,9 @@ use crate::shared_variables::{
 use crate::text_functions::takes_text_count;
 use crate::type_functions::find_type_names;
 use crate::value_rules::{
-    ARRAY_CALL_FUNCTION, ArithmeticOperator, COMPARE_TEXTS_FUNCTION, COUNT_ARGUMENTS_FUNCTION,
-    COUNT_BYTES_FUNCTION, COUNT_FOUND_FUNCTION, COUNT_FUNCTION, COUNT_START_IN_FUNCTION,
+    ARRAY_CALL_FUNCTION, ArithmeticOperator, COMPARE_TEXTS_FUNCTION, COUNT_ALIKE_FUNCTION,
+    COUNT_ARGUMENTS_FUNCTION, COUNT_BYTES_FUNCTION, COUNT_FOUND_FUNCTION, COUNT_FUNCTION,
+    COUNT_REPLACED_ANY_CASE_FUNCTION, COUNT_REPLACED_FUNCTION, COUNT_START_IN_FUNCTION,
     COUNT_START_OUT_FUNCTION, COUNT_WORDS_FUNCTION, CREATE_BYTE_FUNCTION, CUT_ANY_CASE_FUNCTION,
     CUT_AT_ANY_FUNCTION, CUT_FOUND_ALIAS_FUNCTION, CUT_FOUND_FUNCTION, CUT_LAST_FUNCTION,
     CUT_TEXT_FUNCTION, CastKind, ComparisonOperator, DUMP_VALUE_FUNCTION, ENDS_TEXT_FUNCTION,
@@ -48,20 +49,22 @@ use crate::value_rules::{
     FORMAT_LIST_FUNCTION, FORMAT_NUMBER_FUNCTION, FORMAT_TEXT_FUNCTION, FindKind, HAS_KEY_FUNCTION,
     HOLDS_TEXT_FUNCTION, IN_ARRAY_FUNCTION, INI_ALTER_FUNCTION, INI_RESTORE_FUNCTION,
     INI_SET_FUNCTION, IS_LIST_FUNCTION, KEY_EXISTS_FUNCTION, KeyUse, LAST_KEY_FUNCTION,
-    LAST_VALUE_FUNCTION, LIST_ARGUMENTS_FUNCTION, MERSENNE_RAND_FUNCTION, NAMED_KEY_FUNCTION,
-    NAMED_SEARCH_FUNCTION, NumberValue, OWN_FUNCTION_ITEMS, OffsetReadKind, PICK_KEYS_FUNCTION,
-    PRINT_FORMAT_FUNCTION, PRINT_LIST_FUNCTION, PRINT_VALUE_FUNCTION, PRODUCT_FUNCTION,
-    ParameterPlace, PointerUse, READ_ARGUMENT_FUNCTION, READ_BYTE_FUNCTION, READ_TOKEN_FUNCTION,
-    REGISTER_SHUTDOWN_FUNCTION, REPLACE_PART_FUNCTION, SCAN_TEXT_FUNCTION, SCAN_VARIABLES_FUNCTION,
-    SEARCH_FUNCTION, SET_HANDLER_FUNCTION, SET_TYPE_FUNCTION, SIZE_FUNCTION, SPREAD_ARRAY_CALL,
-    SPREAD_CALL, STARTS_TEXT_FUNCTION, SUM_FUNCTION, ScopeUse, StepDirection, TEXT_LENGTH_FUNCTION,
+    LAST_VALUE_FUNCTION, LIST_ARGUMENTS_FUNCTION, LIST_PIECES_FUNCTION, MEASURE_ALIKE_FUNCTION,
+    MEASURE_DISTANCE_FUNCTION, MERSENNE_RAND_FUNCTION, NAMED_KEY_FUNCTION, NAMED_SEARCH_FUNCTION,
+    NumberValue, OWN_FUNCTION_ITEMS, OffsetReadKind, PICK_KEYS_FUNCTION, PRINT_FORMAT_FUNCTION,
+    PRINT_LIST_FUNCTION, PRINT_VALUE_FUNCTION, PRODUCT_FUNCTION, ParameterPlace, PointerUse,
+    READ_ARGUMENT_FUNCTION, READ_BYTE_FUNCTION, READ_FIELDS_FUNCTION, READ_TOKEN_FUNCTION,
+    REGISTER_SHUTDOWN_FUNCTION, REPLACE_ANY_CASE_FUNCTION, REPLACE_PART_FUNCTION,
+    REPLACE_TEXTS_FUNCTION, SCAN_TEXT_FUNCTION, SEARCH_FUNCTION, SET_HANDLER_FUNCTION,
+    SET_TYPE_FUNCTION, SIZE_FUNCTION, SPLIT_TEXT_FUNCTION, SPREAD_ARRAY_CALL, SPREAD_CALL,
+    STARTS_TEXT_FUNCTION, SUM_FUNCTION, ScopeUse, StepDirection, TEXT_LENGTH_FUNCTION,
     TIME_LIMIT_FUNCTION, TextNumber, UNSET_KEY_FUNCTION, UNSET_SEARCH_FUNCTION, USER_CALL_FUNCTION,
     ValueBuffer, ValueView, cast_value, check_own_count, combine_text_bytes, compare_values,
     compute_arithmetic, find_array_key, find_given_name, find_named_number, find_own_default,
-    find_own_name, find_own_place, find_part_number, find_unset_part, format_value,
-    is_array_function, is_cut_part, is_integer_range, is_listed_name, is_number_function,
-    is_part_function, is_text_function, is_text_operation, measure_text_operation,
-    parse_numeric_text, reads_values_late, test_condition,
+    find_own_name, find_own_place, find_part_number, find_unset_part, format_value, gives_results,
+    is_array_function, is_change_function, is_cut_part, is_integer_range, is_listed_name,
+    is_number_function, is_part_function, is_text_function, is_text_operation,
+    measure_text_operation, parse_numeric_text, reads_values_late, test_condition,
 };
 #[cfg(not(nphp_runtime))]
 use crate::value_rules::{
@@ -2216,13 +2219,16 @@ fn split_plain_format(format_bytes: &[u8]) -> Option<Vec<FormatPart>> {
     Some(format_parts)
 }
 
-/// The number of `sscanf` with variables, which a call by name has instead of
-/// a name (`create_text_scan`).
+/// The number of a function that gives more than its result, such as
+/// `sscanf` with variables, which a call by name has instead of a name
+/// (`create_text_scan`).
 fn find_scan_number(name_value: &ScriptExpression) -> Option<i64> {
     match name_value {
-        ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(
-            own_number @ SCAN_VARIABLES_FUNCTION,
-        )) => Some(*own_number),
+        ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(own_number))
+            if gives_results(*own_number) =>
+        {
+            Some(*own_number)
+        }
         _ => None,
     }
 }
@@ -19471,6 +19477,17 @@ fn find_part_types(function_number: i64) -> TypeSet {
             TypeSet::ARRAY_TYPE.join_types(TypeSet::TEXT_TYPE)
         }
         COUNT_WORDS_FUNCTION => TypeSet::ARRAY_TYPE.join_types(TypeSet::INTEGER_TYPE),
+        REPLACE_TEXTS_FUNCTION | REPLACE_ANY_CASE_FUNCTION => {
+            TypeSet::ARRAY_TYPE.join_types(TypeSet::TEXT_TYPE)
+        }
+        COUNT_ALIKE_FUNCTION | MEASURE_DISTANCE_FUNCTION => TypeSet::INTEGER_TYPE,
+        SPLIT_TEXT_FUNCTION
+        | LIST_PIECES_FUNCTION
+        | READ_FIELDS_FUNCTION
+        | COUNT_REPLACED_FUNCTION
+        | COUNT_REPLACED_ANY_CASE_FUNCTION
+        | MEASURE_ALIKE_FUNCTION => TypeSet::ARRAY_TYPE,
+        _ if is_change_function(function_number) => TypeSet::TEXT_TYPE,
         _ => TypeSet::INTEGER_TYPE.join_types(TypeSet::BOOLEAN_TYPE),
     }
 }

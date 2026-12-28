@@ -16,7 +16,8 @@ use crate::php_messages::{NoticeList, TextNotice, ValueNotice};
 use crate::text_formats::{FormatValues, format_number, format_values, list_whole_values};
 use crate::text_maker::TextMaker;
 use crate::text_parts::{
-    MOST_PARTS, PartKind, convert_arguments, find_part_function, replace_parts, run_part,
+    MOST_PARTS, PartKind, convert_arguments, find_part_function, find_part_kinds, replace_parts,
+    run_part,
 };
 use crate::text_scans::scan_text;
 use crate::value_printers::{PrintForm, print_value};
@@ -69,11 +70,22 @@ pub(crate) fn call_text_function<'value>(
 ) -> GivenItem {
     let notice_list = NoticeList::default();
     let own_function = find_function_item(text_call.function_number);
-    own_function.check_count(text_call.argument_count)?;
     // Written as a call, that one is another function (`create_text_scan`).
     if text_call.function_number == SCAN_TEXT_FUNCTION && text_call.argument_count > 2 {
         return Err(FunctionFailure::MissingForm(
             "sscanf() with variables, called by a name found while the script runs,",
+        ));
+    }
+    // PHP refuses anything but a variable there before it counts the values.
+    let read_count = text_call
+        .argument_count
+        .min(u32::from(own_function.most_count));
+    if find_pair_number(text_call.function_number, read_count as usize).is_some() {
+        return Err(FunctionFailure::MissingForm(
+            match text_call.function_number {
+                COUNT_ALIKE_FUNCTION => "similar_text() with a variable for the percentage,",
+                _ => "str_replace() with a variable for the count,",
+            },
         ));
     }
     // Asked first with how many variables there are alone, for what
@@ -83,6 +95,7 @@ pub(crate) fn call_text_function<'value>(
     {
         return Ok(ItemValue::NULL_VALUE);
     }
+    own_function.check_count(text_call.argument_count)?;
     let argument_reader = ArgumentReader {
         own_function,
         argument_count: text_call.argument_count,
@@ -127,12 +140,11 @@ fn call_part<'value>(
     argument_reader: &ArgumentReader<'_, impl Fn(u32) -> ValueView<'value>>,
     call_outlet: &mut dyn CallOutlet,
 ) -> GivenItem {
-    let part_function = find_part_function(function_number);
     let notice_list = argument_reader.notice_list;
     let mut give_notices = |notice_list: &NoticeList| call_outlet.give_notices(notice_list);
     let mut value_buffers = [ValueBuffer::default(); MOST_PARTS];
     let part_views = convert_arguments(
-        part_function.part_kinds,
+        find_part_kinds(function_number, argument_reader.argument_count),
         argument_reader,
         &mut value_buffers,
         &mut give_notices,
@@ -140,13 +152,15 @@ fn call_part<'value>(
     let has_array = part_views
         .iter()
         .any(|part_view| matches!(part_view, ValueView::ArrayItems(_)));
-    let given_item = if has_array {
+    let is_change = is_change_function(find_part_number(function_number));
+    let given_item = if has_array && !is_change {
         replace_parts(&part_views, notice_list, &mut give_notices)
     } else {
         run_part(
             function_number,
             &part_views,
             notice_list,
+            &mut give_notices,
             &mut |made_bytes| KeyBlock::copy_bytes(made_bytes).map(ItemValue::create_text),
         )
     };
@@ -165,6 +179,7 @@ fn call_part<'value>(
 pub(crate) fn takes_text_count(function_number: i64, argument_count: u32) -> bool {
     is_text_function(function_number)
         // With variables, that call is another one.
+        && find_pair_number(function_number, argument_count as usize).is_none()
         && !(function_number == SCAN_TEXT_FUNCTION && argument_count > 2)
         && find_function_item(function_number)
             .check_count(argument_count)
@@ -210,7 +225,7 @@ pub(crate) fn read_shown_value<'value>(
 /// `None` when it is shown as given.
 #[cold]
 pub(crate) fn convert_shown_text<'text>(
-    function_number: i64,
+    (function_number, shown_count): (i64, u32),
     function_failure: &FunctionFailure<'_>,
     argument_index: u32,
     (value_view, value_buffer): (ValueView<'text>, &'text mut ValueBuffer),
@@ -232,12 +247,17 @@ pub(crate) fn convert_shown_text<'text>(
         if is_named_part(function_number) {
             return None;
         }
-        return match find_part_function(function_number)
-            .part_kinds
-            .get(argument_index as usize)?
-        {
-            PartKind::MaybeText if value_view == ValueView::NullValue => None,
-            PartKind::PlainText | PartKind::MaybeText | PartKind::TextList => match value_view {
+        // One is made another string only where it takes no array.
+        return match find_part_kinds(function_number, shown_count).get(argument_index as usize)? {
+            PartKind::MaybeText | PartKind::MaybeTextList if value_view == ValueView::NullValue => {
+                None
+            }
+            PartKind::PlainText
+            | PartKind::MaybeText
+            | PartKind::TextList
+            | PartKind::MaybeTextList
+            | PartKind::TextOfList
+            | PartKind::TextOfMaybe => match value_view {
                 ValueView::ArrayItems(_) | ValueView::ClosureItem(_) => None,
                 _ => show_as_text(value_view, value_buffer, &notice_list),
             },

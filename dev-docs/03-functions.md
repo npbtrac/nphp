@@ -50,7 +50,7 @@ Refused before the script runs, with the file and the line:
 |---|---|
 | a function declared twice, or with the name of a PHP function (`strlen`, `rand`) | `fatal error: cannot redeclare function f()` |
 | two parameters with one name | `fatal error: redefinition of parameter $a` |
-| a call to a function no file declares and that PHP has | `not supported: the function "trim()" (only rand() and the functions the script declares are)` |
+| a call to a function no file declares and that PHP has | `not supported: the function "serialize()" (only rand() and the functions the script declares are)` |
 | `return` outside a function | `not supported: "return" outside a function` |
 | a function named `assert` or `__autoload`, anywhere, also where it never runs | PHP's fatal error |
 | `if (...) function f() {}`, with no braces | `syntax error: unexpected "f", expecting "("`, as PHP refuses it |
