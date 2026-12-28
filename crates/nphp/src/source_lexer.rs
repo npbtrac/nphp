@@ -406,6 +406,8 @@ impl<'source> SourceLexer<'source> {
         });
     }
 
+    /// A function of its own in a compiled program, where its size counts.
+    #[cfg_attr(nphp_runtime, inline(never))]
     fn push_name(&mut self, name_text: Cow<'source, str>, line_number: u32) {
         let word_kind = WordKind::find_kind(&name_text);
         self.owns_memory |= matches!(name_text, Cow::Owned(_));

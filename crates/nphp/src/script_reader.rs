@@ -18,7 +18,6 @@
 //! or not, so no script can overflow the stack or loop while it is read.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
@@ -44,7 +43,7 @@ use crate::script_program::{
     ClosureCreation, CombineOperator, ConditionBranch, FixedKind, FunctionBody, FunctionParameter,
     IncludeKind, LinkedPlace, LinkedVariable, LogicOperator, MatchArm, NameMap, NamedCall,
     PatternElement, ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction, ScriptProgram,
-    ScriptStatement, SharedCall, SharedUse, SwitchCase, TemplatePart, UnsetScope,
+    ScriptStatement, SharedCall, SharedUse, SmallSet, SwitchCase, TemplatePart, UnsetScope,
     has_shared_pattern,
 };
 use crate::shared_variables::{settle_global_names, share_arguments};
@@ -248,7 +247,7 @@ struct VariableScope {
     closure_statics: Option<Vec<(usize, ScriptExpression)>>,
     /// A function's `static` variables, by slot.
     #[cfg(not(nphp_runtime))]
-    static_slot_items: BTreeSet<usize>,
+    static_slot_items: SmallSet<usize>,
 }
 
 impl VariableScope {
@@ -341,7 +340,7 @@ struct ProgramReader {
     /// The first name that each call by name gives a value
     /// (`$name(size: 1)`, `call_user_func('name', size: 1)`): the functions
     /// with such a parameter may be what it calls.
-    found_argument_names: BTreeSet<Box<str>>,
+    found_argument_names: SmallSet<Box<str>>,
     /// Whether the program is code that arrives while the script runs
     /// (from `eval`, or an include with a worked-out path).
     is_eval_code: bool,
@@ -367,6 +366,10 @@ struct ProgramReader {
     /// [`ScriptProgram::static_count`].
     links_variables: bool,
     static_count: usize,
+    /// Whether it calls a function whose array may be left out
+    /// (`looked_results.rs`).
+    #[cfg(not(nphp_runtime))]
+    may_leave_results: bool,
     /// Whether an element of a variable found by name is written, in the
     /// array that is in the variable.
     changes_named_items: bool,
@@ -409,6 +412,8 @@ impl ProgramReader {
         if !keeps_files {
             self.mark_checked_files();
         }
+        #[cfg(not(nphp_runtime))]
+        let may_leave_results = self.may_leave_results && !self.is_eval_code;
         let uses_eval = self.uses_eval || self.is_eval_code;
         for script_function in &mut self.function_items {
             script_function.is_contested = !script_function.is_unnamed
@@ -494,6 +499,10 @@ impl ProgramReader {
         crate::linked_variables::link_variables(&mut script_program);
         if script_program.uses_globals {
             settle_global_names(&mut script_program);
+        }
+        #[cfg(not(nphp_runtime))]
+        if may_leave_results {
+            crate::looked_results::leave_out_results(&mut script_program);
         }
         Ok(script_program)
     }
@@ -626,7 +635,7 @@ impl ProgramReader {
             gives_reference: false,
             notice_items,
             #[cfg(not(nphp_runtime))]
-            static_slot_items: BTreeSet::new(),
+            static_slot_items: SmallSet::new(),
             program_reader: self,
         };
         let statement_list = file_parser.parse_statement_list(ListEnd::FileEnd)?;
@@ -1078,7 +1087,7 @@ struct FileParser<'reader> {
     notice_items: Vec<SourceNotice>,
     /// The `static` variables of the file's own code, by slot.
     #[cfg(not(nphp_runtime))]
-    static_slot_items: BTreeSet<usize>,
+    static_slot_items: SmallSet<usize>,
     program_reader: &'reader mut ProgramReader,
 }
 
@@ -4975,11 +4984,11 @@ impl<'reader> FileParser<'reader> {
         // A `static` of a name after `use` is one too many, as a second
         // `static` is.
         #[cfg(not(nphp_runtime))]
-        function_scope.static_slot_items.extend(
-            captured_items
-                .iter()
-                .map(|captured_variable| captured_variable.variable_slot),
-        );
+        for captured_variable in &captured_items {
+            function_scope
+                .static_slot_items
+                .insert(captured_variable.variable_slot);
+        }
         if parameter_items
             .iter()
             .any(|function_parameter| function_parameter.is_reference)
@@ -5940,6 +5949,11 @@ impl<'reader> FileParser<'reader> {
         let mut argument_list = self.parse_argument_list()?;
         let has_names = !argument_list.name_items.is_empty();
         argument_list.drop_own_names(lower_name);
+        #[cfg(not(nphp_runtime))]
+        {
+            self.program_reader.may_leave_results |=
+                crate::looked_results::is_looked_function(lower_name);
+        }
         // Moving an array's own pointer changes the array.
         if matches!(lower_name, "next" | "prev" | "reset" | "end") {
             self.program_reader.find_unset_scope().changes_in_place = true;
@@ -6151,7 +6165,9 @@ impl<'reader> FileParser<'reader> {
             ("func_num_args" | "func_get_args" | "func_get_arg", _) => {
                 Ok(call_by_name(argument_items))
             }
-            _ if crate::value_rules::is_number_name(lower_name) => Ok(call_by_name(argument_items)),
+            _ if crate::value_rules::is_checked_name(lower_name) => {
+                Ok(call_by_name(argument_items))
+            }
             (_, argument_count) => Err(self.create_error(
                 ErrorKind::NotSupported,
                 format!("{lower_name}() with {argument_count} values"),
@@ -6298,7 +6314,7 @@ impl ArgumentList {
     fn drop_own_names(&mut self, lower_name: &str) {
         if matches!(
             lower_name,
-            "count" | "sizeof" | "defined" | "call_user_func"
+            "count" | "sizeof" | "defined" | "call_user_func" | "array_key_exists"
         ) {
             return;
         }

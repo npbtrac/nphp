@@ -144,8 +144,10 @@ skips and one that never ends.
 
 ## The counts
 
-After epic 19, story 4 (2026-12-26), which made 9 more pass, all with
-`global` or `static`. Five more now run and count as different, only as
+After epic 21, story 1 (2026-12-26), which made 2 more pass, both in
+`ext/standard/tests`. One of `Zend/tests` now runs and counts as different
+(`bug66218.phpt`): it looks for `dl`, a function nphp doesn't have yet.
+Epic 19, story 4 had made 9 more pass. Several count as different only as
 PHP's runner turns `fatal_error_backtraces` off, a setting nphp doesn't
 have yet: their messages are PHP's.
 
@@ -165,6 +167,12 @@ have yet: their messages are PHP's.
 | `ext/opcache/tests` | 998 | 952 | 24 | 4 | 924 | 46 |
 | `ext/ctype/tests` | 49 | 48 | 0 | 0 | 48 | 1 |
 | **All** | 14078 | 13015 | 297 | 227 | 12491 | 1063 |
+
+With `var_dump` and `print_r` swapped for a function of the script's own,
+89 of PHP's tests that call one of epic 21's functions of story 1 print in
+both modes what PHP prints for the same files. The others: 5 print keys
+taken at random, 1 has its `declare` out of place then, and nphp refuses
+75 for something else in them (`try`, `class`, references and the like).
 
 `ext/ctype/tests` (epic 34, story 3): 49 tests,
 PHP passes 48, 1 left out (it needs a German locale). nphp has all of

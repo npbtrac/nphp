@@ -16,6 +16,8 @@
 //! name, to functions found by their names too),
 //! `comparison/script-epic-20.php` (what epic 20 built so far: the
 //! functions on numbers),
+//! `comparison/script-epic-21.php` (what epic 21 built so far: the
+//! functions that look into an array),
 //! `comparison/script-epic-34.php` (the functions of the extension
 //! `ctype`) and
 //! `comparison/script-overall.php` (some of what each epic built), run
@@ -544,6 +546,13 @@ fn compare_scripts_with_php() {
             ScriptPart::WholeScript,
             "",
             "script-epic-20.php",
+            TURN_COUNT,
+        ),
+        (
+            "script-epic-21.php",
+            ScriptPart::WholeScript,
+            "",
+            "script-epic-21.php",
             TURN_COUNT,
         ),
         (
