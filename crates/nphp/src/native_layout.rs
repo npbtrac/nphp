@@ -47,6 +47,10 @@ pub const TEXTS_RUNTIME_ADDRESS: u64 = ARRAYS_RUNTIME_ADDRESS - 0x10_0000;
 /// file has `strict_types`.
 #[allow(dead_code)]
 pub const STRICT_CALL_FACT: u64 = 1 << 8;
+/// Where the facts of a call that gives a string hold the address of its
+/// target's cell, whose string it may write over; 0 for none.
+#[allow(dead_code)]
+pub const TARGET_CELL_SHIFT: u32 = 16;
 /// Where the runtime's piece for types (`runtime/types_runtime.rs`) is
 /// loaded, in a program that has one: the last 256 KiB there.
 pub const TYPES_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x4_0000;

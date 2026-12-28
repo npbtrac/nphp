@@ -961,6 +961,16 @@ impl KeyBlock {
         KeyBlock(text_block)
     }
 
+    /// The one use of a block that was just made.
+    ///
+    /// # Safety
+    /// The block is live, and nothing else holds it.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub unsafe fn hold_block(text_block: *mut TextBlock) -> KeyBlock {
+        KeyBlock(text_block)
+    }
+
     /// A string of its own; `None` past a memory limit.
     #[inline(always)]
     pub fn copy_bytes(text_bytes: &[u8]) -> Option<KeyBlock> {

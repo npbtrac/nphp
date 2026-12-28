@@ -414,8 +414,8 @@ fn survive_hostile_parts() {
 
 /// As [`stop_wrong_text_calls`], for the functions that change a string
 /// (story 4). What they give is checked against PHP in
-/// `comparison/same_output/text_changes.php`, `text_lists.php` and
-/// `text_codes.php`.
+/// `comparison/same_output/text_changes.php`, `text_lists.php`,
+/// `text_codes.php` and `used_texts.php`.
 #[test]
 fn stop_wrong_change_calls() {
     for (case_index, (call_text, error_text, shown_call)) in [

@@ -26,6 +26,7 @@ use crate::random_source::RandomSource;
 #[cfg(not(nphp_runtime))]
 use crate::script_value::{SplitValue, TextValue};
 #[cfg(not(nphp_runtime))]
+use crate::text_maker::TextPlace;
 use crate::text_parts::{gives_new_text, run_part_quickly};
 use crate::value_rules::float_power::{choose_bits, convert_whole};
 use crate::value_rules::*;
@@ -838,7 +839,7 @@ fn give_text_value<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
     slot_cells: &[ScriptValue],
     constant_values: &[ScriptValue],
     call_place: &NumberPlace,
-    make_text: impl FnOnce(&[u8]) -> Option<ScriptValue>,
+    make_text: impl TextPlace,
 ) -> Option<ScriptValue> {
     run_part_quickly(
         (FUNCTION_NUMBER, ARGUMENT_COUNT),
@@ -876,7 +877,7 @@ fn call_text_directly<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
         slot_cells,
         constant_values,
         call_place,
-        |made_bytes| TextValue::copy_bytes(made_bytes).map(ScriptValue::TextString),
+        |made_bytes: &[u8]| TextValue::copy_bytes(made_bytes).map(ScriptValue::TextString),
     ) else {
         return false;
     };
@@ -906,7 +907,7 @@ fn renew_text_directly<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
         slot_cells,
         constant_values,
         call_place,
-        |made_bytes| {
+        |made_bytes: &[u8]| {
             if let ScriptValue::TextString(spare_text) = &mut spare_value
                 && spare_text.replace_short(&[made_bytes], made_bytes.len())
             {

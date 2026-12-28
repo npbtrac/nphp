@@ -17,7 +17,7 @@ use crate::seeded_source::{is_seeded, use_seeded};
 use crate::text_cells::use_random;
 use crate::text_codes::*;
 use crate::text_lists::*;
-use crate::text_maker::{TextMaker, fail_text};
+use crate::text_maker::{TextMaker, TextPlace, fail_text};
 use crate::text_parts::{GivenItem, PartReader, give_text};
 use crate::text_searches::*;
 use crate::value_rules::*;
@@ -58,7 +58,7 @@ pub(crate) fn run_change(
     part_number: i64,
     notice_list: &NoticeList,
     give_notices: &mut dyn FnMut(&NoticeList),
-    make_text: impl FnOnce(&[u8]) -> Option<ItemValue>,
+    make_text: impl TextPlace,
 ) -> GivenItem {
     let first_text = part_reader.read_text(0);
     let create_count = |whole_number: i64| Ok(ItemValue::create_integer(whole_number));
@@ -300,22 +300,16 @@ pub(crate) fn run_change(
     }
 }
 
-/// A string of `made_length` bytes that `write_bytes` writes. In interpreter
-/// mode a short one is written on the stack first: `make_text` may have a
-/// string to write it over.
+/// A string of `made_length` bytes that `write_bytes` writes.
 #[inline(always)]
 pub(crate) fn write_text(
     made_length: usize,
-    make_text: impl FnOnce(&[u8]) -> Option<ItemValue>,
+    make_text: impl TextPlace,
     write_bytes: impl FnOnce(&mut [u8]),
 ) -> GivenItem {
-    if cfg!(not(nphp_runtime)) && made_length <= SHORT_SIZE {
-        let mut short_bytes = [0; SHORT_SIZE];
-        let made_bytes = &mut short_bytes[..made_length];
-        write_bytes(made_bytes);
-        return give_text(Some(made_bytes), make_text).ok_or_else(fail_text);
-    }
-    ItemValue::create_exact(made_length, write_bytes).ok_or_else(fail_text)
+    make_text
+        .fill_text(made_length, write_bytes)
+        .ok_or_else(fail_text)
 }
 
 /// A number from 0 to `last_number`, none more likely than another: the
@@ -388,10 +382,7 @@ fn fill_repeated(filled_bytes: &mut [u8], repeated_bytes: &[u8]) {
 
 /// `str_pad`.
 #[inline(always)]
-fn pad_text(
-    part_reader: &PartReader<'_, '_>,
-    make_text: impl FnOnce(&[u8]) -> Option<ItemValue>,
-) -> GivenItem {
+fn pad_text(part_reader: &PartReader<'_, '_>, make_text: impl TextPlace) -> GivenItem {
     let text_bytes = part_reader.read_text(0);
     let wanted_length = part_reader.read_number(1);
     if wanted_length <= text_bytes.len() as i64 {
@@ -423,10 +414,7 @@ fn pad_text(
 
 /// `wordwrap`.
 #[inline(always)]
-fn wrap_words(
-    part_reader: &PartReader<'_, '_>,
-    make_text: impl FnOnce(&[u8]) -> Option<ItemValue>,
-) -> GivenItem {
+fn wrap_words(part_reader: &PartReader<'_, '_>, make_text: impl TextPlace) -> GivenItem {
     let text_bytes = part_reader.read_text(0);
     let line_length = part_reader.find_number(1).unwrap_or(75);
     let break_bytes = part_reader.find_text(2).unwrap_or(b"\n");
@@ -525,11 +513,7 @@ fn wrap_long_words(
 
 /// `nl2br`: a mark before each end of a line, of one byte or two.
 #[inline(always)]
-fn break_lines(
-    text_bytes: &[u8],
-    break_mark: &[u8],
-    make_text: impl FnOnce(&[u8]) -> Option<ItemValue>,
-) -> GivenItem {
+fn break_lines(text_bytes: &[u8], break_mark: &[u8], make_text: impl TextPlace) -> GivenItem {
     let end_set = ByteSet::create_set(b"\r\n");
     let first_length = end_set.count_start::<false>(text_bytes);
     if first_length == text_bytes.len() {

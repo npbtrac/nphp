@@ -22,7 +22,7 @@ use super::{
 use crate::direct_lexer::{DirectKind, DirectToken, DirectTokens, read_direct_tokens};
 use crate::extension_registry::{find_constant, find_function_name};
 use crate::scope_names::ScopeNames;
-use crate::script_bytecode::{is_joined_format, takes_placed_count};
+use crate::script_bytecode::{is_joined_count, is_joined_format, takes_placed_count};
 use crate::script_program::{
     AssignTarget, CombineOperator, LogicOperator, PlainFinder, ScriptConstant, ScriptFile,
     ScriptFunction, ScriptProgram, UnsetScope,
@@ -34,9 +34,10 @@ use crate::source_words::{MarkKind, WordKind, mark, word};
 use crate::type_functions::{find_type_cast, find_type_names};
 use crate::value_rules::{
     ArithmeticOperator, CastKind, ComparisonOperator, FORMAT_TEXT_FUNCTION, FindKind,
-    GREATEST_PAIR_FUNCTION, LEAST_PAIR_FUNCTION, OWN_FUNCTION_ITEMS, OffsetReadKind, StepDirection,
-    ValueView, WRITE_HEX_FUNCTION, find_named_number, find_number_constant, find_own_number,
-    is_number_function, reads_values_late,
+    GREATEST_PAIR_FUNCTION, JOIN_ITEMS_ALIAS_FUNCTION, JOIN_ITEMS_FUNCTION, LEAST_PAIR_FUNCTION,
+    OWN_FUNCTION_ITEMS, OffsetReadKind, StepDirection, ValueView, WRITE_HEX_FUNCTION,
+    find_named_number, find_number_constant, find_own_number, find_part_number, is_number_function,
+    reads_values_late,
 };
 use alloc::boxed::Box;
 use alloc::rc::Rc;
@@ -653,11 +654,16 @@ impl<'code> DirectReader<'code, '_> {
 
     /// The operand for a string's token.
     fn add_text_token(&mut self, text_token: DirectToken) -> ValueOperand {
-        let text_bytes = match text_token.token_kind {
+        let text_bytes = self.find_token_text(text_token);
+        self.block_compiler.add_text(text_bytes)
+    }
+
+    /// The bytes of a string's token.
+    fn find_token_text(&self, text_token: DirectToken) -> &'code [u8] {
+        match text_token.token_kind {
             DirectKind::OwnedText => &self.owned_text_items[text_token.token_number as usize][..],
             _ => &self.source_bytes[text_token.find_range()],
-        };
-        self.block_compiler.add_text(text_bytes)
+        }
     }
 
     /// The text of a name's token.
@@ -2658,6 +2664,81 @@ impl DirectReader<'_, '_> {
         next_token.is_some_and(|close_token| close_token.is_mark(mark!(")")))
     }
 
+    /// [`BlockCompiler::join_written_list`] for the values of a call, up to
+    /// its `)`. `None`, with nothing read, for any others.
+    fn read_written_list(
+        &mut self,
+        line_number: u32,
+    ) -> Option<(CodeInstruction, InstructionPlace)> {
+        let rest_tokens = &self.token_items[self.token_offset..];
+        let (glue_token, list_offset) = match rest_tokens {
+            [glue_token, comma_token, ..]
+                if matches!(
+                    glue_token.token_kind,
+                    DirectKind::SourceText | DirectKind::OwnedText
+                ) && comma_token.is_mark(mark!(",")) =>
+            {
+                (Some(*glue_token), 2)
+            }
+            _ => (None, 0),
+        };
+        let [open_token, value_tokens @ ..] = rest_tokens.get(list_offset..)? else {
+            return None;
+        };
+        if !open_token.is_mark(mark!("[")) {
+            return None;
+        }
+        // Each value, and the mark after it.
+        let mut value_count = 0;
+        loop {
+            let [value_token, mark_token] = *value_tokens.get(value_count * 2..)?.first_chunk()?;
+            let is_joined = match value_token.token_kind {
+                DirectKind::VariableSlot => self
+                    .block_compiler
+                    .is_joined_variable(value_token.token_number as u32),
+                DirectKind::IntegerLiteral | DirectKind::SourceText | DirectKind::OwnedText => true,
+                _ => false,
+            };
+            value_count += 1;
+            if !is_joined || value_count > JOINED_PART_COUNT {
+                return None;
+            }
+            if mark_token.is_mark(mark!("]")) {
+                break;
+            }
+            if !mark_token.is_mark(mark!(",")) {
+                return None;
+            }
+        }
+        if !value_tokens.get(value_count * 2)?.is_mark(mark!(")")) {
+            return None;
+        }
+        let glue_bytes = glue_token.map_or(Vec::new(), |glue_token| {
+            self.find_token_text(glue_token).to_vec()
+        });
+        if !is_joined_count(value_count, &glue_bytes) {
+            return None;
+        }
+        self.token_offset += list_offset + 1;
+        let mut value_items = Vec::with_capacity(value_count);
+        for _ in 0..value_count {
+            let plain_value = self.take_plain_value()?;
+            value_items.push(match plain_value.value_operand {
+                ValueOperand::ConstantValue(integer_value) => ValueOperand::ConstantItem(
+                    self.block_compiler
+                        .find_constant_index(ScriptConstant::IntegerNumber(integer_value)),
+                ),
+                value_operand => value_operand,
+            });
+            self.skip_token();
+        }
+        self.expect_mark(mark!(")"))?;
+        Some(
+            self.block_compiler
+                .create_joined_list(&glue_bytes, &value_items, line_number),
+        )
+    }
+
     /// The values of a call of a function on arrays, up to its `)`, looked
     /// at where they are when it runs ([`CodeInstruction::CallArray`]).
     fn read_array_call(
@@ -2666,6 +2747,16 @@ impl DirectReader<'_, '_> {
         argument_count: u32,
         line_number: u32,
     ) -> Option<PendingValue> {
+        if matches!(
+            find_part_number(function_number),
+            JOIN_ITEMS_FUNCTION | JOIN_ITEMS_ALIAS_FUNCTION
+        ) && let Some((join_instruction, join_place)) = self.read_written_list(line_number)
+        {
+            return Some(PendingValue::create_called(
+                PendingKind::LastInstruction(join_instruction, join_place),
+                line_number,
+            ));
+        }
         let mut call_operands = self.block_compiler.start_call_operands();
         let mut reads_late = reads_values_late(function_number);
         for argument_index in 0..argument_count {

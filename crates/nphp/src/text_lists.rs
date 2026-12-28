@@ -5,7 +5,7 @@
 use crate::array_blocks::{ArrayValue, ArrayView, ListFiller};
 use crate::array_items::{ItemValue, KeyBlock, create_text_key};
 use crate::php_messages::{NoticeList, TextNotice, ValueNotice};
-use crate::text_maker::{TextMaker, copy_short_bytes, fail_text};
+use crate::text_maker::{TextMaker, TextPlace, copy_short_bytes, fail_text};
 use crate::text_parts::{GivenItem, PartReader, convert_element, give_text};
 use crate::text_searches::*;
 use crate::value_rules::*;
@@ -45,7 +45,7 @@ pub(crate) fn join_items(
     part_reader: &PartReader<'_, '_>,
     notice_list: &NoticeList,
     give_notices: &mut dyn FnMut(&NoticeList),
-    make_text: impl FnOnce(&[u8]) -> Option<ItemValue>,
+    make_text: impl TextPlace,
 ) -> GivenItem {
     let (joined_view, glue_bytes): (_, &[u8]) =
         match (part_reader.view_part(0), part_reader.view_part(1)) {
@@ -92,7 +92,7 @@ pub(crate) fn join_items(
 fn join_plain_items(
     joined_view: ArrayView<'_>,
     glue_bytes: &[u8],
-    make_text: impl FnOnce(&[u8]) -> Option<ItemValue>,
+    make_text: impl TextPlace,
 ) -> Option<GivenItem> {
     let place_items = joined_view.read_place_items();
     let mut joined_length = 0;
@@ -230,7 +230,7 @@ fn replace_places<const IGNORED: bool>(
     text_bytes: &[u8],
     (searched_bytes, replacing_bytes): (&[u8], &[u8]),
     replaced_count: &mut i64,
-    make_text: impl FnOnce(&[u8]) -> Option<ItemValue>,
+    make_text: impl TextPlace,
 ) -> Option<GivenItem> {
     let mut found_count = 0;
     let mut copied_count = 0;
@@ -286,7 +286,7 @@ pub(crate) fn replace_texts<const IGNORED: bool>(
     replaced_count: &mut i64,
     notice_list: &NoticeList,
     give_notices: &mut dyn FnMut(&NoticeList),
-    make_text: impl FnOnce(&[u8]) -> Option<ItemValue>,
+    make_text: impl TextPlace,
 ) -> GivenItem {
     let part_views = [0, 1, 2].map(|argument_index| part_reader.view_part(argument_index));
     if let [
@@ -299,7 +299,7 @@ pub(crate) fn replace_texts<const IGNORED: bool>(
             return give_text(Some(text_bytes), make_text).ok_or_else(fail_text);
         }
         let mut make_text = Some(make_text);
-        let mut make_once = |made_bytes: &[u8]| make_text.take()?(made_bytes);
+        let mut make_once = |made_bytes: &[u8]| make_text.take()?.copy_text(made_bytes);
         return match replace_places::<IGNORED>(
             text_bytes,
             (searched_bytes, replacing_bytes),
@@ -466,7 +466,7 @@ pub(crate) fn translate_text(
     part_reader: &PartReader<'_, '_>,
     notice_list: &NoticeList,
     give_notices: &mut dyn FnMut(&NoticeList),
-    make_text: impl FnOnce(&[u8]) -> Option<ItemValue>,
+    make_text: impl TextPlace,
 ) -> GivenItem {
     let text_bytes = part_reader.read_text(0);
     let pair_list = match part_reader.view_part(1) {

@@ -14,6 +14,63 @@ const REPEATED_STEP: usize = 64;
 /// How many of them are written at once when they are few.
 const SHORT_STEP: usize = 16;
 
+/// The longest string that waits on the stack while it is written.
+const SHORT_SIZE: usize = 32;
+
+/// Where a string a function makes goes. A closure makes one of bytes that
+/// are written: in interpreter mode a short string waits on the stack for
+/// it, as the closure may have a string to write it over.
+pub(crate) trait TextPlace: Sized {
+    /// The string of these bytes; `None` when there is no memory for it.
+    fn copy_text(self, made_bytes: &[u8]) -> Option<ItemValue>;
+
+    /// The string of `made_length` bytes that `write_bytes` writes.
+    fn fill_text(
+        self,
+        made_length: usize,
+        write_bytes: impl FnOnce(&mut [u8]),
+    ) -> Option<ItemValue>;
+}
+
+impl<MakeOnce: FnOnce(&[u8]) -> Option<ItemValue>> TextPlace for MakeOnce {
+    #[inline(always)]
+    fn copy_text(self, made_bytes: &[u8]) -> Option<ItemValue> {
+        self(made_bytes)
+    }
+
+    #[inline(always)]
+    fn fill_text(
+        self,
+        made_length: usize,
+        write_bytes: impl FnOnce(&mut [u8]),
+    ) -> Option<ItemValue> {
+        if cfg!(nphp_runtime) {
+            return ItemValue::create_exact(made_length, write_bytes);
+        }
+        fill_short_text(made_length, write_bytes, |made_bytes| match made_bytes {
+            &[made_byte] => ItemValue::create_character(made_byte),
+            _ => self(made_bytes),
+        })
+    }
+}
+
+/// A string of `made_length` bytes that `write_bytes` writes, given to
+/// `use_bytes` when it is short, with no string made of it.
+#[inline(always)]
+pub(crate) fn fill_short_text(
+    made_length: usize,
+    write_bytes: impl FnOnce(&mut [u8]),
+    use_bytes: impl FnOnce(&[u8]) -> Option<ItemValue>,
+) -> Option<ItemValue> {
+    if made_length > SHORT_SIZE {
+        return ItemValue::create_exact(made_length, write_bytes);
+    }
+    let mut short_bytes = [0; SHORT_SIZE];
+    let made_bytes = &mut short_bytes[..made_length];
+    write_bytes(made_bytes);
+    use_bytes(made_bytes)
+}
+
 /// Where the bytes go that don't wait any more.
 pub(crate) type OutputSink<'sink> = &'sink mut dyn FnMut(&[u8]);
 
@@ -151,7 +208,7 @@ impl<'sink> TextMaker<'sink> {
     #[inline(always)]
     pub(crate) fn finish_with(
         &mut self,
-        make_text: impl FnOnce(&[u8]) -> Option<ItemValue>,
+        make_text: impl TextPlace,
     ) -> Result<ItemValue, FunctionFailure<'static>> {
         if self.made_text.is_some() || self.is_failed {
             return self.finish_long_text();
@@ -162,7 +219,7 @@ impl<'sink> TextMaker<'sink> {
         };
         match made_bytes {
             &[made_byte] => ItemValue::create_character(made_byte),
-            _ => make_text(made_bytes),
+            _ => make_text.copy_text(made_bytes),
         }
         .ok_or_else(fail_text)
     }

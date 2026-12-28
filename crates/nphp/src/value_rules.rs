@@ -5293,9 +5293,9 @@ pub fn is_unshown_call(function_number: i64) -> bool {
     )
 }
 
-/// Whether a function gives a part of its first string, which compiled code
-/// can cast or compare with no string made of it
-/// (`runtime/texts_runtime.rs`).
+/// Whether a function gives a part of its first string, or a string that is
+/// often only cast or compared, as `(int) trim($text)`: compiled code does
+/// that with no string made of it (`runtime/texts_runtime.rs`).
 pub fn is_cut_part(function_number: i64) -> bool {
     matches!(
         find_part_number(function_number),
@@ -5305,6 +5305,14 @@ pub fn is_cut_part(function_number: i64) -> bool {
             | CUT_ANY_CASE_FUNCTION
             | CUT_LAST_FUNCTION
             | CUT_AT_ANY_FUNCTION
+            | TRIM_BOTH_FUNCTION
+            | TRIM_START_FUNCTION
+            | TRIM_END_FUNCTION
+            | TRIM_END_ALIAS_FUNCTION
+            | REPLACE_TEXTS_FUNCTION
+            | PAD_TEXT_FUNCTION
+            | LOWER_TEXT_FUNCTION
+            | UPPER_TEXT_FUNCTION
     )
 }
 

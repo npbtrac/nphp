@@ -534,6 +534,18 @@ those on how alike strings are or sound, `hebrev` and `strip_tags`.
 - **Written where it stays.** A string whose length is known first is
   written into its own block; a short one of unknown length is made on
   the stack and copied once.
+- **Over the string it replaces.** In `$name = trim($line);` the string
+  `$name` held goes when the call ends. When nothing else uses it, the
+  call doesn't read it and it has the room, the new one is written over
+  it: no block is given back and none is asked for.
+- **No string when none is kept.** `(int) str_pad($n, 5, '0')` and
+  `trim($line) === $name`: a compiled program casts or compares the bytes
+  where they are, as it does for those a function cuts out of a string.
+- **A list written in the call.** `implode(', ', [$first, $other])` is one
+  join, as `"$first, $other"` is, with no array made: with up to eight
+  parts, when each value is written there or is a variable that surely
+  holds a string, a number, a truth value or `null`. An array among them
+  would give a warning in its turn, so any other call is made as written.
 - **PHP's instructions.** `trim`, `implode`, `strtr` and `str_replace`
   written by their names are instructions of PHP, which show a call's
   values in an error as they were given and refuse some that the same
@@ -2196,7 +2208,7 @@ values (epic 20, story 2: `printed_values.php`, `formatted_texts.php`,
 measured, compared, searched and cut (epic 20, story 3:
 `text_searches.php`, `text_tokens.php`, `text_orders.php` and
 `used_parts.php`), strings changed (epic 20, story 4: `text_changes.php`,
-`text_lists.php` and `text_codes.php`),
+`text_lists.php`, `text_codes.php` and `used_texts.php`),
 references of variables found by their names (epic 19, story 4:
 `found_references.php`, `found_globals.php`, `found_plain_names.php`,
 `found_shared_values.php`, `global_elements.php`, `link_orders.php`; in

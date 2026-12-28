@@ -27439,7 +27439,7 @@ fn give_text_operands(
             |argument_index| {
                 view_argument(argument_cells[argument_index as usize % SHORT_ARGUMENT_COUNT])
             },
-            |made_bytes| {
+            |made_bytes: &[u8]| {
                 if let ScriptValue::TextString(spare_text) = &mut spare_value
                     && (spare_text.replace_short(&[made_bytes], made_bytes.len())
                         || spare_text.replace_long(&[made_bytes], made_bytes.len()))

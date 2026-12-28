@@ -16,7 +16,7 @@ use crate::array_items::{
 use crate::own_arguments::{ArgumentReader, OwnFunction};
 use crate::php_messages::{NoticeList, TextNotice, ValueNotice};
 use crate::text_changes::run_change;
-use crate::text_maker::{TextMaker, fail_text};
+use crate::text_maker::{TextMaker, TextPlace, fail_text};
 use crate::text_searches::*;
 use crate::value_rules::*;
 use core::mem::MaybeUninit;
@@ -698,11 +698,11 @@ fn find_part(text_length: usize, given_offset: i64, given_length: Option<i64>) -
 #[inline(always)]
 pub(crate) fn give_text(
     found_bytes: Option<&[u8]>,
-    make_text: impl FnOnce(&[u8]) -> Option<ItemValue>,
+    make_text: impl TextPlace,
 ) -> Option<ItemValue> {
     match found_bytes {
         Some(&[text_byte]) => ItemValue::create_character(text_byte),
-        Some(found_bytes) => make_text(found_bytes),
+        Some(found_bytes) => make_text.copy_text(found_bytes),
         None => Some(ItemValue::create_boolean(false)),
     }
 }
@@ -741,7 +741,7 @@ pub(crate) const fn gives_new_text(function_number: i64) -> bool {
 pub(crate) fn run_part_quickly<'value>(
     (function_number, argument_count): (i64, u32),
     read_argument: impl Fn(u32) -> ValueView<'value>,
-    make_text: impl FnOnce(&[u8]) -> Option<ItemValue>,
+    make_text: impl TextPlace,
 ) -> Option<ItemValue> {
     let part_number = find_part_number(function_number);
     if is_change_function(part_number) {
@@ -819,7 +819,7 @@ pub(crate) fn run_part_quickly<'value>(
                 read_parts_quickly::<false>((part_number, argument_count), read_argument)?;
             let mut make_text = Some(make_text);
             run_rest_quickly(part_number, &part_views, &mut |made_bytes| {
-                make_text.take()?(made_bytes)
+                make_text.take()?.copy_text(made_bytes)
             })
         }
     }
@@ -864,7 +864,7 @@ fn read_parts_quickly<'value, const HAS_LISTS: bool>(
 fn run_change_quickly(
     part_number: i64,
     part_views: &PartViews<'_>,
-    make_text: impl FnOnce(&[u8]) -> Option<ItemValue>,
+    make_text: impl TextPlace,
 ) -> Option<ItemValue> {
     // It always warns then.
     if part_number == READ_FIELDS_FUNCTION && part_views[3] == ValueView::NullValue {
@@ -1208,7 +1208,7 @@ fn start_tokens(text_bytes: &[u8]) -> Result<TokenState, FunctionFailure<'static
 fn cut_token(
     mut token_state: TokenState,
     set_bytes: &[u8],
-    make_text: impl FnOnce(&[u8]) -> Option<ItemValue>,
+    make_text: impl TextPlace,
 ) -> Option<ItemValue> {
     let ValueView::TextBytes(token_bytes) = token_state.token_text.view_value() else {
         return Some(ItemValue::create_boolean(false));

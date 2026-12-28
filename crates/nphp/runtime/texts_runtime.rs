@@ -134,13 +134,16 @@ mod runtime_support;
 use array_items::{ItemValue, KeyBlock};
 use native_layout::{
     CALL_RULE_ADDRESS, CAST_PART_FACT, FAILED_CALL_TAG, LOOSE_PART_FACT, STRICT_CALL_FACT,
+    TARGET_CELL_SHIFT, TEXT_TAG, UNSET_TAG,
 };
 use number_cells::NumberPair;
 use own_arguments::OwnCall;
 use quick_texts::call_quick_text;
 use text_cells::{call_text_cells, give_item};
+use text_heap::TextBlock;
+use text_maker::{TextPlace, fill_short_text};
 use text_parts::run_part_quickly;
-use value_cells::{ValueCell, view_cell};
+use value_cells::{ValueCell, find_heap_state, read_tag, view_cell};
 use value_rules::ValueView;
 use value_types::CallRule;
 
@@ -219,14 +222,17 @@ macro_rules! create_part_entries {
                 call_facts: u64,
             ) -> NumberPair {
                 let argument_cells = [first_cell, second_cell, third_cell, fourth_cell];
+                // An address of the program's memory or of its stack has 47
+                // bits.
+                let target_cell = (call_facts >> TARGET_CELL_SHIFT) as *mut ValueCell;
+                let call_facts = u64::from(call_facts as u16);
                 let given_item = run_part_quickly(
                     (value_rules::$function_number, call_facts as u8 as u32),
                     // Safety: a function reads only the values it got.
                     |argument_index| unsafe {
                         view_cell(argument_cells[argument_index as usize % 4])
                     },
-                    #[inline(always)]
-                    |made_bytes| KeyBlock::copy_bytes(made_bytes).map(ItemValue::create_text),
+                    SpareText { target_cell },
                 );
                 match given_item {
                     Some(given_item) => give_item(given_item),
@@ -247,6 +253,112 @@ macro_rules! create_part_entries {
     };
 }
 
+/// A string that goes over the one in the call's target, when nothing else
+/// uses that one and it has the room: it is let go of next, and a loop then
+/// asks for no memory. The cell is null, or the target's, which is none of
+/// the call's values: no value is in a block used once that is the
+/// target's too, as a value has its own cell.
+struct SpareText {
+    target_cell: *mut ValueCell,
+}
+
+impl SpareText {
+    /// A block for a string of `text_length` bytes; null when there is no
+    /// memory for it.
+    #[inline(always)]
+    fn take_block(self, text_length: usize) -> *mut TextBlock {
+        // Safety: the target is a cell of the program's, and one with that
+        // tag holds a live block; the program's only heap state.
+        unsafe {
+            if !self.target_cell.is_null() && read_tag(self.target_cell) == TEXT_TAG {
+                let text_block = text_heap::reuse_text(
+                    find_heap_state(),
+                    (*self.target_cell).cell_payload as *mut TextBlock,
+                    text_length as u64,
+                );
+                if !text_block.is_null() {
+                    // The block is the new value's now, not let go of.
+                    (*self.target_cell).cell_tag = u64::from(UNSET_TAG);
+                    return text_block;
+                }
+            }
+            text_heap::allocate_text(find_heap_state(), text_length as u64)
+        }
+    }
+}
+
+impl TextPlace for SpareText {
+    #[inline(always)]
+    fn copy_text(self, made_bytes: &[u8]) -> Option<ItemValue> {
+        self.fill_text(
+            made_bytes.len(),
+            #[inline(always)]
+            |text_bytes| {
+                // Safety: there is room for as many.
+                unsafe {
+                    crate::runtime_support::copy_text_part(
+                        text_bytes.as_mut_ptr(),
+                        made_bytes.as_ptr(),
+                        made_bytes.len(),
+                    );
+                }
+            },
+        )
+    }
+
+    #[inline(always)]
+    fn fill_text(
+        self,
+        made_length: usize,
+        write_bytes: impl FnOnce(&mut [u8]),
+    ) -> Option<ItemValue> {
+        let text_block = self.take_block(made_length);
+        if text_block.is_null() {
+            return None;
+        }
+        // Safety: a block with room for them, used by nothing else.
+        unsafe {
+            write_bytes(core::slice::from_raw_parts_mut(
+                text_heap::find_text_bytes(text_block),
+                made_length,
+            ));
+            Some(ItemValue::create_text(KeyBlock::hold_block(text_block)))
+        }
+    }
+}
+
+/// A string that nothing but a cast or a comparison reads: used where it is
+/// ([`use_part`]).
+struct UsedText<'call> {
+    call_facts: u64,
+    other_cell: *const ValueCell,
+    /// Whether it was used.
+    is_used: &'call mut bool,
+}
+
+impl TextPlace for UsedText<'_> {
+    #[inline(always)]
+    fn copy_text(self, made_bytes: &[u8]) -> Option<ItemValue> {
+        *self.is_used = true;
+        use_part(
+            ValueView::TextBytes(made_bytes),
+            self.call_facts,
+            self.other_cell,
+        )
+    }
+
+    #[inline(always)]
+    fn fill_text(
+        self,
+        made_length: usize,
+        write_bytes: impl FnOnce(&mut [u8]),
+    ) -> Option<ItemValue> {
+        fill_short_text(made_length, write_bytes, |made_bytes| {
+            self.copy_text(made_bytes)
+        })
+    }
+}
+
 /// What becomes of a string cut out of another when nothing but a cast or a
 /// comparison reads it, a whole number: 1 or 0 for whether it is the same.
 /// `None` when only the string itself will do.
@@ -257,6 +369,10 @@ fn use_part(
     other_cell: *const ValueCell,
 ) -> Option<ItemValue> {
     let ValueView::TextBytes(part_bytes) = given_view else {
+        // Each string of an array changed.
+        if let ValueView::ArrayItems(_) = given_view {
+            return None;
+        }
         // Nothing was found.
         if call_facts & CAST_PART_FACT != 0 {
             return Some(ItemValue::create_integer(0));
@@ -301,22 +417,23 @@ macro_rules! create_used_entries {
                 other_cell: *const ValueCell,
                 call_facts: u64,
             ) -> NumberPair {
-                let argument_cells = [first_cell, second_cell, third_cell];
-                let mut has_text = false;
+                // A cast has no other value: its call may have four.
+                let argument_cells = [first_cell, second_cell, third_cell, other_cell];
+                let mut is_used = false;
                 let given_item = run_part_quickly(
                     (value_rules::$function_number, call_facts as u8 as u32),
                     // Safety: a function reads only the values it got.
                     |argument_index| unsafe {
-                        view_cell(argument_cells[argument_index as usize % 3])
+                        view_cell(argument_cells[argument_index as usize % 4])
                     },
-                    #[inline(always)]
-                    |made_bytes| {
-                        has_text = true;
-                        use_part(ValueView::TextBytes(made_bytes), call_facts, other_cell)
+                    UsedText {
+                        call_facts,
+                        other_cell,
+                        is_used: &mut is_used,
                     },
                 );
                 let used_item = match given_item {
-                    Some(given_item) if has_text => Some(given_item),
+                    Some(given_item) if is_used => Some(given_item),
                     Some(given_item) => use_part(given_item.view_value(), call_facts, other_cell),
                     None => None,
                 };
@@ -338,6 +455,14 @@ create_used_entries! {
     extern "C" fn nphp_use_cut_any_case(CUT_ANY_CASE_FUNCTION);
     extern "C" fn nphp_use_cut_last(CUT_LAST_FUNCTION);
     extern "C" fn nphp_use_cut_at_any(CUT_AT_ANY_FUNCTION);
+    extern "C" fn nphp_use_trim_both(TRIM_BOTH_FUNCTION);
+    extern "C" fn nphp_use_trim_start(TRIM_START_FUNCTION);
+    extern "C" fn nphp_use_trim_end(TRIM_END_FUNCTION);
+    extern "C" fn nphp_use_trim_end_alias(TRIM_END_ALIAS_FUNCTION);
+    extern "C" fn nphp_use_replace_texts(REPLACE_TEXTS_FUNCTION);
+    extern "C" fn nphp_use_pad_text(PAD_TEXT_FUNCTION);
+    extern "C" fn nphp_use_lower_text(LOWER_TEXT_FUNCTION);
+    extern "C" fn nphp_use_upper_text(UPPER_TEXT_FUNCTION);
 }
 
 

@@ -51,9 +51,9 @@ use crate::native_layout::{
     ROOT_BUFFER_SIZE, RUNTIME_ADDRESS, SEEDED_STATE_FIELD, SETTINGS_BLOCK_FIELD,
     SHARED_PARAMETER_FLAG, SHARED_REST_FLAG, SHARED_RESULT_FLAG, SHOW_RULE_FIELD, SPARE_CELL_FIELD,
     STACK_MARGIN_SIZE, STATIC_COUNT, STORE_TAG, STRICT_CALL_FACT, STRICT_PLACE_FLAG,
-    STRICT_SCOPE_USE, TEXT_CALL_FIELD, TEXT_HEADER_SIZE, TEXT_LENGTH_OFFSET, TEXT_TAG,
-    TEXTS_RUNTIME_ADDRESS, TIME_PENDING_FIELD, TRACE_TABLE_FIELD, TRUE_TAG, TYPES_RUNTIME_ADDRESS,
-    UNSET_TAG,
+    STRICT_SCOPE_USE, TARGET_CELL_SHIFT, TEXT_CALL_FIELD, TEXT_HEADER_SIZE, TEXT_LENGTH_OFFSET,
+    TEXT_TAG, TEXTS_RUNTIME_ADDRESS, TIME_PENDING_FIELD, TRACE_TABLE_FIELD, TRUE_TAG,
+    TYPES_RUNTIME_ADDRESS, UNSET_TAG,
 };
 use crate::number_functions::BELOW_HALF_BITS;
 use crate::php_messages::{E_ALL, E_WARNING, SILENCE_MASK, ThrownClass};
@@ -74,6 +74,7 @@ use crate::script_program::{NameMap, ScriptConstant, ScriptProgram, describe_sha
 use crate::script_reader::is_php_function;
 use crate::seeded_source::{NEXT_INDEX_OFFSET, READY_WORD_COUNT, READY_WORDS_OFFSET};
 use crate::slot_types::{SlotFact, SlotKinds, SlotTypes};
+use crate::text_parts::gives_new_text;
 use crate::value_rules::CLOSURE_NUMBER_BASE;
 use crate::value_rules::float_power::PATH_FUSED;
 use crate::value_rules::{
@@ -261,16 +262,18 @@ use native_runtime_symbols::{
     NPHP_UNSET_BY_NAME_ADDRESS, NPHP_UPPER_FIRST_PART_ADDRESS, NPHP_UPPER_TEXT_PART_ADDRESS,
     NPHP_UPPER_WORDS_PART_ADDRESS, NPHP_USE_CUT_ANY_CASE_ADDRESS, NPHP_USE_CUT_AT_ANY_ADDRESS,
     NPHP_USE_CUT_FOUND_ADDRESS, NPHP_USE_CUT_LAST_ADDRESS, NPHP_USE_CUT_TEXT_ADDRESS,
-    NPHP_USE_POINTER_ADDRESS, NPHP_USE_SCOPE_ADDRESS, NPHP_VALUES_END_ARRAYS_RUNTIME,
-    NPHP_VALUES_END_EVAL_RUNTIME, NPHP_VALUES_END_NAMES_RUNTIME, NPHP_VALUES_END_NATIVE_RUNTIME,
-    NPHP_VALUES_END_NUMBERS_RUNTIME, NPHP_VALUES_END_TEXTS_RUNTIME, NPHP_VALUES_END_TYPES_RUNTIME,
-    NPHP_VIEW_TEXT_ADDRESS, NPHP_WALK_SHARED_ADDRESS, NPHP_WALK_TURNS_ADDRESS,
-    NPHP_WRAP_VALUE_ADDRESS, NPHP_WRAP_WORDS_PART_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS,
-    NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_CHANGED_COPY_ADDRESS,
-    NPHP_WRITE_CHANGED_NUMBER_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
-    NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_KEY_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS,
-    NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_SHARED_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS,
-    NPHP_WRITE_UNMATCHED_ADDRESS,
+    NPHP_USE_LOWER_TEXT_ADDRESS, NPHP_USE_PAD_TEXT_ADDRESS, NPHP_USE_POINTER_ADDRESS,
+    NPHP_USE_REPLACE_TEXTS_ADDRESS, NPHP_USE_SCOPE_ADDRESS, NPHP_USE_TRIM_BOTH_ADDRESS,
+    NPHP_USE_TRIM_END_ADDRESS, NPHP_USE_TRIM_END_ALIAS_ADDRESS, NPHP_USE_TRIM_START_ADDRESS,
+    NPHP_USE_UPPER_TEXT_ADDRESS, NPHP_VALUES_END_ARRAYS_RUNTIME, NPHP_VALUES_END_EVAL_RUNTIME,
+    NPHP_VALUES_END_NAMES_RUNTIME, NPHP_VALUES_END_NATIVE_RUNTIME, NPHP_VALUES_END_NUMBERS_RUNTIME,
+    NPHP_VALUES_END_TEXTS_RUNTIME, NPHP_VALUES_END_TYPES_RUNTIME, NPHP_VIEW_TEXT_ADDRESS,
+    NPHP_WALK_SHARED_ADDRESS, NPHP_WALK_TURNS_ADDRESS, NPHP_WRAP_VALUE_ADDRESS,
+    NPHP_WRAP_WORDS_PART_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS,
+    NPHP_WRITE_CHANGED_COPY_ADDRESS, NPHP_WRITE_CHANGED_NUMBER_ADDRESS,
+    NPHP_WRITE_FEW_ARGUMENTS_ADDRESS, NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_KEY_ADDRESS,
+    NPHP_WRITE_OFFSET_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_SHARED_ADDRESS,
+    NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
 };
 
 /// The bits of an infinite float shifted left by one, which loses its
@@ -1266,7 +1269,7 @@ fn find_text_compare(
     })
 }
 
-/// A call that cuts a string ([`is_cut_part`]) into a temporary slot that
+/// A call that cuts or changes a string ([`is_cut_part`]) into a temporary slot that
 /// only the cast or the comparison right after reads: the runtime uses the
 /// bytes where they are, with no string made of them.
 #[derive(Clone, Copy)]
@@ -1296,7 +1299,7 @@ fn find_used_part(
     let CodeInstruction::CallArray {
         target_slot: part_slot,
         function_place,
-        argument_count: argument_count @ 1..=3,
+        argument_count,
         call_bits,
         argument_items,
     } = *instruction_items.get(call_index)?
@@ -1304,7 +1307,7 @@ fn find_used_part(
         return None;
     };
     let function_number = FIRST_ARRAY_FUNCTION - i64::from(function_place);
-    if !is_cut_part(function_number) {
+    if !is_cut_part(function_number) || argument_count == 0 {
         return None;
     }
     let part_use = match *instruction_items.get(call_index + 1)? {
@@ -1313,6 +1316,8 @@ fn find_used_part(
             target_slot,
             source_operand,
         } if source_operand == ValueOperand::SlotValue(part_slot) => PartUse::CastInto(target_slot),
+        // The other side goes where a fourth value would.
+        _ if argument_count > 3 => return None,
         _ => {
             let part_compare = find_text_compare(
                 instruction_items,
@@ -1349,6 +1354,14 @@ fn find_use_entry(function_number: i64) -> u64 {
         CUT_ANY_CASE_FUNCTION => NPHP_USE_CUT_ANY_CASE_ADDRESS,
         CUT_LAST_FUNCTION => NPHP_USE_CUT_LAST_ADDRESS,
         CUT_AT_ANY_FUNCTION => NPHP_USE_CUT_AT_ANY_ADDRESS,
+        TRIM_BOTH_FUNCTION => NPHP_USE_TRIM_BOTH_ADDRESS,
+        TRIM_START_FUNCTION => NPHP_USE_TRIM_START_ADDRESS,
+        TRIM_END_FUNCTION => NPHP_USE_TRIM_END_ADDRESS,
+        TRIM_END_ALIAS_FUNCTION => NPHP_USE_TRIM_END_ALIAS_ADDRESS,
+        REPLACE_TEXTS_FUNCTION => NPHP_USE_REPLACE_TEXTS_ADDRESS,
+        PAD_TEXT_FUNCTION => NPHP_USE_PAD_TEXT_ADDRESS,
+        LOWER_TEXT_FUNCTION => NPHP_USE_LOWER_TEXT_ADDRESS,
+        UPPER_TEXT_FUNCTION => NPHP_USE_UPPER_TEXT_ADDRESS,
         _ => NPHP_USE_CUT_FOUND_ADDRESS,
     }
 }
@@ -9232,12 +9245,28 @@ impl NativeCompiler<'_> {
         if call_bits & STRICT_CALL_BIT != 0 {
             call_facts |= STRICT_CALL_FACT as i32;
         }
+        // The string it may write over.
+        let entry_address = find_text_entry(function_number);
+        let has_spare = gives_new_text(function_number)
+            && entry_address != NPHP_CALL_TEXT_ADDRESS
+            && !self.holds_no_text(target_slot)
+            && argument_items
+                .iter()
+                .all(|argument_operand| argument_operand.find_slot() != Some(target_slot));
+        if has_spare {
+            self.code_assembler
+                .emit_load_effective(RAX_REGISTER, find_cell_field(self.slot_base, target_slot));
+        }
         let assembler = &mut self.code_assembler;
         assembler.emit_bytes(&[0x49, 0xC7, 0xC0]); // mov r8, imm32
         assembler.emit_bytes(&(function_number as i32).to_le_bytes());
         assembler.emit_bytes(&[0x49, 0xC7, 0xC1]); // mov r9, imm32
         assembler.emit_bytes(&call_facts.to_le_bytes());
-        assembler.emit_call_address(find_text_entry(function_number));
+        if has_spare {
+            assembler.emit_bytes(&[0x48, 0xC1, 0xE0, TARGET_CELL_SHIFT as u8]); // shl rax, imm8
+            assembler.emit_bytes(&[0x49, 0x09, 0xC1]); // or r9, rax
+        }
+        assembler.emit_call_address(entry_address);
         self.emit_result_checks(block_index, line_number);
         if let Some((_, given_label)) = length_way {
             self.code_assembler.emit_jump(given_label);
