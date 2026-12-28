@@ -30,7 +30,9 @@ rest held 384 KiB of a program that includes files. `--keep-parts` leaves
 each function of the runtime in its part, only puts them in order again for
 the build it is given, and forgets none: without the ones that build had
 no more, the next one had them again. The first time it still finds some
-that are new, the second time next to none.
+that are new, the second time next to none; go on until it writes the list
+it found (in epic 21 the fifth time: before, one function of 15 KiB stood
+alone in one build, in the next another).
 
 runs scripts of comparison/ (the loops of the measured ones cut to a few
 turns) in both modes with a breakpoint at the start of every function,

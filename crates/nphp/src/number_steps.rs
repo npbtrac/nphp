@@ -15,9 +15,9 @@ use super::{
     SmallStep, StepDirection, StoredOperand, ValueOperand, add_list_turns, add_path_number,
     add_slot_numbers, add_to_slot, append_known_part, append_number, append_number_turns,
     call_number_cells, call_number_operands, cast_to_list, change_keyed_number, change_path_at,
-    change_path_quickly, compare_joined_parts, compare_joined_text, compare_present_cells,
-    compare_text_values, compute_all_integers, compute_floats, convert_slot_value,
-    copy_constant_into, count_slot_items, create_jump_mask, create_number_item,
+    change_path_quickly, compare_any_floats, compare_joined_parts, compare_joined_text,
+    compare_present_cells, compare_text_values, compute_all_integers, compute_floats,
+    convert_slot_value, copy_constant_into, count_slot_items, create_jump_mask, create_number_item,
     create_number_value, divide_into, find_copied_value, find_kind_bit, find_plain_key,
     find_slot_append, format_integer, give_written_item, is_jump_taken, is_whole_made_float,
     join_known_parts, join_number_into, read_character_into, read_character_of, read_digit_text,
@@ -28,12 +28,22 @@ use super::{
     walk_whole_run, write_held_text, write_joined_text, write_keyed_item, write_known_character,
     write_known_item, write_nearby_keyed, write_nearby_known,
 };
+#[cfg(not(nphp_runtime))]
+use super::{call_quick_target, compare_many_parts, find_array_number, release_call_operands};
+#[cfg(not(nphp_runtime))]
+use crate::array_functions::ArrayCall;
+#[cfg(not(nphp_runtime))]
+use crate::array_items::find_hash_seed;
 use crate::php_messages::NoticeList;
 use crate::random_source::measure_range;
 use crate::scope_names::ScopeNames;
-#[cfg(not(nphp_runtime))]
-use crate::script_bytecode::ClosureStep;
 use crate::script_bytecode::WholeCast;
+#[cfg(not(nphp_runtime))]
+use crate::script_bytecode::{ClosureStep, STRICT_CALL_BIT};
+#[cfg(not(nphp_runtime))]
+use crate::script_value::TinyText;
+#[cfg(not(nphp_runtime))]
+use crate::value_rules::PICK_KEYS_FUNCTION;
 use crate::value_rules::float_power::convert_whole;
 use crate::value_rules::{
     CastKind, IS_FINITE_FUNCTION, IS_INFINITE_FUNCTION, IS_NAN_FUNCTION, MERSENNE_RAND_FUNCTION,
@@ -214,6 +224,112 @@ enum NumberStep {
         call_place: NumberPlace,
         next_index: u32,
     },
+    /// A [`NumberStep::CallDirect`], then the [`NumberStep::JumpPresent`]
+    /// after it on what it gave (`<call> ?? <other>`): on at `next_index`
+    /// with a value, and at the jump with none.
+    #[cfg(not(nphp_runtime))]
+    CallThenJump {
+        number_routine: NumberRoutine,
+        call_place: NumberPlace,
+        next_index: u32,
+    },
+    /// The same, or a [`NumberStep::CallDirect`] alone, then the
+    /// [`NumberStep::CastThenAdd`] at `next_index` of what it gave. On at
+    /// the step after the call for a value that isn't counted here.
+    #[cfg(not(nphp_runtime))]
+    CallThenCount {
+        number_routine: NumberRoutine,
+        call_place: NumberPlace,
+        next_index: u32,
+    },
+    /// A [`NumberStep::CompareNumberInto`], then the
+    /// [`NumberStep::CastThenAdd`] after it of what it gave.
+    #[cfg(not(nphp_runtime))]
+    CompareNumberThenCount {
+        true_mask: u8,
+        target_slot: u16,
+        left_slot: u16,
+        right_number: i64,
+    },
+    /// A [`NumberStep::ModuloNumber`], then the
+    /// [`NumberStep::CompareNumberThenCount`] after it of what it gave.
+    #[cfg(not(nphp_runtime))]
+    ModuloThenCount {
+        target_slot: u16,
+        left_slot: u16,
+        divisor_number: u32,
+        divisor_magic: u64,
+    },
+    /// The same of a [`NumberStep::CompareInto`].
+    #[cfg(not(nphp_runtime))]
+    CompareThenCount {
+        true_mask: u8,
+        target_slot: u16,
+        left_slot: u16,
+        right_slot: u16,
+    },
+    /// Two [`NumberStep::AddNumber`], the second one's to what the first
+    /// one gave.
+    #[cfg(not(nphp_runtime))]
+    AddNumberTwice {
+        first_target: u16,
+        left_slot: u16,
+        second_target: u16,
+        first_number: i32,
+        second_number: i32,
+    },
+    /// The same after a [`NumberStep::MultiplyNumber`].
+    #[cfg(not(nphp_runtime))]
+    MultiplyThenAddNumber {
+        first_target: u16,
+        left_slot: u16,
+        second_target: u16,
+        first_number: i32,
+        second_number: i32,
+    },
+    /// `target = '<text>' . $number`, the text a short one, which is here
+    /// ([`TinyText::pack_text`]): with a whole number of up to four digits,
+    /// the string always has the smallest block there is.
+    #[cfg(not(nphp_runtime))]
+    JoinTextNumber {
+        target_slot: u16,
+        number_slot: u16,
+        packed_text: u64,
+    },
+    /// [`NumberStep::JoinTextNumber`] and the `===` or `!==` after it, for
+    /// which alone the string would be made: `target` is `is_identical`
+    /// when `$compared` is that string.
+    #[cfg(not(nphp_runtime))]
+    CompareTextNumber {
+        is_identical: bool,
+        target_slot: u16,
+        compared_slot: u16,
+        number_slot: u16,
+        packed_text: u64,
+    },
+    /// A string of more parts than a step holds ([`join_many_parts`]).
+    #[cfg(not(nphp_runtime))]
+    JoinManyParts,
+    /// A temporary value that is to be a part of a string: itself, when it
+    /// is a string or a whole number.
+    #[cfg(not(nphp_runtime))]
+    CheckPart {
+        part_slot: u16,
+    },
+    /// `target = '<text>'[$key]`.
+    #[cfg(not(nphp_runtime))]
+    ReadConstantByte {
+        target_slot: u16,
+        key_slot: u16,
+        constant_index: u32,
+    },
+    /// `target = (int) $source; $sum += target;`
+    #[cfg(not(nphp_runtime))]
+    CastThenAdd {
+        target_slot: u16,
+        source_slot: u16,
+        sum_slot: u16,
+    },
     /// Two [`NumberStep::MultiplyNumber`] by small numbers, and on after
     /// them.
     MultiplyTwice {
@@ -253,6 +369,23 @@ enum NumberStep {
         is_moved: bool,
         place_index: u16,
         source_slot: u16,
+    },
+    /// `$kept = [<key> => <value>, …]`, a small table with keys that are
+    /// worked out: its steps from the first to the one that moves it, in
+    /// one ([`refill_slot_table`]). The [`NumberStep::AddPlace`]s that
+    /// follow are its `add_count` elements.
+    #[cfg(not(nphp_runtime))]
+    RefillTable {
+        kept_slot: u16,
+        add_count: u16,
+    },
+    /// An element of [`NumberStep::RefillTable`]; run alone, it is a
+    /// [`NumberStep::RunItem`].
+    #[cfg(not(nphp_runtime))]
+    AddPlace {
+        is_moved: bool,
+        key_operand: PackedOperand,
+        source_operand: PackedOperand,
     },
     /// [`RunInstruction::WalkNext`]: the next turn of a `foreach` over the
     /// array in `list_slot`, which has the place to look at next in the
@@ -1624,6 +1757,44 @@ fn find_direct_call(
                     next_index: next_index.wrapping_add(u32::from(argument_count) + 1),
                 });
             }
+            #[cfg(not(nphp_runtime))]
+            RunInstruction::CallArray {
+                target_slot,
+                function_place,
+                argument_count,
+                call_bits,
+                argument_items,
+            } => {
+                let mut operand_items = [PackedOperand::default(); MOST_OPERANDS];
+                for argument_index in 0..usize::from(argument_count) {
+                    let argument_operand = argument_items.get(argument_index)?.find_operand()?;
+                    let packed_operand = PackedOperand::pack_operand(argument_operand)?;
+                    // A number needs no letting go of.
+                    let is_moved = call_bits >> argument_index & 1 != 0
+                        && packed_operand.find_slot().is_some_and(|moved_slot| {
+                            !holds_number(&step_items[..step_index], moved_slot)
+                        });
+                    *operand_items.get_mut(argument_index)? = if is_moved {
+                        packed_operand.mark_moved()
+                    } else {
+                        packed_operand
+                    };
+                }
+                let target_slot = find_slots([target_slot])?[0];
+                let number_routine = NumberRoutine::find_array_call(
+                    find_array_number(function_place),
+                    argument_count.into(),
+                    (target_slot, &operand_items),
+                )?;
+                return Some(NumberStep::CallDirect {
+                    number_routine,
+                    call_place: NumberPlace {
+                        target_slot,
+                        operand_items,
+                    },
+                    next_index,
+                });
+            }
             _ => (0..=MOST_COPIES).find_map(|copy_distance| {
                 match *step_items.get(step_index + copy_distance)? {
                     RunInstruction::CallNumberSlots {
@@ -1663,6 +1834,146 @@ fn find_direct_call(
         },
         next_index: next_index.wrapping_add(copied_count + 1),
     })
+}
+
+/// Whether one of the last few steps gives a slot a number, and none after
+/// it writes the slot.
+#[cfg(not(nphp_runtime))]
+fn holds_number(earlier_steps: &[RunInstruction], number_slot: u16) -> bool {
+    let number_slot = u32::from(number_slot);
+    earlier_steps
+        .iter()
+        .rev()
+        .take(MOST_OPERANDS)
+        .map_while(|run_instruction| match *run_instruction {
+            RunInstruction::AddConstant { target_slot, .. }
+            | RunInstruction::ArithmeticConstant { target_slot, .. }
+            | RunInstruction::ModuloNumber { target_slot, .. } => Some(target_slot),
+            _ => None,
+        })
+        .any(|target_slot| target_slot == number_slot)
+}
+
+/// The [`NumberStep::RefillTable`] of the steps from `first_index` that add
+/// the elements of an array with keys, in `made_slot`, up to the step that
+/// moves it to a variable. `None` for any other steps.
+#[cfg(not(nphp_runtime))]
+fn find_table_refill(
+    step_items: &[RunInstruction],
+    first_index: usize,
+    made_slot: u32,
+) -> Option<NumberStep> {
+    let mut move_index = first_index;
+    loop {
+        match *step_items.get(move_index)? {
+            RunInstruction::ItemStep(
+                add_step @ CodeInstruction::AddElement { target_slot, .. },
+            ) if target_slot == made_slot => {
+                pack_added_place(add_step)?;
+            }
+            RunInstruction::ItemStep(CodeInstruction::MoveValue {
+                target_slot,
+                source_slot,
+            }) if source_slot == made_slot && target_slot != made_slot => {
+                return Some(NumberStep::RefillTable {
+                    kept_slot: find_slots([target_slot])?[0],
+                    add_count: u16::try_from(move_index - first_index)
+                        .ok()
+                        .filter(|add_count| (1..=MOST_ADDED_PLACES).contains(add_count))?,
+                });
+            }
+            _ => return None,
+        }
+        move_index += 1;
+    }
+}
+
+/// The most elements of a [`NumberStep::RefillTable`]: those of the
+/// smallest table.
+#[cfg(not(nphp_runtime))]
+const MOST_ADDED_PLACES: u16 = 4;
+
+/// The [`NumberStep::AddPlace`] of a step that adds an element with a key.
+#[cfg(not(nphp_runtime))]
+fn pack_added_place(add_step: CodeInstruction) -> Option<NumberStep> {
+    let CodeInstruction::AddElement {
+        source_operand,
+        key_operand: Some(key_operand),
+        is_moved,
+        ..
+    } = add_step
+    else {
+        return None;
+    };
+    Some(NumberStep::AddPlace {
+        is_moved,
+        key_operand: PackedOperand::pack_operand(key_operand)?,
+        source_operand: PackedOperand::pack_operand(source_operand)?,
+    })
+}
+
+/// [`NumberStep::RefillTable`]: writes the elements of the `add_steps` over
+/// those of the small table `kept_slot` holds, when nothing else uses it,
+/// so that no array is made and none freed. `false`, with nothing done, for
+/// any other case.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn refill_slot_table(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    kept_slot: u16,
+    add_steps: &[NumberStep],
+) -> bool {
+    // Out of its slot while the others are read: one that is this very
+    // variable has no value then, and nothing is done.
+    let Some(kept_cell) = slot_cells.get_mut(usize::from(kept_slot)) else {
+        return false;
+    };
+    if !matches!(kept_cell, ScriptValue::ArrayItems(_)) {
+        return false;
+    }
+    let ScriptValue::ArrayItems(mut kept_array) = kept_cell.take_value() else {
+        unreachable!("an array, as above");
+    };
+    let hash_seed = find_hash_seed();
+    let mut has_moved = false;
+    let is_refilled = kept_array.refill_table(add_steps.len(), |element_index| {
+        let NumberStep::AddPlace {
+            is_moved,
+            key_operand,
+            source_operand,
+        } = add_steps[element_index]
+        else {
+            return None;
+        };
+        has_moved |= is_moved;
+        Some((
+            key_operand.find_table_key(slot_cells, constant_values, hash_seed)?,
+            source_operand.split_plain(slot_cells, constant_values)?,
+        ))
+    });
+    // The slot holds no value: nothing of it to let go of.
+    core::mem::forget(core::mem::replace(
+        &mut slot_cells[usize::from(kept_slot)],
+        ScriptValue::ArrayItems(kept_array),
+    ));
+    if is_refilled && has_moved {
+        for add_step in add_steps {
+            // A whole number stays, as where one element is added.
+            if let NumberStep::AddPlace {
+                is_moved: true,
+                source_operand,
+                ..
+            } = *add_step
+                && let Some(moved_slot) = source_operand.find_slot()
+                && let Some(moved_cell) = slot_cells.get_mut(usize::from(moved_slot))
+                && !matches!(moved_cell, ScriptValue::IntegerNumber(_))
+            {
+                moved_cell.put_unset();
+            }
+        }
+    }
+    is_refilled
 }
 
 /// The most places [`NumberStep::RefillArray`] has a bit for.
@@ -1804,7 +2115,7 @@ fn refill_slot_array(
                     {
                         core::mem::swap(filled_item, source_cell);
                     } else {
-                        *filled_item = source_cell.take_value();
+                        filled_item.write_over(source_cell.take_value());
                     }
                 } else {
                     write_value_over(filled_item, source_cell);
@@ -1993,6 +2304,10 @@ fn is_aside_step(run_instruction: &RunInstruction) -> bool {
     if let RunInstruction::ChooseText { .. } = run_instruction {
         return true;
     }
+    #[cfg(not(nphp_runtime))]
+    if let RunInstruction::CallArray { function_place, .. } = *run_instruction {
+        return find_array_number(function_place) != PICK_KEYS_FUNCTION;
+    }
     matches!(
         run_instruction,
         RunInstruction::CopyConstant { .. }
@@ -2065,6 +2380,20 @@ fn find_number_step(
                     container_slot,
                     stored_operand,
                 });
+            }
+            #[cfg(not(nphp_runtime))]
+            if let Some(&RunInstruction::ItemStep(item_step)) = step_items.get(step_index) {
+                let table_step = match item_step {
+                    CodeInstruction::StartArray {
+                        target_slot,
+                        has_keys: true,
+                        ..
+                    } => find_table_refill(step_items, step_index + 1, target_slot),
+                    _ => pack_added_place(item_step),
+                };
+                if table_step.is_some() {
+                    return table_step;
+                }
             }
             if let Some(RunInstruction::ItemStep(CodeInstruction::SetPlace {
                 source_operand: ValueOperand::SlotValue(source_slot),
@@ -2149,6 +2478,22 @@ fn find_number_step(
                     cast_kind: CastKind::IntegerNumber,
                     target_slot,
                     source_slot,
+                });
+            }
+            #[cfg(not(nphp_runtime))]
+            if let Some(RunInstruction::ItemStep(CodeInstruction::ReadOffset {
+                target_slot,
+                container_operand: ValueOperand::ConstantItem(constant_index),
+                key_operand: ValueOperand::SlotValue(key_slot),
+                read_kind: OffsetReadKind::PlainRead,
+                ..
+            })) = step_items.get(step_index)
+                && let Some([target_slot, key_slot]) = find_slots([*target_slot, *key_slot])
+            {
+                return Some(NumberStep::ReadConstantByte {
+                    target_slot,
+                    key_slot,
+                    constant_index: *constant_index,
                 });
             }
             match step_items.get(step_index) {
@@ -3355,6 +3700,10 @@ fn choose_loop(
         replace_shared_steps(number_step);
     }
     let joined_steps = join_number_steps(number_steps.clone(), constant_values);
+    // The piece for `eval` has the wide one alone, which holds less.
+    if cfg!(nphp_runtime) {
+        return (StepLoop::WideLoop, joined_steps);
+    }
     let joined_count = joined_steps
         .iter()
         .zip(&number_steps)
@@ -3368,6 +3717,8 @@ fn choose_loop(
                 is_wide_step(number_step) && !is_either_step(run_instruction)
             });
     if is_wide || has_counted_truths(&number_steps) {
+        #[cfg(not(nphp_runtime))]
+        let joined_steps = shorten_joins(joined_steps, step_items, constant_values);
         return (StepLoop::WideLoop, joined_steps);
     }
     for number_step in &mut number_steps {
@@ -3376,6 +3727,97 @@ fn choose_loop(
         }
     }
     (StepLoop::FewSteps, number_steps)
+}
+
+/// The steps of the wide loop that join strings, those there is a shorter
+/// way for made it. Every index stays what it was, and so does the step
+/// after one that does the work of two.
+#[cfg(not(nphp_runtime))]
+fn shorten_joins(
+    mut number_steps: Box<[NumberStep]>,
+    step_items: &[RunInstruction],
+    constant_values: &[ScriptValue],
+) -> Box<[NumberStep]> {
+    // A text written in the script, then a variable.
+    let find_text_number = |part_items: &[PartOperand]| {
+        let &[text_part, number_part] = part_items else {
+            return None;
+        };
+        if text_part.find_slot().is_some() {
+            return None;
+        }
+        let Some(ScriptValue::TextString(step_text)) =
+            constant_values.get(text_part.find_constant_index())
+        else {
+            return None;
+        };
+        let packed_text = TinyText::pack_text(step_text.find_bytes())?;
+        let [number_slot] = find_slots([number_part.find_slot()?])?;
+        Some((packed_text, number_slot))
+    };
+    for step_index in 0..number_steps.len() {
+        let next_step = number_steps.get(step_index + 1);
+        let shorter_step = match number_steps[step_index] {
+            NumberStep::JoinParts {
+                part_count: 2,
+                step_count: 1,
+                target_slot,
+                ref part_items,
+            } => find_text_number(&part_items[..2]).map(|(packed_text, number_slot)| {
+                NumberStep::JoinTextNumber {
+                    target_slot,
+                    number_slot,
+                    packed_text,
+                }
+            }),
+            NumberStep::JoinComparedParts {
+                part_count: 2,
+                target_slot: joined_slot,
+                ref part_items,
+            } => match (find_text_number(&part_items[..2]), next_step) {
+                (
+                    Some((packed_text, number_slot)),
+                    Some(&NumberStep::CompareInto {
+                        true_mask,
+                        target_slot,
+                        left_slot,
+                        right_slot,
+                    }),
+                ) => Some(NumberStep::CompareTextNumber {
+                    is_identical: true_mask & 0b010 != 0,
+                    target_slot,
+                    compared_slot: if left_slot == joined_slot {
+                        right_slot
+                    } else {
+                        left_slot
+                    },
+                    number_slot,
+                    packed_text,
+                }),
+                _ => None,
+            },
+            NumberStep::RunAside
+                if matches!(
+                    step_items.get(step_index),
+                    Some(RunInstruction::JoinParts { .. })
+                ) =>
+            {
+                Some(NumberStep::JoinManyParts)
+            }
+            NumberStep::CastSlot {
+                cast_kind: CastKind::JoinedPart,
+                target_slot,
+                source_slot,
+            } if target_slot == source_slot => Some(NumberStep::CheckPart {
+                part_slot: source_slot,
+            }),
+            _ => None,
+        };
+        if let Some(shorter_step) = shorter_step {
+            number_steps[step_index] = shorter_step;
+        }
+    }
+    number_steps
 }
 
 /// Whether a step calculates with what the comparison just before it gave:
@@ -3513,7 +3955,10 @@ fn is_wide_step(number_step: &NumberStep) -> bool {
     | NumberStep::TurnPlainWalk { .. }
     | NumberStep::ChangeShared { .. }
     | NumberStep::ReadShared { .. }
-    | NumberStep::WriteShared { .. } = number_step
+    | NumberStep::WriteShared { .. }
+    | NumberStep::RefillTable { .. }
+    | NumberStep::AddPlace { .. }
+    | NumberStep::ReadConstantByte { .. } = number_step
     {
         return true;
     }
@@ -3935,6 +4380,7 @@ fn skip_jumps(number_steps: &mut [NumberStep], step_index: usize, constant_value
     match &mut joined_step {
         NumberStep::CopyNumber { next_index, .. }
         | NumberStep::CopySlot { next_index, .. }
+        | NumberStep::CallDirect { next_index, .. }
         | NumberStep::StartWalk { next_index, .. } => {
             *next_index = follow_jumps(*next_index, false);
         }
@@ -4350,6 +4796,41 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
             right_number,
         })
     };
+    // `target = (int) $source; $sum += target;` at an index: the target and
+    // the sum.
+    #[cfg(not(nphp_runtime))]
+    let find_count = |cast_index: usize, counted_slot: u16| match *number_steps.get(cast_index)? {
+        NumberStep::CastToWhole {
+            target_slot,
+            source_slot,
+        } if source_slot == counted_slot && target_slot != counted_slot => {
+            find_addition(cast_index + 1, target_slot)
+                .filter(|(sum_slot, left_slot)| {
+                    sum_slot == left_slot && ![target_slot, counted_slot].contains(sum_slot)
+                })
+                .map(|(sum_slot, _)| (target_slot, sum_slot))
+        }
+        _ => None,
+    };
+    // A small number added next to what the step gives, when no other step
+    // is better joined with the addition: its target, and both numbers.
+    #[cfg(not(nphp_runtime))]
+    let find_added_number = |first_target: u16, first_number: i64| match number_steps
+        .get(next_index)?
+    {
+        &NumberStep::AddNumber {
+            target_slot,
+            left_slot,
+            right_number,
+        } if left_slot == first_target && find_addition(next_index + 1, target_slot).is_none() => {
+            Some((
+                target_slot,
+                i32::try_from(first_number).ok()?,
+                i32::try_from(right_number).ok()?,
+            ))
+        }
+        _ => None,
+    };
     // Where a jump further on goes.
     let find_jump = |jump_index: usize| match *number_steps.get(jump_index)? {
         NumberStep::GoTo { next_index } if next_index as usize > jump_index => Some(next_index),
@@ -4443,12 +4924,94 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
         }
     };
     Some(match number_steps[step_index] {
+        #[cfg(not(nphp_runtime))]
+        NumberStep::CompareInto {
+            true_mask,
+            target_slot,
+            left_slot,
+            right_slot,
+        } => {
+            find_count(next_index, target_slot)?;
+            NumberStep::CompareThenCount {
+                true_mask,
+                target_slot,
+                left_slot,
+                right_slot,
+            }
+        }
+        #[cfg(not(nphp_runtime))]
+        NumberStep::ModuloNumber {
+            target_slot,
+            left_slot,
+            divisor_number,
+            divisor_magic,
+        } if let Some(&NumberStep::CompareNumberInto {
+            target_slot: truth_slot,
+            left_slot: compared_slot,
+            ..
+        }) = number_steps.get(next_index)
+            && compared_slot == target_slot
+            && find_count(next_index + 1, truth_slot).is_some() =>
+        {
+            NumberStep::ModuloThenCount {
+                target_slot,
+                left_slot,
+                divisor_number,
+                divisor_magic,
+            }
+        }
+        #[cfg(not(nphp_runtime))]
+        NumberStep::CastToWhole { source_slot, .. } => {
+            let (target_slot, sum_slot) = find_count(step_index, source_slot)?;
+            NumberStep::CastThenAdd {
+                target_slot,
+                source_slot,
+                sum_slot,
+            }
+        }
         NumberStep::CallDirect {
             number_routine,
             call_place,
             next_index: after_index,
         } => {
             let target_slot = call_place.target_slot;
+            #[cfg(not(nphp_runtime))]
+            match number_steps.get(next_index) {
+                Some(NumberStep::CastToWhole { .. } | NumberStep::GoTo { .. })
+                    if find_count(after_index as usize, target_slot).is_some() =>
+                {
+                    return Some(NumberStep::CallThenCount {
+                        number_routine,
+                        call_place,
+                        next_index: after_index,
+                    });
+                }
+                Some(&NumberStep::JumpPresent {
+                    checked_slot,
+                    present_index,
+                    ..
+                }) if after_index as usize == next_index
+                    && checked_slot == target_slot
+                    && present_index > after_index =>
+                {
+                    return Some(
+                        if find_count(present_index as usize, target_slot).is_some() {
+                            NumberStep::CallThenCount {
+                                number_routine,
+                                call_place,
+                                next_index: present_index,
+                            }
+                        } else {
+                            NumberStep::CallThenJump {
+                                number_routine,
+                                call_place,
+                                next_index: present_index,
+                            }
+                        },
+                    );
+                }
+                _ => {}
+            }
             if let Some((sum_slot, left_slot)) = find_addition(after_index as usize, target_slot) {
                 (sum_slot == left_slot).then_some(())?;
                 NumberStep::CallThenAdd {
@@ -4951,6 +5514,18 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
                     right_number,
                 }
             } else {
+                #[cfg(not(nphp_runtime))]
+                if let Some((second_target, first_number, second_number)) =
+                    find_added_number(target_slot, right_number)
+                {
+                    return Some(NumberStep::AddNumberTwice {
+                        first_target: target_slot,
+                        left_slot,
+                        second_target,
+                        first_number,
+                        second_number,
+                    });
+                }
                 (target_slot == left_slot).then_some(())?;
                 find_step_jump(next_index, target_slot, right_number)?
             }
@@ -4966,6 +5541,18 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
                 right_number,
             ) {
                 return Some(checked_step);
+            }
+            #[cfg(not(nphp_runtime))]
+            if let Some((second_target, first_number, second_number)) =
+                find_added_number(target_slot, right_number)
+            {
+                return Some(NumberStep::MultiplyThenAddNumber {
+                    first_target: target_slot,
+                    left_slot,
+                    second_target,
+                    first_number,
+                    second_number,
+                });
             }
             if let Some(&NumberStep::MultiplyNumber {
                 target_slot: second_target,
@@ -5019,6 +5606,15 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
             left_slot,
             right_number,
         } => {
+            #[cfg(not(nphp_runtime))]
+            if find_count(next_index, target_slot).is_some() {
+                return Some(NumberStep::CompareNumberThenCount {
+                    true_mask,
+                    target_slot,
+                    left_slot,
+                    right_number,
+                });
+            }
             if let Some((second_target, second_left)) = find_addition(next_index, target_slot) {
                 NumberStep::CompareThenAdd {
                     true_mask,
@@ -5803,6 +6399,10 @@ fn starts_with_numbers(
             | NumberStep::AddTwiceTo { .. }
             | NumberStep::CopyTwoSlots { .. } => step_index + 2,
             NumberStep::AddChain { slot_count, .. } => step_index + slot_count as usize - 1,
+            #[cfg(not(nphp_runtime))]
+            NumberStep::ReadConstantByte { .. } => step_index + 1,
+            #[cfg(not(nphp_runtime))]
+            NumberStep::RefillTable { add_count, .. } => step_index + usize::from(add_count) + 2,
             NumberStep::RunItem
             | NumberStep::AppendSlot { .. }
             | NumberStep::ReadPathItem { .. }
@@ -5844,6 +6444,24 @@ fn starts_with_numbers(
     number_count >= LEAST_STEPS_TO_LEAVE
 }
 
+/// The float at a place of a list in a slot; `None` for anything else.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn read_list_float(
+    slot_cells: &[ScriptValue],
+    container_slot: u16,
+    place_index: usize,
+) -> Option<f64> {
+    let Some(ScriptValue::ArrayItems(array_value)) = slot_cells.get(usize::from(container_slot))
+    else {
+        return None;
+    };
+    match array_value.find_view().read_list_items()?.get(place_index) {
+        Some(&ScriptValue::FloatNumber(found_float)) => Some(found_float),
+        _ => None,
+    }
+}
+
 /// Gives a slot another kind of value than it has. Slots that hold now a
 /// whole number, now a float do so at once; only a string or an array, to
 /// be let go of, is for a function out of the loop.
@@ -5852,9 +6470,8 @@ pub(super) fn replace_value(slot_cell: &mut ScriptValue, new_value: ScriptValue)
     if let ScriptValue::TextString(_) | ScriptValue::ArrayItems(_) = slot_cell {
         release_text(slot_cell);
     }
-    // Neither is there now, so nothing is left to let go of: said this
-    // way, the new value is written with no look at the old one's kind.
-    core::mem::forget(core::mem::replace(slot_cell, new_value));
+    // Neither is there now, so nothing is left to let go of.
+    slot_cell.write_unheld(new_value);
 }
 
 /// The key a step of a path is.
@@ -6151,6 +6768,34 @@ fn run_aside_step(
             )?;
             return (after_index as usize).checked_sub(aside_source.first_index);
         }
+        // One with no routine of its own.
+        #[cfg(not(nphp_runtime))]
+        RunInstruction::CallArray {
+            target_slot,
+            function_place,
+            argument_count,
+            call_bits,
+            ref argument_items,
+        } => {
+            let argument_items = &argument_items[..usize::from(argument_count)];
+            let array_call = ArrayCall {
+                function_number: find_array_number(function_place),
+                argument_count: argument_count.into(),
+                is_strict: call_bits & STRICT_CALL_BIT != 0,
+            };
+            // Never read: `array_rand` is no step of this loop.
+            let mut unused_source = RandomSource::create_from_seed(0);
+            let given_value = call_quick_target(
+                array_call,
+                (&mut *slot_cells, target_slot),
+                constant_values,
+                argument_items,
+                &mut unused_source,
+            )?;
+            release_call_operands(slot_cells, argument_items, call_bits);
+            slot_cells[target_slot as usize].write_over(given_value);
+            return Some(step_index + 1);
+        }
         // Off when the loop's steps were made ([`find_switch_step`]).
         RunInstruction::GeneralStep(CodeInstruction::JumpUnlessDeclared {
             function_index,
@@ -6387,7 +7032,9 @@ fn run_aside_step(
             );
             if is_missing {
                 let copied_value = super::view_set_value(slot_cells.get(source_slot as usize)?)?;
-                *slot_cells.get_mut(target_slot as usize)? = copied_value;
+                slot_cells
+                    .get_mut(target_slot as usize)?
+                    .write_over(copied_value);
             }
             (is_missing, missing_index as usize, present_index as usize)
         }
@@ -6672,7 +7319,9 @@ fn compare_aside(
                     slot_cells.get(left_slot as usize)?,
                     slot_cells.get(right_slot as usize)?,
                 )?;
-                *slot_cells.get_mut(target_slot as usize)? = ScriptValue::BooleanValue(is_true);
+                slot_cells
+                    .get_mut(target_slot as usize)?
+                    .put_boolean(is_true);
                 return Some(step_index + 1);
             }
             _ => return run_aside_step(slot_cells, aside_source, step_index),
@@ -6820,6 +7469,189 @@ fn check_other_value(slot_cells: &mut [ScriptValue], number_step: &NumberStep) -
         is_loose,
     )
     .then_some(())
+}
+
+/// The short string `<text> . $number` of a [`NumberStep::JoinTextNumber`]
+/// or a [`NumberStep::CompareTextNumber`]; `None` for any other value than
+/// a whole number of up to four digits.
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn pack_text_number(
+    slot_cells: &[ScriptValue],
+    packed_text: u64,
+    number_slot: u16,
+) -> Option<TinyText> {
+    match slot_cells.get(usize::from(number_slot))? {
+        &ScriptValue::IntegerNumber(whole_number @ 0..=9999) => {
+            Some(TinyText::join_number(packed_text, whole_number as u32))
+        }
+        _ => None,
+    }
+}
+
+/// [`NumberStep::JoinTextNumber`]: `false`, with nothing done, for a value
+/// it isn't for and a target that has no such string of its own.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn join_text_number(
+    slot_cells: &mut [ScriptValue],
+    [target_slot, number_slot]: [u16; 2],
+    packed_text: u64,
+) -> bool {
+    let Some(tiny_text) = pack_text_number(slot_cells, packed_text, number_slot) else {
+        return false;
+    };
+    match slot_cells.get_mut(usize::from(target_slot)) {
+        Some(ScriptValue::TextString(target_text)) => target_text.replace_tiny(tiny_text),
+        _ => false,
+    }
+}
+
+/// The target and the two parts of the string a
+/// [`NumberStep::JoinTextNumber`] or a [`NumberStep::CompareTextNumber`]
+/// is for, as the step it stands for has them.
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn find_text_parts(
+    aside_source: &AsideSource<'_>,
+    step_index: usize,
+) -> Option<(u32, [PartOperand; 2])> {
+    let own_index = step_index + aside_source.first_index;
+    Some(match aside_source.step_items.get(own_index)? {
+        &RunInstruction::JoinTextSlot {
+            target_slot,
+            constant_index,
+            right_slot,
+        } => (
+            target_slot,
+            [
+                PartOperand::create_part(ValueOperand::ConstantItem(constant_index))?,
+                PartOperand::create_part(ValueOperand::SlotValue(right_slot))?,
+            ],
+        ),
+        &RunInstruction::JoinTwoParts {
+            target_slot,
+            left_part,
+            right_part,
+        } => (target_slot, [left_part, right_part]),
+        RunInstruction::JoinParts {
+            target_slot,
+            part_items,
+            ..
+        } => (*target_slot, [*part_items.first()?, *part_items.get(1)?]),
+        _ => return None,
+    })
+}
+
+/// [`NumberStep::JoinTextNumber`] of any other value, or for a target that
+/// has no such string yet: `false`, with nothing done, for what the
+/// interpreter's loop has to do.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn join_text_value(
+    slot_cells: &mut [ScriptValue],
+    aside_source: &AsideSource<'_>,
+    step_index: usize,
+) -> bool {
+    find_text_parts(aside_source, step_index).is_some_and(|(target_slot, part_items)| {
+        join_known_parts(
+            slot_cells,
+            aside_source.constant_values,
+            target_slot,
+            &part_items,
+        )
+    })
+}
+
+/// [`compare_text_number`] for any other value.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn compare_text_value(
+    slot_cells: &[ScriptValue],
+    aside_source: &AsideSource<'_>,
+    (step_index, compared_slot): (usize, u16),
+) -> Option<bool> {
+    let (_, part_items) = find_text_parts(aside_source, step_index)?;
+    compare_joined_parts(
+        slot_cells,
+        aside_source.constant_values,
+        &part_items,
+        compared_slot,
+    )
+}
+
+/// Whether `$compared` is the string of a
+/// [`NumberStep::CompareTextNumber`]; `None` for values it isn't for.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn compare_text_number(
+    slot_cells: &[ScriptValue],
+    [compared_slot, number_slot]: [u16; 2],
+    packed_text: u64,
+) -> Option<bool> {
+    let tiny_text = pack_text_number(slot_cells, packed_text, number_slot)?;
+    match slot_cells.get(usize::from(compared_slot))? {
+        ScriptValue::TextString(compared_text) => Some(tiny_text.is_text(compared_text)),
+        _ => None,
+    }
+}
+
+/// [`NumberStep::JoinManyParts`]: the step to go on at. A string that is
+/// only compared with another is not made: past the comparison too then.
+/// `None`, with nothing done, for what the interpreter's loop has to do.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn join_many_parts(
+    slot_cells: &mut [ScriptValue],
+    aside_source: &AsideSource<'_>,
+    step_index: usize,
+) -> Option<usize> {
+    let own_index = step_index + aside_source.first_index;
+    let RunInstruction::JoinParts {
+        target_slot,
+        part_items,
+        part_count,
+        ..
+    } = aside_source.step_items.get(own_index)?
+    else {
+        return None;
+    };
+    let part_items = part_items.get(..usize::from(*part_count))?;
+    if let Some(&RunInstruction::CompareSlotsInto {
+        is_side_joined: true,
+        comparison_operator,
+        target_slot: compared_target,
+        left_slot,
+        right_slot,
+        ..
+    }) = aside_source.step_items.get(own_index + 1)
+    {
+        let compared_slot = if left_slot == *target_slot {
+            right_slot
+        } else {
+            left_slot
+        };
+        if let ScriptValue::TextString(compared_text) = slot_cells.get(compared_slot as usize)?
+            && let Some(is_same) = compare_many_parts(
+                slot_cells,
+                aside_source.constant_values,
+                part_items,
+                compared_text,
+            )
+        {
+            slot_cells
+                .get_mut(compared_target as usize)?
+                .put_boolean(is_same == (comparison_operator == ComparisonOperator::IsIdentical));
+            return Some(step_index + 2);
+        }
+    }
+    join_known_parts(
+        slot_cells,
+        aside_source.constant_values,
+        *target_slot,
+        part_items,
+    )
+    .then_some(step_index + 1)
 }
 
 /// [`NumberStep::JoinParts`], as [`join_known_parts`] does it.
@@ -7021,7 +7853,9 @@ fn copy_other_value(
         ScriptValue::NoValue => return None,
         source_value => source_value.clone(),
     };
-    *slot_cells.get_mut(usize::from(target_slot))? = copied_value;
+    slot_cells
+        .get_mut(usize::from(target_slot))?
+        .write_over(copied_value);
     Some(())
 }
 
@@ -7091,7 +7925,9 @@ fn cast_slot_value(
             }
         }
     };
-    *slot_cells.get_mut(usize::from(target_slot))? = cast_result;
+    slot_cells
+        .get_mut(usize::from(target_slot))?
+        .write_over(cast_result);
     Some(())
 }
 
@@ -7133,6 +7969,24 @@ fn compare_any_cells(
             0,
             0,
         )),
+        (ScriptValue::IntegerNumber(left_integer), ScriptValue::FloatNumber(right_float)) => {
+            let left_float = convert_whole(*left_integer);
+            Some(compare_any_floats(
+                comparison_operator,
+                left_float,
+                *right_float,
+                false,
+            ))
+        }
+        (ScriptValue::FloatNumber(left_float), ScriptValue::IntegerNumber(right_integer)) => {
+            let right_float = convert_whole(*right_integer);
+            Some(compare_any_floats(
+                comparison_operator,
+                *left_float,
+                right_float,
+                false,
+            ))
+        }
         _ => compare_present_cells(comparison_operator, left_cell, right_cell),
     }
 }
@@ -7149,7 +8003,17 @@ fn jump_any_equal(
     } else {
         ComparisonOperator::IsEqual
     };
-    if compare_any_cells(comparison_operator, left_cell, right_cell)? {
+    let is_equal = match (left_cell, right_cell) {
+        // A whole number and a string of digits (`5 == '5'`).
+        (ScriptValue::IntegerNumber(whole_value), ScriptValue::TextString(digit_text))
+        | (ScriptValue::TextString(digit_text), ScriptValue::IntegerNumber(whole_value))
+            if let Some(text_value) = read_digit_text(digit_text.find_bytes()) =>
+        {
+            !is_identical && *whole_value == text_value
+        }
+        _ => compare_any_cells(comparison_operator, left_cell, right_cell)?,
+    };
+    if is_equal {
         return Some(equal_index as usize);
     }
     core::hint::cold_path();
@@ -7207,6 +8071,11 @@ fn jump_equal_step(
             is_left == is_right
         }
         (ScriptValue::NullValue, ScriptValue::NullValue) => true,
+        // Equal as floats, and of two types.
+        (&ScriptValue::FloatNumber(float_value), &ScriptValue::IntegerNumber(whole_value))
+        | (&ScriptValue::IntegerNumber(whole_value), &ScriptValue::FloatNumber(float_value)) => {
+            !is_identical && float_value == convert_whole(whole_value)
+        }
         _ => {
             return jump_any_equal(
                 is_identical,
@@ -7313,6 +8182,57 @@ pub(super) fn run_number_steps<'run>(
     step_items.get(left_index as usize..).unwrap_or_default()
 }
 
+/// The variables and temporary values of the function that runs, for the
+/// loop of numbers alone: [`LoopSlots::get`] and [`LoopSlots::get_mut`]
+/// don't ask whether a slot is one of the function's, which took one
+/// instruction in fifteen. A step has its slots from the bytecode compiler,
+/// which gives a function's frame room for each slot it hands out, as
+/// compiled programs rely on too; builds with debug assertions check it.
+/// Everything else reads and writes them as the slice they are.
+#[repr(transparent)]
+struct LoopSlots([ScriptValue]);
+
+impl LoopSlots {
+    #[inline(always)]
+    fn create_slots(slot_cells: &mut [ScriptValue]) -> &mut LoopSlots {
+        // Safety: it is that slice and nothing else (`repr(transparent)`).
+        unsafe { &mut *(core::ptr::from_mut(slot_cells) as *mut LoopSlots) }
+    }
+
+    /// Always `Some`: an `Option` as the slice's own `get` gives, whose
+    /// other uses stay as they are.
+    #[inline(always)]
+    fn get(&self, slot_index: usize) -> Option<&ScriptValue> {
+        debug_assert!(slot_index < self.0.len(), "a slot of the function's");
+        // Safety: a step's slot, which its function's frame has.
+        Some(unsafe { self.0.get_unchecked(slot_index) })
+    }
+
+    /// As [`LoopSlots::get`].
+    #[inline(always)]
+    fn get_mut(&mut self, slot_index: usize) -> Option<&mut ScriptValue> {
+        debug_assert!(slot_index < self.0.len(), "a slot of the function's");
+        // Safety: as in [`LoopSlots::get`].
+        Some(unsafe { self.0.get_unchecked_mut(slot_index) })
+    }
+}
+
+impl core::ops::Deref for LoopSlots {
+    type Target = [ScriptValue];
+
+    #[inline(always)]
+    fn deref(&self) -> &[ScriptValue] {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for LoopSlots {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [ScriptValue] {
+        &mut self.0
+    }
+}
+
 /// The loop of [`run_number_steps`]: the index of the step it leaves at.
 /// On its own, so that it has nothing to keep but what every step needs:
 /// with the rest beside them, those waited on the stack.
@@ -7324,6 +8244,7 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
     random_source: &mut RandomSource,
     aside_source: &AsideSource<'_>,
 ) -> usize {
+    let slot_cells = LoopSlots::create_slots(slot_cells);
     let mut step_source = random_source.clone();
     let Some(mut number_step) = number_steps.get(step_index) else {
         return step_index;
@@ -7425,10 +8346,16 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
         macro_rules! compute_slots {
             ($operator:ident, $slots:expr, $compute:expr, $sign:tt) => {{
                 let slot_items: [u16; 3] = $slots;
+                // A comparison is often counted (`$count += $a === $b`).
                 if let Some(&ScriptValue::IntegerNumber(left_number)) =
                     slot_cells.get(usize::from(slot_items[1]))
-                    && let Some(&ScriptValue::IntegerNumber(right_number)) =
-                        slot_cells.get(usize::from(slot_items[2]))
+                    && let Some(right_number) = match slot_cells.get(usize::from(slot_items[2])) {
+                        Some(&ScriptValue::IntegerNumber(right_number)) => Some(right_number),
+                        Some(&ScriptValue::BooleanValue(right_truth)) if IS_WIDE => {
+                            Some(i64::from(right_truth))
+                        }
+                        _ => None,
+                    }
                 {
                     write_whole!(
                         slot_items[0],
@@ -7755,6 +8682,32 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
             }};
         }
         /// Two joined steps whose first is on two variables.
+        /// The [`NumberStep::CastThenAdd`] that `step_index` is at, of a
+        /// whole number: past it, or on at its addition when the sum is no
+        /// whole number, or gets too large.
+        #[cfg(not(nphp_runtime))]
+        macro_rules! count_number {
+            ($counted_number:expr) => {{
+                let counted_number: i64 = $counted_number;
+                if let Some(&NumberStep::CastThenAdd {
+                    target_slot,
+                    sum_slot,
+                    ..
+                }) = number_steps.get(step_index)
+                {
+                    write_whole!(target_slot, counted_number);
+                    step_index += 1;
+                    if let Some(ScriptValue::IntegerNumber(sum_number)) =
+                        slot_cells.get_mut(usize::from(sum_slot))
+                        && let Some(new_number) = sum_number.checked_add(counted_number)
+                    {
+                        *sum_number = new_number;
+                        step_index += 1;
+                    }
+                }
+                go_on!();
+            }};
+        }
         macro_rules! compute_then_add {
             ($operator:ident, $slots:expr, $second:expr, $compute:expr, $sign:tt) => {{
                 let slot_items: [u16; 3] = $slots;
@@ -8316,6 +9269,206 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
                 }
                 go_on!();
             }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::CallThenJump {
+                number_routine,
+                ref call_place,
+                next_index,
+            } if IS_WIDE => {
+                if !number_routine.run_call(slot_cells, aside_source.constant_values, call_place)
+                    && !call_aside(slot_cells, aside_source, step_index)
+                {
+                    break 'step_loop;
+                }
+                let is_missing = matches!(
+                    slot_cells.get(usize::from(call_place.target_slot)),
+                    None | Some(ScriptValue::NoValue | ScriptValue::NullValue)
+                );
+                step_index = if is_missing {
+                    step_index + 1
+                } else {
+                    next_index as usize
+                };
+                go_on!();
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::CallThenCount {
+                number_routine,
+                ref call_place,
+                next_index,
+            } if IS_WIDE => {
+                if !number_routine.run_call(slot_cells, aside_source.constant_values, call_place)
+                    && !call_aside(slot_cells, aside_source, step_index)
+                {
+                    break 'step_loop;
+                }
+                let given_number = match slot_cells.get(usize::from(call_place.target_slot)) {
+                    Some(&ScriptValue::BooleanValue(is_true)) => i64::from(is_true),
+                    Some(&ScriptValue::IntegerNumber(given_number)) => given_number,
+                    _ => {
+                        step_index += 1;
+                        go_on!();
+                    }
+                };
+                step_index = next_index as usize;
+                count_number!(given_number);
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::AddNumberTwice {
+                first_target,
+                left_slot,
+                second_target,
+                first_number,
+                second_number,
+            } if IS_WIDE => {
+                if let Some(&ScriptValue::IntegerNumber(left_number)) =
+                    slot_cells.get(usize::from(left_slot))
+                    && let Some(first_sum) = left_number.checked_add(i64::from(first_number))
+                {
+                    write_whole!(first_target, first_sum);
+                    if let Some(second_sum) = first_sum.checked_add(i64::from(second_number)) {
+                        write_whole!(second_target, second_sum);
+                        step_index += 1;
+                    }
+                } else {
+                    // The first one alone, of a float or to one.
+                    unwrap_number!(compute_aside(
+                        slot_cells,
+                        ArithmeticOperator::AddOperator,
+                        u32::from(first_target),
+                        [Ok(u32::from(left_slot)), Err(i64::from(first_number))]
+                    ));
+                }
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::MultiplyThenAddNumber {
+                first_target,
+                left_slot,
+                second_target,
+                first_number,
+                second_number,
+            } if IS_WIDE => {
+                if let Some(&ScriptValue::IntegerNumber(left_number)) =
+                    slot_cells.get(usize::from(left_slot))
+                    && let Some(first_product) = left_number.checked_mul(i64::from(first_number))
+                {
+                    write_whole!(first_target, first_product);
+                    if let Some(second_sum) = first_product.checked_add(i64::from(second_number)) {
+                        write_whole!(second_target, second_sum);
+                        step_index += 1;
+                    }
+                } else {
+                    // The first one alone, of a float or to one.
+                    unwrap_number!(compute_aside(
+                        slot_cells,
+                        ArithmeticOperator::MultiplyOperator,
+                        u32::from(first_target),
+                        [Ok(u32::from(left_slot)), Err(i64::from(first_number))]
+                    ));
+                }
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::ReadConstantByte {
+                target_slot,
+                key_slot,
+                constant_index,
+            } if IS_WIDE => {
+                if let Some(ScriptValue::TextString(constant_text)) =
+                    aside_source.constant_values.get(constant_index as usize)
+                    && let Some(&ScriptValue::IntegerNumber(key_number)) =
+                        slot_cells.get(usize::from(key_slot))
+                    && let Some(&text_byte) = constant_text.find_bytes().get(key_number as usize)
+                    && let Some(byte_text) = ScriptValue::create_character(text_byte)
+                    && let Some(target_cell) = slot_cells.get_mut(usize::from(target_slot))
+                {
+                    replace_value(target_cell, byte_text);
+                } else {
+                    run_item!()
+                }
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::CompareNumberThenCount {
+                true_mask,
+                target_slot,
+                left_slot,
+                right_number,
+            } if IS_WIDE => {
+                let left_number = read_whole!(left_slot);
+                let is_true = is_jump_taken(true_mask, left_number, right_number);
+                write_truth!(target_slot, is_true);
+                step_index += 1;
+                count_number!(i64::from(is_true));
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::ModuloThenCount {
+                target_slot,
+                left_slot,
+                divisor_number,
+                divisor_magic,
+            } if IS_WIDE => {
+                let left_number = read_whole!(left_slot);
+                let left_over =
+                    unwrap_number!(take_remainder(left_number, divisor_number, divisor_magic));
+                write_whole!(target_slot, left_over);
+                step_index += 1;
+                if let Some(&NumberStep::CompareNumberThenCount {
+                    true_mask,
+                    target_slot: truth_slot,
+                    right_number,
+                    ..
+                }) = number_steps.get(step_index)
+                {
+                    let is_true = is_jump_taken(true_mask, left_over, right_number);
+                    write_truth!(truth_slot, is_true);
+                    step_index += 1;
+                    count_number!(i64::from(is_true));
+                }
+                go_on!();
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::CompareThenCount {
+                true_mask,
+                target_slot,
+                left_slot,
+                right_slot,
+            } if IS_WIDE => {
+                let is_true = if let Some(&ScriptValue::IntegerNumber(left_number)) =
+                    slot_cells.get(usize::from(left_slot))
+                    && let Some(&ScriptValue::IntegerNumber(right_number)) =
+                        slot_cells.get(usize::from(right_slot))
+                {
+                    is_jump_taken(true_mask, left_number, right_number)
+                } else if let Some(ScriptValue::TextString(left_text)) =
+                    slot_cells.get(usize::from(left_slot))
+                    && let Some(ScriptValue::TextString(right_text)) =
+                        slot_cells.get(usize::from(right_slot))
+                    && left_text.is_same_block(right_text)
+                {
+                    // Of one string with itself: equal.
+                    is_jump_taken(true_mask, 0, 0)
+                } else {
+                    compare_aside!()
+                };
+                write_truth!(target_slot, is_true);
+                step_index += 1;
+                count_number!(i64::from(is_true));
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::CastThenAdd {
+                target_slot,
+                source_slot,
+                ..
+            } if IS_WIDE => match slot_cells.get(usize::from(source_slot)) {
+                Some(&ScriptValue::IntegerNumber(source_number)) => count_number!(source_number),
+                Some(&ScriptValue::BooleanValue(is_true)) => count_number!(i64::from(is_true)),
+                // Then on at the addition.
+                _ => unwrap_number!(cast_slot_value(
+                    slot_cells,
+                    CastKind::IntegerNumber,
+                    target_slot,
+                    source_slot
+                )),
+            },
             NumberStep::CallThenTest {
                 number_routine,
                 ref call_place,
@@ -8892,6 +10045,59 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
                 step_index += usize::from(step_count);
                 go_on!();
             }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::JoinTextNumber {
+                target_slot,
+                number_slot,
+                packed_text,
+            } if IS_WIDE => {
+                if !join_text_number(slot_cells, [target_slot, number_slot], packed_text)
+                    && !join_text_value(slot_cells, aside_source, step_index)
+                {
+                    break;
+                }
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::CompareTextNumber {
+                is_identical,
+                target_slot,
+                compared_slot,
+                number_slot,
+                packed_text,
+            } if IS_WIDE => {
+                if let Some(is_same) =
+                    compare_text_number(slot_cells, [compared_slot, number_slot], packed_text)
+                        .or_else(|| {
+                            compare_text_value(
+                                slot_cells,
+                                aside_source,
+                                (step_index, compared_slot),
+                            )
+                        })
+                {
+                    write_truth!(target_slot, is_same == is_identical);
+                    step_index += 2;
+                    go_on!();
+                }
+                // The string is made, and the next step compares it.
+                if !join_text_value(slot_cells, aside_source, step_index) {
+                    break;
+                }
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::JoinManyParts if IS_WIDE => {
+                step_index = unwrap_number!(join_many_parts(slot_cells, aside_source, step_index));
+                go_on!();
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::CheckPart { part_slot } if IS_WIDE => {
+                if !matches!(
+                    slot_cells.get(usize::from(part_slot)),
+                    Some(ScriptValue::TextString(_) | ScriptValue::IntegerNumber(_))
+                ) {
+                    break;
+                }
+            }
             NumberStep::JoinComparedParts {
                 part_count,
                 target_slot,
@@ -9009,7 +10215,18 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
                     read_nearby_keyed(slot_cells, container_slot, i64::from(offset_value))
                 {
                     write_whole!(target_slot, found_number);
-                } else if !read_character_into(
+                    step_index += 1;
+                    go_on!();
+                }
+                #[cfg(not(nphp_runtime))]
+                if let Some(found_float) =
+                    read_list_float(slot_cells, container_slot, offset_value as usize)
+                {
+                    write_float!(target_slot, found_float);
+                    step_index += 1;
+                    go_on!();
+                }
+                if !read_character_into(
                     slot_cells,
                     [u32::from(target_slot), u32::from(container_slot)],
                     i64::from(offset_value),
@@ -9039,6 +10256,27 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
                 }
                 run_item!()
             }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::RefillTable {
+                kept_slot,
+                add_count,
+            } if IS_WIDE => {
+                let add_end = step_index + 1 + usize::from(add_count);
+                if let Some(add_steps) = number_steps.get(step_index + 1..add_end)
+                    && refill_slot_table(
+                        slot_cells,
+                        aside_source.constant_values,
+                        kept_slot,
+                        add_steps,
+                    )
+                {
+                    step_index = add_end + 1;
+                    go_on!();
+                }
+                run_item!()
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::AddPlace { .. } if IS_WIDE => run_item!(),
             NumberStep::RunItem | NumberStep::FillPlace { .. } if IS_WIDE => run_item!(),
             NumberStep::AppendSlot {
                 container_slot,
@@ -9244,6 +10482,13 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
                     write_whole!(first_target, found_number);
                     add_then!(found_number, second_target, second_left, step_index + 1);
                 }
+                #[cfg(not(nphp_runtime))]
+                if let Some(found_float) =
+                    read_list_float(slot_cells, container_slot, offset_value as usize)
+                {
+                    write_float!(first_target, found_float);
+                    add_float_then!(found_float, second_target, second_left, step_index + 1);
+                }
                 if !read_character_into(
                     slot_cells,
                     [u32::from(first_target), u32::from(container_slot)],
@@ -9377,13 +10622,12 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
                     && matches!(path_action, PathAction::RemoveItem)
                     && let Some(&NumberStep::PathKey { quick_key }) =
                         number_steps.get(step_index + 1)
-                    && (matches!(
-                        slot_cells.get(usize::from(quick_key.find_key_slot())),
-                        Some(ScriptValue::TextString(_))
-                    ) && remove_held_text(
-                        slot_cells,
-                        (container_slot, quick_key.find_key_slot()),
-                    ) || remove_quick_number(
+                    && (quick_key.find_key_slot().is_some_and(|key_slot| {
+                        matches!(
+                            slot_cells.get(usize::from(key_slot)),
+                            Some(ScriptValue::TextString(_))
+                        ) && remove_held_text(slot_cells, (container_slot, key_slot))
+                    }) || remove_quick_number(
                         slot_cells,
                         aside_source.constant_values,
                         container_slot,
@@ -9863,6 +11107,9 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
             } if IS_WIDE => match slot_cells.get(usize::from(source_slot)) {
                 Some(&ScriptValue::IntegerNumber(source_number)) => {
                     write_whole!(target_slot, source_number);
+                }
+                Some(&ScriptValue::BooleanValue(is_true)) => {
+                    write_whole!(target_slot, i64::from(is_true));
                 }
                 Some(&ScriptValue::FloatNumber(source_float)) if is_integer_range(source_float) => {
                     write_whole!(target_slot, source_float as i64);
@@ -10466,15 +11713,16 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
                         ..
                     }) = number_steps.get(whole_index as usize)
                 {
-                    let compared_number;
-                    let compared_value = match compared_key.find_value() {
-                        Ok(key_number) => {
-                            compared_number = ScriptValue::IntegerNumber(key_number);
-                            &compared_number
+                    let compared_key = match compared_key.find_value() {
+                        Ok(key_number) => Ok(key_number),
+                        Err(constant_index) => {
+                            let Some(ScriptValue::TextString(key_text)) =
+                                aside_source.constant_values.get(constant_index as usize)
+                            else {
+                                break 'step_loop;
+                            };
+                            Err(key_text)
                         }
-                        Err(constant_index) => unwrap_number!(
-                            aside_source.constant_values.get(constant_index as usize)
-                        ),
                     };
                     // A `break` goes to the step that lets go of the
                     // array; anything else the loop does for the key may
@@ -10489,7 +11737,7 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
                     match walk_whole_run(
                         slot_cells,
                         [source_slot, list_slot, value_slot, key_slot, target_slot],
-                        compared_value,
+                        compared_key,
                         is_break,
                     ) {
                         // Past that step: no array was kept.
