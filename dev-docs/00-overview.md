@@ -2097,7 +2097,7 @@ functions and an error handler write through `$GLOBALS` meanwhile),
 types of values (epic 20, story 1: `type_functions.php`,
 `changed_types.php` and `type_choices.php`), printed, formatted and read
 values (epic 20, story 2: `printed_values.php`, `formatted_texts.php`,
-`scanned_texts.php` and `short_texts.php`),
+`scanned_texts.php`, `short_texts.php` and `known_types.php`),
 references of variables found by their names (epic 19, story 4:
 `found_references.php`, `found_globals.php`, `found_plain_names.php`,
 `found_shared_values.php`, `global_elements.php`, `link_orders.php`; in

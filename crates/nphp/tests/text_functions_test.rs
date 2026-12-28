@@ -1,5 +1,5 @@
 //! PHP's functions that print or format a value, and `sscanf`, epic 20
-//! (#130), story 2, in both modes: where PHP stops, and what nphp refuses.
+//! (#130), stories 2 and 3, in both modes: where PHP stops, and what nphp refuses.
 //! What they give is checked against PHP in
 //! `comparison/same_output/printed_values.php`, `formatted_texts.php` and
 //! `scanned_texts.php`.
@@ -12,6 +12,38 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const FAILURE_EXIT_CODE: i32 = 255;
+
+const HOSTILE_PARTS_SCRIPT: &str = r#"<?php
+$long_text = 'a';
+for ($step = 0; $step < 20; $step++) { $long_text .= $long_text; }
+$long_text .= 'b';
+$numbers_text = $long_text . '99999999999999999999';
+foreach ([PHP_INT_MIN, PHP_INT_MIN + 1, -1, 0, 1, PHP_INT_MAX] as $far_number) {
+    echo strlen(substr($long_text, $far_number)), ' ', strlen(substr($long_text, $far_number, $far_number)), ' ', strlen(substr($long_text, 1, $far_number)), ' ';
+    echo strlen(substr_replace($long_text, 'x', $far_number)), ' ', strlen(substr_replace('abc', 'x', $far_number, $far_number)), ' ';
+    echo strspn($long_text, 'a', $far_number, $far_number), ' ', strcspn($long_text, 'b', $far_number), ' ', ord(chr($far_number & 255)), "\n";
+}
+echo strpos($long_text, 'aab'), ' ', strrpos($long_text, 'ba'), ' ', stripos($long_text, 'AB'), ' ', substr_count($long_text, 'aa'), "\n";
+echo strlen(strstr($long_text, 'b')), ' ', strlen(strrchr($long_text, 'a')), ' ', str_word_count($long_text), ' ', count_chars($long_text)[97], "\n";
+echo strnatcmp($numbers_text, $numbers_text . '0'), ' ', version_compare($numbers_text, $long_text), ' ', strcmp($long_text, $numbers_text), "\n";
+$token_count = 0;
+for ($token_text = strtok($long_text, 'b'); $token_text !== false; $token_text = strtok('')) { $token_count += strlen($token_text); }
+echo $token_count, "\n";
+"#;
+
+/// What PHP 8.5.13 prints for it.
+const HOSTILE_PARTS_OUTPUT: &str = "\
+1048577 0 0 1 4 0 1048576 0
+1048577 0 0 1 4 0 1048576 1
+1 0 1048575 1048577 4 0 0 255
+1048577 0 0 1 4 0 1048576 0
+1048576 1 1 2 3 1 1048575 1
+0 0 1048576 1048578 4 0 0 255
+1048574  1048575 524288
+1 2 1 1048576
+-1 1 -1
+1048576
+";
 
 fn run_nphp_in(working_folder: &Path, argument_items: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_nphp"))
@@ -110,6 +142,30 @@ fn check_answer(
     );
 }
 
+/// A script whose third line is the wrong call stops there with this error;
+/// `shown_call` is empty when PHP shows no call.
+fn check_wrong_call(test_name: &str, call_text: &str, (error_text, shown_call): (&str, &str)) {
+    let trace_text = if shown_call.is_empty() {
+        "#0 {main}".to_string()
+    } else {
+        format!("#0 ROOT/main.php(3): {shown_call}\n#1 {{main}}")
+    };
+    check_answer(
+        test_name,
+        &[(
+            "main.php",
+            &format!("<?php\n$value = 5; $closure = fn() => 1;\n{call_text};\n"),
+        )],
+        (
+            FAILURE_EXIT_CODE,
+            &format!(
+                "\nFatal error: Uncaught {error_text} in ROOT/main.php:3\nStack trace:\n{trace_text}\n  thrown in ROOT/main.php on line 3\n"
+            ),
+            "",
+        ),
+    );
+}
+
 /// A wrong number of values, a wrong type and a wrong format stop the
 /// script with PHP's message.
 #[test]
@@ -165,26 +221,11 @@ fn stop_wrong_text_calls() {
     .into_iter()
     .enumerate()
     {
-        // PHP makes no call for a format it can join itself.
-        let trace_text = if shown_call.is_empty() {
-            "#0 {main}".to_string()
-        } else {
-            format!("#0 ROOT/main.php(3): {shown_call}\n#1 {{main}}")
-        };
         let echo_text = if call_text == "var_dump()" { "" } else { "echo " };
-        check_answer(
+        check_wrong_call(
             &format!("wrong-text-{case_index}"),
-            &[(
-                "main.php",
-                &format!("<?php\n$value = 5; $closure = fn() => 1;\n{echo_text}{call_text};\n"),
-            )],
-            (
-                FAILURE_EXIT_CODE,
-                &format!(
-                    "\nFatal error: Uncaught {error_text} in ROOT/main.php:3\nStack trace:\n{trace_text}\n  thrown in ROOT/main.php on line 3\n"
-                ),
-                "",
-            ),
+            &format!("{echo_text}{call_text}"),
+            (error_text, shown_call),
         );
     }
 }
@@ -291,4 +332,82 @@ fn survive_hostile_texts() {
         );
         }
     }
+}
+
+/// As [`stop_wrong_text_calls`], for the functions that measure, compare,
+/// search and cut strings (story 3). What they give is checked against PHP
+/// in `comparison/same_output/text_searches.php`, `text_tokens.php`,
+/// `text_orders.php` and `used_parts.php`.
+#[test]
+fn stop_wrong_part_calls() {
+    for (case_index, (call_text, error_text, shown_call)) in [
+        ("strlen()", "ArgumentCountError: strlen() expects exactly 1 argument, 0 given", "strlen()"),
+        ("strlen('a', 'b')", "ArgumentCountError: strlen() expects exactly 1 argument, 2 given", "strlen('a', 'b')"),
+        ("strlen([])", "TypeError: strlen(): Argument #1 ($string) must be of type string, array given", ""),
+        ("strlen($closure)", "TypeError: strlen(): Argument #1 ($string) must be of type string, Closure given", ""),
+        ("substr('a')", "ArgumentCountError: substr() expects at least 2 arguments, 1 given", "substr('a')"),
+        ("substr('a', 'b')", "TypeError: substr(): Argument #2 ($offset) must be of type int, string given", "substr('a', 'b')"),
+        ("substr('a', 1, [])", "TypeError: substr(): Argument #3 ($length) must be of type ?int, array given", "substr('a', 1, Array)"),
+        ("substr([], 1)", "TypeError: substr(): Argument #1 ($string) must be of type string, array given", "substr(Array, 1)"),
+        ("strpos('a')", "ArgumentCountError: strpos() expects at least 2 arguments, 1 given", "strpos('a')"),
+        ("strpos('abc', 'b', 4)", "ValueError: strpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)", "strpos('abc', 'b', 4)"),
+        ("strpos('abc', 'b', -4)", "ValueError: strpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)", "strpos('abc', 'b', -4)"),
+        ("stripos('abc', 'b', 4)", "ValueError: stripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)", "stripos('abc', 'b', 4)"),
+        ("strrpos('abc', 'b', 4)", "ValueError: strrpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)", "strrpos('abc', 'b', 4)"),
+        ("strripos('abc', 'b', -5)", "ValueError: strripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)", "strripos('abc', 'b', -5)"),
+        ("str_contains('abc', [])", "TypeError: str_contains(): Argument #2 ($needle) must be of type string, array given", "str_contains('abc', Array)"),
+        ("str_starts_with('abc')", "ArgumentCountError: str_starts_with() expects exactly 2 arguments, 1 given", "str_starts_with('abc')"),
+        ("str_ends_with([], 'a')", "TypeError: str_ends_with(): Argument #1 ($haystack) must be of type string, array given", "str_ends_with(Array, 'a')"),
+        ("strstr('abc', [])", "TypeError: strstr(): Argument #2 ($needle) must be of type string, array given", "strstr('abc', Array)"),
+        ("strchr('abc')", "ArgumentCountError: strchr() expects at least 2 arguments, 1 given", "strchr('abc')"),
+        ("stristr('a', 'b', [])", "TypeError: stristr(): Argument #3 ($before_needle) must be of type bool, array given", "stristr('a', 'b', Array)"),
+        ("strrchr('a')", "ArgumentCountError: strrchr() expects at least 2 arguments, 1 given", "strrchr('a')"),
+        ("strcmp('a')", "ArgumentCountError: strcmp() expects exactly 2 arguments, 1 given", "strcmp('a')"),
+        ("strncmp('a', 'b', -1)", "ValueError: strncmp(): Argument #3 ($length) must be greater than or equal to 0", "strncmp('a', 'b', -1)"),
+        ("strcasecmp('a', [])", "TypeError: strcasecmp(): Argument #2 ($string2) must be of type string, array given", "strcasecmp('a', Array)"),
+        ("strncasecmp('a', 'b', -1)", "ValueError: strncasecmp(): Argument #3 ($length) must be greater than or equal to 0", "strncasecmp('a', 'b', -1)"),
+        ("strcoll('a')", "ArgumentCountError: strcoll() expects exactly 2 arguments, 1 given", "strcoll('a')"),
+        ("strnatcmp([], 'a')", "TypeError: strnatcmp(): Argument #1 ($string1) must be of type string, array given", "strnatcmp(Array, 'a')"),
+        ("strnatcasecmp('a')", "ArgumentCountError: strnatcasecmp() expects exactly 2 arguments, 1 given", "strnatcasecmp('a')"),
+        ("substr_compare('abc', 'b', 4)", "ValueError: substr_compare(): Argument #3 ($offset) must be contained in argument #1 ($haystack)", "substr_compare('abc', 'b', 4)"),
+        ("substr_compare('abc', 'b', 1, -1)", "ValueError: substr_compare(): Argument #4 ($length) must be greater than or equal to 0", "substr_compare('abc', 'b', 1, -1)"),
+        ("substr_count('abc', '')", "ValueError: substr_count(): Argument #2 ($needle) must not be empty", "substr_count('abc', '')"),
+        ("substr_count('abc', 'b', 4)", "ValueError: substr_count(): Argument #3 ($offset) must be contained in argument #1 ($haystack)", "substr_count('abc', 'b', 4)"),
+        ("substr_count('abc', 'b', 1, 5)", "ValueError: substr_count(): Argument #4 ($length) must be contained in argument #1 ($haystack)", "substr_count('abc', 'b', 1, 5)"),
+        ("substr_replace('abc', 'x')", "ArgumentCountError: substr_replace() expects at least 3 arguments, 2 given", "substr_replace('abc', 'x')"),
+        ("substr_replace('abc', 'x', [])", "TypeError: substr_replace(): Argument #3 ($offset) cannot be an array when working on a single string", "substr_replace('abc', 'x', Array)"),
+        ("substr_replace('abc', 'x', 1, [1])", "TypeError: substr_replace(): Argument #4 ($length) cannot be an array when working on a single string", "substr_replace('abc', 'x', 1, Array)"),
+        ("strspn('a')", "ArgumentCountError: strspn() expects at least 2 arguments, 1 given", "strspn('a')"),
+        ("strcspn('a', [])", "TypeError: strcspn(): Argument #2 ($characters) must be of type string, array given", "strcspn('a', Array)"),
+        ("strpbrk('abc', '')", "ValueError: strpbrk(): Argument #2 ($characters) must be a non-empty string", "strpbrk('abc', '')"),
+        ("strtok()", "ArgumentCountError: strtok() expects at least 1 argument, 0 given", "strtok()"),
+        ("strtok([], 'a')", "TypeError: strtok(): Argument #1 ($string) must be of type string, array given", "strtok(Array, 'a')"),
+        ("str_word_count('a b', 3)", "ValueError: str_word_count(): Argument #2 ($format) must be a valid format value", "str_word_count('a b', 3)"),
+        ("str_word_count([])", "TypeError: str_word_count(): Argument #1 ($string) must be of type string, array given", "str_word_count(Array)"),
+        ("count_chars('abc', 5)", "ValueError: count_chars(): Argument #2 ($mode) must be between 0 and 4 (inclusive)", "count_chars('abc', 5)"),
+        ("ord()", "ArgumentCountError: ord() expects exactly 1 argument, 0 given", "ord()"),
+        ("chr('x')", "TypeError: chr(): Argument #1 ($codepoint) must be of type int, string given", "chr('x')"),
+        ("chr([])", "TypeError: chr(): Argument #1 ($codepoint) must be of type int, array given", "chr(Array)"),
+        ("version_compare('1')", "ArgumentCountError: version_compare() expects at least 2 arguments, 1 given", "version_compare('1')"),
+        ("version_compare('1', '2', 'no')", "ValueError: version_compare(): Argument #3 ($operator) must be a valid comparison operator", "version_compare('1', '2', 'no')"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        check_wrong_call(
+            &format!("wrong-part-{case_index}"),
+            &format!("echo {call_text}"),
+            (error_text, shown_call),
+        );
+    }
+}
+
+/// No place, count or length of a string crashes nphp.
+#[test]
+fn survive_hostile_parts() {
+    check_answer(
+        "hostile-parts",
+        &[("main.php", HOSTILE_PARTS_SCRIPT)],
+        (0, HOSTILE_PARTS_OUTPUT, ""),
+    );
 }

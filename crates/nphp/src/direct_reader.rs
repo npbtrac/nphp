@@ -73,6 +73,10 @@ pub fn read_direct_program(
     let mut block_compiler = BlockCompiler::create_compiler(variable_count);
     // A variable it shares may hold one.
     block_compiler.has_closures = true;
+    // Any function called may change each variable of arriving code.
+    block_compiler.changes_outside = true;
+    block_compiler.static_start = variable_count;
+    block_compiler.outside_end = variable_count;
     let mut unset_scope = find_unset_scope(&direct_tokens)?;
     block_compiler.unset_scope = unset_scope.clone();
     // Most tokens are a mark or a value of an instruction.

@@ -1,9 +1,9 @@
 <?php
 // Everything epic 20 built so far, in a loop of 1,000,000 turns: the
 // functions on types (story 1), that print or format (story 2), that look
-// at a string (story 3) and on numbers (story 6). Every value comes from rand(), so no turn can use
-// what another worked out. Totals that must be the same are counted in
-// two ways and printed in pairs.
+// at a string (story 3) and on numbers (story 6). Every value comes from
+// rand(), so no turn can use what another worked out. Totals that must be
+// the same are counted in two ways and printed in pairs.
 $seed_total = 0;
 $seed_check = 0;
 $division_total = 0;
@@ -121,6 +121,6 @@ echo $extreme_total, ' ', $extreme_check, "\n";
 echo $float_total, ' ', $float_check, "\n";
 echo $base_total, ' ', $base_check, "\n";
 echo $seed_total, ' ', $seed_check, "\n";
-echo number_format($format_total, 0, '', ''), ' ', $format_check, "\n";
+echo number_format($format_total, 0, '', ''), ' ', number_format($format_check, 0, '', ''), "\n";
 echo $text_total, ' ', $text_check, "\n";
 echo $turn_count, ' ', $turn_index, "\n";

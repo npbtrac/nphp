@@ -810,15 +810,6 @@ impl FunctionBody {
                 .any(|function_parameter| function_parameter.is_reference)
     }
 
-    /// Whether it says the type of a parameter, or of what it returns.
-    pub fn has_types(&self) -> bool {
-        self.returned_type.is_some()
-            || self
-                .parameter_items
-                .iter()
-                .any(|function_parameter| function_parameter.declared_type.is_some())
-    }
-
     /// Whether a call can leave out a parameter before its last value whose
     /// default value PHP works out before it checks the type of a parameter
     /// before that one.
