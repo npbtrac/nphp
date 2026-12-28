@@ -85,6 +85,7 @@ fn refuse_new_elements(script_program: &mut ScriptProgram) -> Result<(), ScriptE
     }
 }
 
+#[inline(never)]
 fn find_new_element(
     tree_part: TreePart<'_>,
     file_index: usize,

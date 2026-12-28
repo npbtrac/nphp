@@ -654,18 +654,38 @@ impl PartialEq for ScopeNames {
 /// same. It is small, as the pieces of the runtime that have it are in
 /// every compiled program with `eval`: the library's sort takes some 4 KiB
 /// for each type of item.
-#[inline(never)]
 pub fn sort_by_order<Item>(item_list: &mut [Item], find_order: impl Fn(&Item) -> u64) {
+    sort_places(item_list.len(), &mut |sort_step| match sort_step {
+        SortStep::ComparePlaces(first_place, second_place) => {
+            find_order(&item_list[first_place]) < find_order(&item_list[second_place])
+        }
+        SortStep::SwapPlaces(first_place, second_place) => {
+            item_list.swap(first_place, second_place);
+            true
+        }
+    });
+}
+
+/// What [`sort_places`] asks for: whether the item at the first place
+/// comes before the one at the second, or that they change places.
+enum SortStep {
+    ComparePlaces(usize, usize),
+    SwapPlaces(usize, usize),
+}
+
+/// [`sort_by_order`], in one copy for every type of item.
+#[inline(never)]
+fn sort_places(item_count: usize, run_step: &mut dyn FnMut(SortStep) -> bool) {
     // A heap with the last item on top: those of its first half are put in
     // place, then the top goes to the end, time after time.
-    let mut sift_start = item_list.len() / 2;
-    let mut heap_end = item_list.len();
+    let mut sift_start = item_count / 2;
+    let mut heap_end = item_count;
     while heap_end > 1 {
         if sift_start > 0 {
             sift_start -= 1;
         } else {
             heap_end -= 1;
-            item_list.swap(0, heap_end);
+            run_step(SortStep::SwapPlaces(0, heap_end));
         }
         let mut item_place = sift_start;
         loop {
@@ -674,14 +694,14 @@ pub fn sort_by_order<Item>(item_list: &mut [Item], find_order: impl Fn(&Item) ->
                 break;
             }
             if next_place + 1 < heap_end
-                && find_order(&item_list[next_place]) < find_order(&item_list[next_place + 1])
+                && run_step(SortStep::ComparePlaces(next_place, next_place + 1))
             {
                 next_place += 1;
             }
-            if find_order(&item_list[item_place]) >= find_order(&item_list[next_place]) {
+            if !run_step(SortStep::ComparePlaces(item_place, next_place)) {
                 break;
             }
-            item_list.swap(item_place, next_place);
+            run_step(SortStep::SwapPlaces(item_place, next_place));
             item_place = next_place;
         }
     }

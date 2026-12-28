@@ -1090,8 +1090,9 @@ fn check_request_ends(nphp_path: &Path, page_text: &str) -> Vec<String> {
 /// script's own count of it says, for calls with large values whose results
 /// are kept, whether the script ends or passes its limit.
 fn check_counted_memory(nphp_path: &Path, probed_calls: &ProbedCalls) -> Vec<String> {
-    /// How much a process may hold beside what the script counts.
-    const UNCOUNTED_KIB: u64 = 12 << 10;
+    /// How much a process may hold beside what the script counts and the
+    /// pages of its program.
+    const UNCOUNTED_KIB: u64 = 4 << 10;
     // Calls with a string or an array, which are made large.
     let mut large_calls: Vec<(String, String)> = Vec::new();
     for whole_call in &probed_calls.whole_calls {
@@ -1144,7 +1145,10 @@ for ($turn = 0; $turn < 60; $turn++) {{ $kept[] = {large_call}; }}
                     })
             };
             let counted_kib = read_number("counted: ") / 1024;
-            let held_kib = read_number("VmHWM:");
+            // The program's own pages, read from its file, are no memory of
+            // the script: how many a kernel maps at once differs, and a
+            // build without optimization has 20 MiB of them.
+            let held_kib = read_number("VmHWM:").saturating_sub(read_number("RssFile:"));
             // A string that grew was copied: both copies are held a moment.
             if held_kib > 2 * counted_kib + UNCOUNTED_KIB {
                 found_lines.push(format!(
