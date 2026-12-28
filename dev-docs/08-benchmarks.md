@@ -3465,16 +3465,17 @@ calls between them that take longer. Interpreted, `eval-code.php` went from
 
 Measured on Dec 28, 2026, on a Xeon at 2.10 GHz, `php -n`, 9 rounds each.
 nphp refused the first part before. The limits of parts with `eval` are 70%
-and 30% of PHP's time.
+and 30% of PHP's time. With epic 21's functions merged in and the piece for
+`eval` made smaller for them; `script-epic-12-include.php` before that.
 
 | Part | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| Functions with `&` called across `eval` (`shared-calls.php`) | 110.9 ms, 24,008 KiB | 108.2 ms (**97.6%**), 3,480 KiB (14.5%) | 175.3 ms (**158.0%**), 1,820 KiB (7.6%) |
-| `&`, `global` and `static` in `eval` (`links-in-eval.php`) | 299.8 ms, 24,048 KiB | 59.2 ms (19.8%), 3,008 KiB (12.5%) | 90.4 ms (**30.2%**), 1,284 KiB (5.3%) |
-| `parts-epic-15/eval-code.php` | 1,488.8 ms, 23,996 KiB | 351.4 ms (23.6%), 3,276 KiB (13.7%) | 464.3 ms (**31.2%**), 1,056 KiB (4.4%) |
-| `script-epic-15.php` | 3,302.2 ms, 23,928 KiB | 948.0 ms (28.7%), 3,544 KiB (14.8%) | 918.9 ms (27.8%), 1,336 KiB (5.6%) |
+| Functions with `&` called across `eval` (`shared-calls.php`) | 115.0 ms, 23,968 KiB | 108.0 ms (**94.0%**), 3,640 KiB (15.2%) | 166.8 ms (**145.1%**), 1,748 KiB (7.3%) |
+| `&`, `global` and `static` in `eval` (`links-in-eval.php`) | 277.3 ms, 24,160 KiB | 71.5 ms (25.8%), 3,224 KiB (13.3%) | 99.3 ms (**35.8%**), 1,144 KiB (4.7%) |
+| `parts-epic-15/eval-code.php` | 1,466.6 ms, 24,016 KiB | 388.9 ms (26.5%), 3,492 KiB (14.5%) | 518.4 ms (**35.3%**), 1,132 KiB (4.7%) |
+| `script-epic-15.php` | 3,532.3 ms, 23,916 KiB | 921.1 ms (26.1%), 3,760 KiB (15.7%) | 910.5 ms (25.8%), 1,424 KiB (6.0%) |
 | `script-epic-12-include.php` | 14.2 ms, 24,088 KiB | 5.1 ms (36.0%), 3,780 KiB (15.7%) | 0.6 ms (4.1%), 1,584 KiB (6.6%) |
-| `script-epic-19.php` | 1,245.2 ms, 24,132 KiB | 400.0 ms (32.1%), 3,528 KiB (14.6%) | 208.0 ms (16.7%), 576 KiB (2.4%) |
+| `script-epic-19.php` | 1,225.4 ms, 24,104 KiB | 413.9 ms (33.8%), 3,812 KiB (15.8%) | 207.3 ms (16.9%), 580 KiB (2.4%) |
 
 **`shared-calls.php` misses both limits of time by far.** A call from the
 script to a function of `eval`'s code starts a run of its own, where PHP
@@ -3485,7 +3486,8 @@ reason these lines are not in `script-epic-19.php`: a script with both `eval`
 and new references in each turn keeps all its variables in the general form,
 which made the whole script three times slower.
 
-Against the build before, in instructions run: `eval-code.php` 0.3% more
+Against the build before, in instructions run, both without epic 21:
+`eval-code.php` 0.3% more
 interpreted and 4.9% more compiled (the kept room is looked at in each
 `eval`), `links-in-eval.php` 3.2% fewer and 3.0% more, `script-epic-15.php`
 7.3% and 5.1% more, `script-epic-12-include.php` 6.8% and 0.8% more (the
