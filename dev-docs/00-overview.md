@@ -454,6 +454,12 @@ others, `number_format`), `text_scans.rs` (`sscanf`) and `text_maker.rs`
 of its own (`runtime/texts_runtime.rs`), only when its script can call
 one.
 
+- **The usual calls take a shorter way** (`quick_texts.rs`): values of the
+  right types, a string of up to 496 bytes, `%s`, `%d`, `%x` and `%f` with
+  a width and up to 9 digits after the point, `sscanf` with `%d`, `%s` and
+  `%[...]` when the string has all of them. It gives up, with nothing done,
+  for anything else and for every error, and the call is then made as
+  described below. `eval`'s code has only that.
 - **Short strings need one copy.** A string is made in 512 bytes on the
   stack and copied once, into a block of the right size; only a longer
   one grows in the script's memory, counted by `memory_limit`. What is
@@ -465,7 +471,8 @@ one.
   as PHP does; its variables are read when it is joined.
 - **`sscanf` with variables** is an assignment: the call gives how many
   fields it read and the values, and the script's code writes them to the
-  variables or elements in turn. nphp refuses what that can't do: the
+  variables or elements in turn. The call is made twice when the first,
+  which isn't told what the variables have, can't read them all. nphp refuses what that can't do: the
   same variable twice, `$list[]`, `$$name`, a key that isn't written or a
   plain variable, `...`, values given by name, and the call by a name in a
   variable. `sscanf` into one character of a string writes that
@@ -2089,8 +2096,8 @@ declared only in some runs, `strict_numbers.php` for calls under
 functions and an error handler write through `$GLOBALS` meanwhile),
 types of values (epic 20, story 1: `type_functions.php`,
 `changed_types.php` and `type_choices.php`), printed, formatted and read
-values (epic 20, story 2: `printed_values.php`, `formatted_texts.php` and
-`scanned_texts.php`),
+values (epic 20, story 2: `printed_values.php`, `formatted_texts.php`,
+`scanned_texts.php` and `short_texts.php`),
 references of variables found by their names (epic 19, story 4:
 `found_references.php`, `found_globals.php`, `found_plain_names.php`,
 `found_shared_values.php`, `global_elements.php`, `link_orders.php`; in
@@ -2337,7 +2344,7 @@ crates/nphp/               the nphp program
                            others that print or format
                            (value_printers.rs, text_formats.rs,
                            text_scans.rs; text_maker.rs: where the bytes
-                           go; in a compiled program the piece
+                           go; quick_texts.rs: the usual calls; in a compiled program the piece
                            runtime/texts_runtime.rs, with text_cells.rs)
   src/array_functions.rs   both modes: PHP's functions that look into an
                            array (quick_arrays.rs: the calls with nothing

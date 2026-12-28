@@ -52,7 +52,8 @@ impl<'sink> TextMaker<'sink> {
         self.is_failed
     }
 
-    #[inline(always)]
+    #[cfg_attr(nphp_shares_writers, inline(never))]
+    #[cfg_attr(not(nphp_shares_writers), inline(always))]
     pub(crate) fn push_bytes(&mut self, pushed_bytes: &[u8]) {
         let Some(free_bytes) = self
             .room_bytes
@@ -65,7 +66,8 @@ impl<'sink> TextMaker<'sink> {
         self.used_count += pushed_bytes.len();
     }
 
-    #[inline(always)]
+    #[cfg_attr(nphp_shares_writers, inline(never))]
+    #[cfg_attr(not(nphp_shares_writers), inline(always))]
     pub(crate) fn push_byte(&mut self, pushed_byte: u8) {
         self.push_bytes(&[pushed_byte]);
     }
@@ -82,7 +84,8 @@ impl<'sink> TextMaker<'sink> {
     }
 
     /// A byte `byte_count` times.
-    #[inline(always)]
+    #[cfg_attr(nphp_shares_writers, inline(never))]
+    #[cfg_attr(not(nphp_shares_writers), inline(always))]
     pub(crate) fn push_repeated(&mut self, repeated_byte: u8, byte_count: usize) {
         // Most are a few: written at once, with what comes next over the rest.
         if byte_count <= SHORT_STEP

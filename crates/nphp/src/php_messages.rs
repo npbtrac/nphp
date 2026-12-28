@@ -581,7 +581,7 @@ pub fn write_exact_float(float_value: f64, message_writer: &mut impl Write) -> c
         });
     }
     let mut short_buffer = TextBuffer::default();
-    if write_short_float(float_value, &mut short_buffer) {
+    if cfg!(not(nphp_shares_writers)) && write_short_float(float_value, &mut short_buffer) {
         return message_writer.write_str(short_buffer.find_text());
     }
     // Rust's `{:e}` gives the shortest digits that give the float back:
