@@ -1380,11 +1380,6 @@ pub fn compile_native_program(
     code_assembler.set_slot_windows(SLOTS_FIELD);
     let function_end_label = code_assembler.create_label();
     let number_use = find_number_use(&bytecode_program);
-    let shared_code_labels = SharedCodeLabels {
-        number_search: (code_assembler.create_label(), code_assembler.create_label()),
-        written_search: code_assembler.create_label(),
-        random_number: code_assembler.create_label(),
-    };
     let mut native_compiler = NativeCompiler {
         code_assembler,
         constant_bytes: Vec::new(),
@@ -1440,9 +1435,6 @@ pub fn compile_native_program(
         current_block: 0,
         whole_range_items: Vec::new(),
         repeated_items: Vec::new(),
-        long_loop_items: Vec::new(),
-        shared_code_labels,
-        shared_code_uses: [false; SHARED_CODE_COUNT],
         passed_labels: Vec::new(),
         element_read_index: None,
         writes_ordinary_form: false,
@@ -1547,12 +1539,6 @@ pub fn compile_native_program(
         native_compiler.fixed_tag_items =
             find_fixed_tags(&bytecode_program, block_index, &native_compiler.slot_types);
         native_compiler.read_count_items = count_slot_reads(&bytecode_program, block_index);
-        if block_index == 0 {
-            let line_count: usize = std::env::var("PROBE_SHIFT").map_or(0, |v| v.parse().unwrap());
-            for _ in 0..line_count * 64 {
-                native_compiler.code_assembler.emit_bytes(&[0xCC]);
-            }
-        }
         native_compiler.code_assembler.begin_body();
         native_compiler.emit_block(
             &bytecode_program,
@@ -1566,7 +1552,6 @@ pub fn compile_native_program(
     if native_compiler.call_found_label.is_some() {
         native_compiler.emit_call_found(&bytecode_program, &block_labels);
     }
-    native_compiler.emit_shared_code();
     native_compiler.emit_handler_call();
     if native_compiler.eval_labels.is_some() {
         native_compiler.emit_eval_routines(&bytecode_program);
@@ -1749,36 +1734,6 @@ struct RuntimeLabels {
     report_stop: Option<CodeLabel>,
     print_link: Option<CodeLabel>,
     handler_call: Option<CodeLabel>,
-}
-
-/// Code a script may need at many places. In a short loop each place has its
-/// own copy, for a call would make the loop slower. In a long one, and where
-/// the code runs once, the places call the program's one copy
-/// ([`NativeCompiler::emit_shared_code`]): a processor keeps the code it has
-/// decoded, and a long loop with a copy at each place has more of it than
-/// there is room for (AMD's Zen 5 keeps 1,024 pieces of up to 6 instructions).
-#[derive(Clone, Copy)]
-enum SharedCode {
-    /// A whole number's element of a table.
-    NumberSearch,
-    /// The element of a key written in the script.
-    WrittenSearch,
-    /// `rand()` with a range known now.
-    RandomNumber,
-}
-
-const SHARED_CODE_COUNT: usize = 3;
-
-/// The least instructions of a long loop, for [`SharedCode`].
-const LONG_LOOP_LENGTH: usize = 250;
-
-/// Where the routines of [`SharedCode`] start: that for a number's element
-/// before its key is mixed, and after.
-#[derive(Clone, Copy)]
-struct SharedCodeLabels {
-    number_search: (CodeLabel, CodeLabel),
-    written_search: CodeLabel,
-    random_number: CodeLabel,
 }
 
 /// An error found while the program runs: where its code goes, and what
@@ -2029,13 +1984,6 @@ struct NativeCompiler<'program> {
     /// its file does, and less code is worth more there than a faster way
     /// for types it seldom sees.
     repeated_items: Vec<bool>,
-    /// Whether each instruction of the block is in a long loop
-    /// ([`LONG_LOOP_LENGTH`]).
-    long_loop_items: Vec<bool>,
-    /// Where the routines of [`SharedCode`] start, and which of them the
-    /// program calls so far.
-    shared_code_labels: SharedCodeLabels,
-    shared_code_uses: [bool; SHARED_CODE_COUNT],
     /// The labels of the instructions that emit nothing, passed with a
     /// value held: placed with the ordinary form of the one that takes
     /// it.
@@ -3060,16 +3008,11 @@ impl NativeCompiler<'_> {
             .function_index
             .is_some();
         self.repeated_items = vec![is_function; instruction_items.len()];
-        self.long_loop_items = vec![false; instruction_items.len()];
         for (instruction_index, &code_instruction) in instruction_items.iter().enumerate() {
             if let Some(target_index) = find_jump_target(code_instruction)
                 && target_index as usize <= instruction_index
             {
-                let loop_range = target_index as usize..=instruction_index;
-                self.repeated_items[loop_range.clone()].fill(true);
-                if instruction_index - target_index as usize >= LONG_LOOP_LENGTH {
-                    self.long_loop_items[loop_range].fill(true);
-                }
+                self.repeated_items[target_index as usize..=instruction_index].fill(true);
             }
         }
         for whole_loop in &whole_loops {
@@ -4039,15 +3982,6 @@ impl NativeCompiler<'_> {
             self.code_assembler.emit_call(bits_label);
             return;
         }
-        if self.takes_shared_code(SharedCode::RandomNumber) {
-            let routine_label = self.shared_code_labels.random_number;
-            let assembler = &mut self.code_assembler;
-            assembler.emit_load_constant(RCX_REGISTER, range_size as i64);
-            assembler.emit_call(routine_label);
-            assembler.emit_register_operation(MOV_OPCODE, RAX_REGISTER, RDX_REGISTER);
-            self.emit_add_low_value(low_value);
-            return;
-        }
         let again_label = self.code_assembler.create_label();
         let picked_label = self.code_assembler.create_label();
         self.emit_random_bits();
@@ -4066,41 +4000,6 @@ impl NativeCompiler<'_> {
         assembler.emit_call(repick_label);
         assembler.emit_jump(picked_label);
         assembler.end_cold_code();
-    }
-
-    /// rdx = a number below the range rcx; rax, rcx and r10 are used.
-    fn emit_random_routine(&mut self) {
-        let again_label = self.code_assembler.create_label();
-        let repick_label = self.find_label(self.runtime_labels.pick_again);
-        self.code_assembler.emit_bytes(&[0x49, 0x89, 0xCA]); // mov r10, rcx
-        self.emit_random_bits();
-        let assembler = &mut self.code_assembler;
-        assembler.emit_bytes(&[0x49, 0xF7, 0xE2]); // mul r10
-        assembler.emit_bytes(&[0x4C, 0x39, 0xD0]); // cmp rax, r10
-        assembler.emit_jump_if(BELOW_CONDITION, again_label);
-        assembler.emit_return();
-        assembler.place_label(again_label);
-        assembler.emit_bytes(&[0x4C, 0x89, 0xD1]); // mov rcx, r10
-        assembler.emit_jump(repick_label);
-    }
-
-    /// Whether this place calls the program's one copy of some code, and does
-    /// not have its own ([`SharedCode`]).
-    fn takes_shared_code(&mut self, shared_code: SharedCode) -> bool {
-        let is_shared = !self.is_repeated()
-            || self
-                .instruction_index
-                .and_then(|instruction_index| self.long_loop_items.get(instruction_index))
-                == Some(&true);
-        let probe_mask: usize = std::env::var("PROBE_MASK").map_or(7, |v| v.parse().unwrap());
-        let is_shared = is_shared && probe_mask >> (shared_code as usize) & 1 != 0;
-        self.shared_code_uses[shared_code as usize] |= is_shared;
-        is_shared
-    }
-
-    /// Whether a place of the program calls the one copy.
-    fn has_shared_code(&self, shared_code: SharedCode) -> bool {
-        self.shared_code_uses[shared_code as usize]
     }
 
     /// The head of a loop, at `head_index`: one look at whether the

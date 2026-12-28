@@ -1609,7 +1609,7 @@ mod x86_assembler_tests {
             let mut code_assembler = CodeAssembler::default();
             let end_label = code_assembler.create_label();
             code_assembler.emit_bytes(&[0x90; 23]);
-            code_assembler.emit_compare_constant(RAX_REGISTER, 5);
+            code_assembler.emit_compare_constant(RAX_REGISTER, 500);
             if is_label_between {
                 let between_label = code_assembler.create_label();
                 code_assembler.place_label(between_label);
@@ -1619,7 +1619,7 @@ mod x86_assembler_tests {
             code_assembler.emit_return();
             code_assembler.shorten_jumps();
             let code_bytes = code_assembler.finish_code(0, 0);
-            let compare_bytes = [0x48, 0x81, 0xF8, 5, 0, 0, 0];
+            let compare_bytes = [0x48, 0x81, 0xF8, 0xF4, 0x01, 0, 0];
             let compare_position = if is_label_between { 23 } else { 32 };
             let jump_position = if is_label_between { 32 } else { 39 };
             assert_eq!(code_bytes[compare_position..][..7], compare_bytes);
@@ -1657,6 +1657,51 @@ mod x86_assembler_tests {
             assert_eq!(is_moved, long_size < 4096 || short_size != 0);
             assert_eq!(code_bytes[jump_position + usize::from(is_moved)], 0x7C);
         }
+    }
+
+    #[test]
+    fn calls_with_an_aligned_stack() {
+        let write_call = |byte_count: Option<u32>| {
+            let mut code_assembler = CodeAssembler::default();
+            if let Some(byte_count) = byte_count {
+                code_assembler.begin_body();
+                code_assembler.emit_move_stack(byte_count, false);
+            }
+            let moved_size = code_assembler.code_bytes.len();
+            code_assembler.emit_call_address(0x40_0000);
+            code_assembler.code_bytes[moved_size..].to_vec()
+        };
+        // In a block the stack is aligned, and 8 more bytes take 8 others.
+        assert_eq!(write_call(Some(0)), [0xE8, 0, 0, 0, 0]);
+        assert_eq!(write_call(Some(32)), [0xE8, 0, 0, 0, 0]);
+        assert_eq!(write_call(Some(24)), [0x55, 0xE8, 0, 0, 0, 0, 0x5D]);
+        // Elsewhere nothing is known.
+        assert_eq!(
+            write_call(None),
+            [
+                0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xE4, 0xF0, 0xE8, 0, 0, 0, 0, 0xC9
+            ]
+        );
+    }
+
+    #[test]
+    fn writes_small_constants_in_a_byte() {
+        let mut code_assembler = CodeAssembler::default();
+        code_assembler.emit_add_constant(RAX_REGISTER, 127, false);
+        code_assembler.emit_add_constant(RAX_REGISTER, 128, true);
+        code_assembler.emit_compare_constant(RCX_REGISTER, -128);
+        code_assembler.emit_multiply_constant(-3);
+        code_assembler.emit_multiply_constant(1000);
+        assert_eq!(
+            code_assembler.code_bytes,
+            [
+                0x48, 0x83, 0xC0, 0x7F, // add rax, 127
+                0x48, 0x81, 0xE8, 0x80, 0, 0, 0, // sub rax, 128
+                0x48, 0x83, 0xF9, 0x80, // cmp rcx, -128
+                0x48, 0x6B, 0xC0, 0xFD, // imul rax, rax, -3
+                0x48, 0x69, 0xC0, 0xE8, 0x03, 0, 0, // imul rax, rax, 1000
+            ]
+        );
     }
 
     /// What follows a store reads the word from its register, as long as
