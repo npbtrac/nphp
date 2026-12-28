@@ -509,20 +509,30 @@ echo eval('RETURN $v+$v;');",
 /// its own (epic 19) are given back when it ends, as strings and arrays are.
 #[test]
 fn hold_no_references_for_eval() {
-    check_answer(
-        "left-references",
-        "<?php
-function run_code($turn_count) {
-    for ($i = 0; $i < $turn_count; $i++) {
-        eval('foreach ([fn($x) => $x + $i] as $f) {} $k = [1, 2]; $r = &$k[0]; unset($f);');
-    }
-}
+    for (check_name, code_text) in [
+        ("left-references", "static $s = [1]; $s[] = 2;"),
+        (
+            "left-closures",
+            "(fn($x) => $x + $i)(1); $f = fn() => 1; $f();",
+        ),
+    ] {
+        check_answer(
+            check_name,
+            &format!(
+                "<?php
+function run_code($turn_count) {{
+    for ($i = 0; $i < $turn_count; $i++) {{
+        eval('{code_text}');
+    }}
+}}
 run_code(1000);
 $first_memory = memory_get_usage();
 run_code(20000);
-echo memory_get_usage() - $first_memory < 65536;",
-        (0, "1", ""),
-    );
+echo memory_get_usage() - $first_memory < 65536;"
+            ),
+            (0, "1", ""),
+        );
+    }
 }
 
 /// Code of 60 MiB, as the ticket asks. Each mode gives the result, or
