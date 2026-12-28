@@ -1609,7 +1609,7 @@ mod x86_assembler_tests {
             let mut code_assembler = CodeAssembler::default();
             let end_label = code_assembler.create_label();
             code_assembler.emit_bytes(&[0x90; 23]);
-            code_assembler.emit_compare_constant(RAX_REGISTER, 5);
+            code_assembler.emit_compare_constant(RAX_REGISTER, 500);
             if is_label_between {
                 let between_label = code_assembler.create_label();
                 code_assembler.place_label(between_label);
@@ -1619,7 +1619,7 @@ mod x86_assembler_tests {
             code_assembler.emit_return();
             code_assembler.shorten_jumps();
             let code_bytes = code_assembler.finish_code(0, 0);
-            let compare_bytes = [0x48, 0x81, 0xF8, 5, 0, 0, 0];
+            let compare_bytes = [0x48, 0x81, 0xF8, 0xF4, 0x01, 0, 0];
             let compare_position = if is_label_between { 23 } else { 32 };
             let jump_position = if is_label_between { 32 } else { 39 };
             assert_eq!(code_bytes[compare_position..][..7], compare_bytes);
@@ -1659,9 +1659,6 @@ mod x86_assembler_tests {
         }
     }
 
-    /// What follows a store reads the word from its register, as long as
-    /// nothing but stores to other places came between, and no jump lands
-    /// there.
     #[test]
     fn calls_with_an_aligned_stack() {
         let write_call = |byte_count: Option<u32>| {
@@ -1707,6 +1704,9 @@ mod x86_assembler_tests {
         );
     }
 
+    /// What follows a store reads the word from its register, as long as
+    /// nothing but stores to other places came between, and no jump lands
+    /// there.
     #[test]
     fn reads_stored_words_from_registers() {
         let write_code = |write_items: &dyn Fn(&mut CodeAssembler)| {
