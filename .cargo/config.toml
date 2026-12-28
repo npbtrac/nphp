@@ -26,5 +26,4 @@ rustflags = [
     "-C", "llvm-args=-tail-dup-placement-threshold=8",
     "-C", "llvm-args=-tail-dup-placement-aggressive-threshold=8",
     "-C", "llvm-args=-enable-ext-tsp-block-placement",
-    "-C", "llvm-args=-enable-split-machine-functions",
 ]
