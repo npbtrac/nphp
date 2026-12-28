@@ -108,5 +108,5 @@ echo $extreme_total, ' ', $extreme_check, "\n";
 echo $float_total, ' ', $float_check, "\n";
 echo $base_total, ' ', $base_check, "\n";
 echo $seed_total, ' ', $seed_check, "\n";
-echo number_format($format_total), ' ', number_format($format_check), "\n";
+echo number_format($format_total, 0, '', ''), ' ', number_format($format_check, 0, '', ''), "\n";
 echo $turn_count, ' ', $turn_index, "\n";
