@@ -2615,6 +2615,45 @@ impl DirectReader<'_, '_> {
         ))
     }
 
+    /// After a value of a call: whether the values after it are only
+    /// variables and written values, which can't change it.
+    fn are_rest_simple(&self) -> bool {
+        let mut rest_tokens = self.token_items[self.token_offset..].iter().copied();
+        let mut next_token = rest_tokens.next();
+        while next_token.is_some_and(|comma_token| comma_token.is_mark(mark!(","))) {
+            let mut value_token = rest_tokens.next();
+            if value_token.is_some_and(|sign_token| {
+                sign_token.is_mark(mark!("-")) || sign_token.is_mark(mark!("+"))
+            }) {
+                value_token = rest_tokens.next().filter(|number_token| {
+                    matches!(
+                        number_token.token_kind,
+                        DirectKind::IntegerLiteral | DirectKind::FloatLiteral
+                    )
+                });
+            }
+            let Some(value_token) = value_token else {
+                return false;
+            };
+            match value_token.token_kind {
+                DirectKind::VariableSlot
+                | DirectKind::IntegerLiteral
+                | DirectKind::FloatLiteral
+                | DirectKind::SourceText
+                | DirectKind::OwnedText => {}
+                DirectKind::NameWord
+                    if ["true", "false", "null"].iter().any(|constant_name| {
+                        constant_name.eq_ignore_ascii_case(self.find_name_text(value_token))
+                    }) => {}
+                // The comma after the last value.
+                DirectKind::PunctuationMark => return value_token.is_mark(mark!(")")),
+                _ => return false,
+            }
+            next_token = rest_tokens.next();
+        }
+        next_token.is_some_and(|close_token| close_token.is_mark(mark!(")")))
+    }
+
     /// The values of a call of a function on arrays, up to its `)`, looked
     /// at where they are when it runs ([`CodeInstruction::CallArray`]).
     fn read_array_call(
@@ -2635,7 +2674,7 @@ impl DirectReader<'_, '_> {
             let argument_value = self.read_expression(None)?;
             let argument_compiled = self.finish_value(argument_value)?;
             // What comes after a variable may change it.
-            let stays_variable = argument_index + 1 == argument_count || reads_late;
+            let stays_variable = reads_late || self.are_rest_simple();
             if argument_index == 0
                 && function_number == FORMAT_TEXT_FUNCTION
                 && let Some(ScriptConstant::TextBytes(format_bytes)) = self

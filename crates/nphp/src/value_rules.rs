@@ -7061,6 +7061,7 @@ mod value_rules_tests {
                 GREATEST_PAIR_FUNCTION => Some("max"),
                 NAMED_KEY_FUNCTION | UNSET_KEY_FUNCTION => Some("array_key_exists"),
                 NAMED_SEARCH_FUNCTION | UNSET_SEARCH_FUNCTION => Some("in_array"),
+                SCAN_VARIABLES_FUNCTION => Some("sscanf"),
                 _ => listed_name,
             };
             assert_eq!(
