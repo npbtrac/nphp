@@ -1032,7 +1032,7 @@ pub struct PackedText {
 }
 
 impl PackedText {
-    const MOST_BYTES: usize = 16;
+    pub const MOST_BYTES: usize = 16;
 
     /// Adds a string: `false`, with nothing done, when it has no room.
     #[inline(always)]

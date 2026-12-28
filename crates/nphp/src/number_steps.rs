@@ -985,7 +985,8 @@ enum NumberStep {
     /// [`NumberStep::JoinParts`] of one side of the `===` or `!==` that
     /// is the next step, a temporary value nothing else reads (`$label
     /// === 'label ' . $number`): both steps at once, with no string
-    /// made, when the string is short and the other side is one.
+    /// made, when the string is short and the other side is one. The next
+    /// step may be a jump too (`if (trim($name) === "item $number")`).
     JoinComparedParts {
         part_count: u8,
         target_slot: StepSlot,
@@ -2729,7 +2730,9 @@ fn is_aside_step(run_instruction: &RunInstruction) -> bool {
     #[cfg(not(nphp_runtime))]
     if let RunInstruction::CallArray { function_place, .. } = *run_instruction {
         let function_number = find_array_number(function_place);
-        return function_number != PICK_KEYS_FUNCTION && !is_text_function(function_number);
+        return function_number != PICK_KEYS_FUNCTION
+            && (crate::value_rules::is_part_function(function_number)
+                || !is_text_function(function_number));
     }
     matches!(
         run_instruction,
@@ -6450,12 +6453,20 @@ fn create_join_step(
             part_items: step_parts,
         });
     }
-    if let Some(&RunInstruction::CompareSlotsInto {
-        is_side_joined: true,
-        left_slot,
-        right_slot,
-        ..
-    }) = next_step
+    if let Some(
+        &RunInstruction::CompareSlotsInto {
+            is_side_joined: true,
+            left_slot,
+            right_slot,
+            ..
+        }
+        | &RunInstruction::JumpCompareSlots {
+            is_side_joined: true,
+            left_slot,
+            right_slot,
+            ..
+        },
+    ) = next_step
         && (left_slot == target_slot) != (right_slot == target_slot)
     {
         return Some(NumberStep::JoinComparedParts {
@@ -7372,15 +7383,25 @@ fn run_aside_step(
                 argument_count: argument_count.into(),
                 is_strict: call_bits & STRICT_CALL_BIT != 0,
             };
-            // Never read: `array_rand` is no step of this loop.
-            let mut unused_source = RandomSource::create_from_seed(0);
-            let given_value = call_quick_target(
-                array_call,
-                (&mut *slot_cells, target_slot),
-                constant_values,
-                argument_items,
-                &mut unused_source,
-            )?;
+            let given_value = if is_text_function(array_call.function_number) {
+                super::call_text_operands(
+                    slot_cells,
+                    constant_values,
+                    target_slot,
+                    array_call,
+                    argument_items,
+                )?
+            } else {
+                // Never read: `array_rand` is no step of this loop.
+                let mut unused_source = RandomSource::create_from_seed(0);
+                call_quick_target(
+                    array_call,
+                    (&mut *slot_cells, target_slot),
+                    constant_values,
+                    argument_items,
+                    &mut unused_source,
+                )?
+            };
             release_call_operands(slot_cells, argument_items, call_bits);
             slot_cells[target_slot as usize].write_over(given_value);
             return Some(step_index + 1);
@@ -8230,6 +8251,39 @@ fn join_many_parts(
                 .get_mut(compared_target as usize)?
                 .put_boolean(is_same == (comparison_operator == ComparisonOperator::IsIdentical));
             return Some(step_index + 2);
+        }
+    }
+    // Not back to an earlier step: that one looks at the time.
+    if let Some(&RunInstruction::JumpCompareSlots {
+        is_side_joined: true,
+        comparison_operator,
+        jump_when,
+        left_slot,
+        right_slot,
+        target_index,
+        ..
+    }) = aside_source.step_items.get(own_index + 1)
+        && target_index as usize > own_index
+    {
+        let compared_slot = if left_slot == *target_slot {
+            right_slot
+        } else {
+            left_slot
+        };
+        if let ScriptValue::TextString(compared_text) = slot_cells.get(compared_slot as usize)?
+            && let Some(is_same) = compare_many_parts(
+                slot_cells,
+                aside_source.constant_values,
+                part_items,
+                compared_text,
+            )
+        {
+            let is_true = is_same == (comparison_operator == ComparisonOperator::IsIdentical);
+            return Some(if is_true == jump_when {
+                target_index as usize - aside_source.first_index
+            } else {
+                step_index + 2
+            });
         }
     }
     join_known_parts(
@@ -10789,6 +10843,29 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
                     write_truth!(compared_target, is_same == (true_mask & 0b010 != 0));
                     step_place = pass_steps!(2);
                     go_on!();
+                }
+                if let NumberStep::JumpEqualSlot {
+                    is_identical: true,
+                    left_slot,
+                    right_slot,
+                    equal_index,
+                    other_index,
+                } = *pass_steps!(1).read_step()
+                    && let Some(is_same) = compare_joined_parts(
+                        slot_cells,
+                        aside_source.constant_values,
+                        part_items,
+                        if left_slot == target_slot {
+                            right_slot
+                        } else {
+                            left_slot
+                        },
+                    )
+                {
+                    check_time!();
+                    // The jump is the next step's.
+                    this_place = pass_steps!(1);
+                    go_to_either!(is_same, equal_index, other_index)
                 }
                 if !join_known_parts(
                     slot_cells,

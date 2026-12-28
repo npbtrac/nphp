@@ -504,6 +504,7 @@ impl NumberRoutine {
             WRAP_WORDS_FUNCTION: 2,
             WRAP_WORDS_FUNCTION: 3,
             BREAK_LINES_FUNCTION: 1,
+            BREAK_LINES_FUNCTION: 2,
             SPLIT_CHUNKS_FUNCTION: 2,
             SPLIT_CHUNKS_FUNCTION: 3,
             JOIN_ITEMS_ALIAS_FUNCTION: 1,
@@ -512,13 +513,20 @@ impl NumberRoutine {
             SPLIT_TEXT_FUNCTION: 3,
             LIST_PIECES_FUNCTION: 1,
             LIST_PIECES_FUNCTION: 2,
+            SHUFFLE_TEXT_FUNCTION: 1,
             INCREMENT_TEXT_FUNCTION: 1,
             DECREMENT_TEXT_FUNCTION: 1,
             COUNT_ALIKE_FUNCTION: 2,
             MEASURE_DISTANCE_FUNCTION: 2,
             SOUND_CODE_FUNCTION: 1,
             PHONE_CODE_FUNCTION: 1,
+            PHONE_CODE_FUNCTION: 2,
             ROTATE_LETTERS_FUNCTION: 1,
+            REORDER_HEBREW_FUNCTION: 1,
+            STRIP_TAGS_FUNCTION: 1,
+            STRIP_TAGS_FUNCTION: 2,
+            READ_FIELDS_FUNCTION: 1,
+            MEASURE_ALIKE_FUNCTION: 3,
         }))
     }
 

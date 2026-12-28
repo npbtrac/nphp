@@ -540,6 +540,75 @@ impl KeyLengths {
     }
 }
 
+/// The most pairs [`translate_few_pairs`] takes.
+const FEW_PAIRS: usize = 4;
+
+/// [`translate_pairs`] for a few pairs of strings, whose keys are compared
+/// where they may be, longest first; `None`, with nothing done, for others.
+#[inline(always)]
+fn translate_few_pairs(text_bytes: &[u8], pair_list: ArrayView<'_>) -> Option<GivenItem> {
+    let mut pair_items: [(&[u8], &[u8]); FEW_PAIRS] = [(b"", b""); FEW_PAIRS];
+    let mut pair_count = 0;
+    let mut next_place = pair_list.find_next_place(0);
+    while let Some(place_index) = next_place {
+        next_place = pair_list.find_next_place(place_index + 1);
+        let crate::array_blocks::ArrayKey::TextKey(key_bytes) =
+            pair_list.find_place_key(place_index)
+        else {
+            return None;
+        };
+        let ValueView::TextBytes(replacing_bytes) = pair_list
+            .find_place_value(place_index)?
+            .see_through()
+            .view_value()
+        else {
+            return None;
+        };
+        if key_bytes.is_empty() {
+            return None;
+        }
+        let mut pair_index = pair_count;
+        while pair_index > 0 && pair_items[pair_index - 1].0.len() < key_bytes.len() {
+            pair_items[pair_index] = pair_items[pair_index - 1];
+            pair_index -= 1;
+        }
+        pair_items[pair_index] = (key_bytes, replacing_bytes);
+        pair_count += 1;
+    }
+    let pair_items = &pair_items[..pair_count];
+    let mut text_maker = TextMaker::create_maker();
+    let mut copied_count = 0;
+    for block_offset in (0..text_bytes.len()).step_by(16) {
+        let mut found_places = find_any_places(
+            text_bytes,
+            block_offset,
+            pair_items.iter().map(|(key_bytes, _)| key_bytes[0]),
+        );
+        while found_places != 0 {
+            let byte_offset = block_offset + found_places.trailing_zeros() as usize;
+            found_places &= found_places - 1;
+            // Part of what was replaced already.
+            if byte_offset < copied_count {
+                continue;
+            }
+            let left_bytes = &text_bytes[byte_offset..];
+            if let Some((key_bytes, replacing_bytes)) = pair_items
+                .iter()
+                .find(|(key_bytes, _)| left_bytes.starts_with(key_bytes))
+            {
+                text_maker.push_bytes(&text_bytes[copied_count..byte_offset]);
+                text_maker.push_bytes(replacing_bytes);
+                copied_count = byte_offset + key_bytes.len();
+            }
+        }
+    }
+    if copied_count == 0 {
+        return Some(copy_text(text_bytes).ok_or_else(fail_text));
+    }
+    text_maker.push_bytes(&text_bytes[copied_count..]);
+    Some(text_maker.finish_text())
+}
+
 /// `strtr` with an array: at each place the longest key that is there is
 /// replaced, and what was put there isn't looked at again.
 #[inline(never)]
@@ -549,6 +618,11 @@ fn translate_pairs(
     notice_list: &NoticeList,
     give_notices: &mut dyn FnMut(&NoticeList),
 ) -> GivenItem {
+    if (2..=FEW_PAIRS).contains(&pair_list.count_elements())
+        && let Some(given_item) = translate_few_pairs(text_bytes, pair_list)
+    {
+        return given_item;
+    }
     let warn_empty = || {
         notice_list.add_notice(ValueNotice::TextCall(TextNotice::CallWarning(
             "strtr",

@@ -4539,6 +4539,8 @@ enum RunInstruction {
     JumpCompareSlots {
         comparison_operator: ComparisonOperator,
         jump_when: bool,
+        /// As in [`RunInstruction::CompareSlotsInto`].
+        is_side_joined: bool,
         /// Which of below, equal and above jump ([`create_jump_mask`]).
         jump_mask: u8,
         left_slot: u32,
@@ -9409,6 +9411,7 @@ impl<'run> ScriptInterpreter<'run> {
                     left_slot,
                     right_slot,
                     target_index,
+                    ..
                 } => match read_number_pair(
                     &self.slot_cells[left_slot as usize],
                     &self.slot_cells[right_slot as usize],
@@ -15640,9 +15643,13 @@ impl<'run> ScriptInterpreter<'run> {
         };
         #[cfg(not(nphp_runtime))]
         if is_text_function(array_call.function_number) {
-            if let Some(given_value) =
-                self.call_text_quickly(target_slot, array_call, argument_items)
-            {
+            if let Some(given_value) = call_text_operands(
+                &mut self.slot_cells,
+                self.constant_values,
+                target_slot,
+                array_call,
+                argument_items,
+            ) {
                 release_call_operands(&mut self.slot_cells, argument_items, call_bits);
                 self.write_slot(target_slot, given_value);
                 return Ok(());
@@ -15697,56 +15704,6 @@ impl<'run> ScriptInterpreter<'run> {
         };
         release_call_operands(&mut self.slot_cells, argument_items, call_bits);
         self.give_call_result(target_slot, given_value)
-    }
-
-    /// [`call_quick_text`] with the values of a call's operands. A short
-    /// string only the target has is made that of the new one.
-    #[cfg(not(nphp_runtime))]
-    #[inline(always)]
-    fn call_text_quickly(
-        &mut self,
-        target_slot: u32,
-        text_call: ArrayCall,
-        argument_items: &[PartOperand],
-    ) -> Option<ScriptValue> {
-        let reads_target = argument_items
-            .iter()
-            .any(|argument_operand| argument_operand.find_slot() == Some(target_slot));
-        let mut spare_value = match &mut self.slot_cells[target_slot as usize] {
-            target_cell @ ScriptValue::TextString(_) if !reads_target => target_cell.take_value(),
-            _ => ScriptValue::NoValue,
-        };
-        let mut argument_cells = [&ScriptValue::NoValue; SHORT_ARGUMENT_COUNT];
-        for (argument_cell, argument_operand) in argument_cells.iter_mut().zip(argument_items) {
-            *argument_cell = match argument_operand.find_slot() {
-                Some(slot_index) => &self.slot_cells[slot_index as usize],
-                None => &self.constant_values[argument_operand.find_constant_index()],
-            };
-        }
-        let has_values = argument_cells[..argument_items.len()]
-            .iter()
-            .all(|argument_cell| !matches!(argument_cell, ScriptValue::NoValue));
-        let given_item = has_values.then_some(()).and_then(|()| {
-            call_quick_text(
-                text_call,
-                |argument_index| {
-                    view_argument(argument_cells[argument_index as usize % SHORT_ARGUMENT_COUNT])
-                },
-                |made_bytes| {
-                    if let ScriptValue::TextString(spare_text) = &mut spare_value
-                        && (spare_text.replace_short(&[made_bytes], made_bytes.len())
-                            || spare_text.replace_long(&[made_bytes], made_bytes.len()))
-                    {
-                        return Some(spare_value.take_value());
-                    }
-                    TextValue::copy_bytes(made_bytes).map(ScriptValue::TextString)
-                },
-            )
-        });
-        if given_item.is_none() && !matches!(spare_value, ScriptValue::NoValue) {
-            self.slot_cells[target_slot as usize] = spare_value;
-        }
-        given_item
     }
 
     /// Calls a function of an extension with the values of these slots,
@@ -21198,7 +21155,11 @@ fn compare_joined_parts(
     let ScriptValue::TextString(compared_text) = slot_cells.get(usize::from(compared_slot))? else {
         return None;
     };
-    if let Some(packed_text) = pack_known_parts(slot_cells, constant_values, part_items) {
+    // A longer one is compared part by part at once, but for `eval`'s code,
+    // which has only this way.
+    if (cfg!(nphp_runtime) || compared_text.find_bytes().len() <= PackedText::MOST_BYTES)
+        && let Some(packed_text) = pack_known_parts(slot_cells, constant_values, part_items)
+    {
         return Some(packed_text.is_text(compared_text));
     }
     #[cfg(not(nphp_runtime))]
@@ -22410,13 +22371,22 @@ fn mark_joined_compares(
                     ..
                 },
             ),
-            Some(&RunInstruction::CompareSlotsInto {
-                comparison_operator:
-                    ComparisonOperator::IsIdentical | ComparisonOperator::NotIdentical,
-                left_slot,
-                right_slot,
-                ..
-            }),
+            Some(
+                &RunInstruction::CompareSlotsInto {
+                    comparison_operator:
+                        ComparisonOperator::IsIdentical | ComparisonOperator::NotIdentical,
+                    left_slot,
+                    right_slot,
+                    ..
+                }
+                | &RunInstruction::JumpCompareSlots {
+                    comparison_operator:
+                        ComparisonOperator::IsIdentical | ComparisonOperator::NotIdentical,
+                    left_slot,
+                    right_slot,
+                    ..
+                },
+            ),
         ) = (
             run_instruction_items.get(compare_index - 1),
             run_instruction_items.get(compare_index),
@@ -22432,8 +22402,10 @@ fn mark_joined_compares(
         let read_counts = read_counts
             .get_or_insert_with(|| count_slot_reads(code_block, inline_site_items, variable_count));
         if read_counts.get((target_slot - variable_count) as usize) == Some(&1)
-            && let Some(RunInstruction::CompareSlotsInto { is_side_joined, .. }) =
-                run_instruction_items.get_mut(compare_index)
+            && let Some(
+                RunInstruction::CompareSlotsInto { is_side_joined, .. }
+                | RunInstruction::JumpCompareSlots { is_side_joined, .. },
+            ) = run_instruction_items.get_mut(compare_index)
         {
             *is_side_joined = true;
         }
@@ -26693,6 +26665,7 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             right_operand: ValueOperand::SlotValue(right_slot),
             target_index,
         } => RunInstruction::JumpCompareSlots {
+            is_side_joined: false,
             comparison_operator,
             jump_when,
             jump_mask: create_jump_mask(comparison_operator, jump_when),
@@ -26755,6 +26728,7 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             right_operand: ValueOperand::SlotValue(right_slot),
             target_index,
         } => RunInstruction::JumpCompareSlots {
+            is_side_joined: false,
             comparison_operator: ComparisonOperator::IsLess,
             jump_when: true,
             jump_mask: create_jump_mask(ComparisonOperator::IsLess, true),
@@ -27357,6 +27331,129 @@ fn give_text_value<'value>(
             ))
         }
     }
+}
+
+/// [`call_quick_text`] with the values of a call's operands. A short
+/// string only the target has is made that of the new one.
+///
+/// Calls of more values than a step of the loop of numbers has room for
+/// (`direct_calls.rs`) have their code here, made for the function; all
+/// others share one.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn call_text_operands(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    target_slot: u32,
+    text_call: ArrayCall,
+    argument_items: &[PartOperand],
+) -> Option<ScriptValue> {
+    use crate::value_rules::{
+        COUNT_REPLACED_ANY_CASE_FUNCTION, COUNT_REPLACED_FUNCTION, PAD_TEXT_FUNCTION,
+        WRAP_WORDS_FUNCTION,
+    };
+    macro_rules! pick_call {
+        ($($function_name:ident: $count:literal,)*) => {
+            match (text_call.function_number, text_call.argument_count) {
+                $(($function_name, $count) => {
+                    return call_known_text::<{ $function_name }, $count>(
+                        slot_cells,
+                        constant_values,
+                        target_slot,
+                        argument_items,
+                    );
+                })*
+                _ => {}
+            }
+        };
+    }
+    pick_call! {
+        PAD_TEXT_FUNCTION: 4,
+        WRAP_WORDS_FUNCTION: 4,
+        COUNT_REPLACED_FUNCTION: 4,
+        COUNT_REPLACED_ANY_CASE_FUNCTION: 4,
+    }
+    give_text_operands(
+        slot_cells,
+        constant_values,
+        target_slot,
+        text_call,
+        argument_items,
+    )
+}
+
+/// [`give_text_operands`] made for one function with that many values.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn call_known_text<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    target_slot: u32,
+    argument_items: &[PartOperand],
+) -> Option<ScriptValue> {
+    let text_call = ArrayCall {
+        function_number: FUNCTION_NUMBER,
+        argument_count: ARGUMENT_COUNT,
+        // The quick rules take values of the right types alone.
+        is_strict: false,
+    };
+    give_text_operands(
+        slot_cells,
+        constant_values,
+        target_slot,
+        text_call,
+        argument_items,
+    )
+}
+
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn give_text_operands(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    target_slot: u32,
+    text_call: ArrayCall,
+    argument_items: &[PartOperand],
+) -> Option<ScriptValue> {
+    let argument_items = argument_items.get(..text_call.argument_count as usize)?;
+    let reads_target = argument_items
+        .iter()
+        .any(|argument_operand| argument_operand.find_slot() == Some(target_slot));
+    let mut spare_value = match &mut slot_cells[target_slot as usize] {
+        target_cell @ ScriptValue::TextString(_) if !reads_target => target_cell.take_value(),
+        _ => ScriptValue::NoValue,
+    };
+    let mut argument_cells = [&ScriptValue::NoValue; SHORT_ARGUMENT_COUNT];
+    for (argument_cell, argument_operand) in argument_cells.iter_mut().zip(argument_items) {
+        *argument_cell = match argument_operand.find_slot() {
+            Some(slot_index) => &slot_cells[slot_index as usize],
+            None => &constant_values[argument_operand.find_constant_index()],
+        };
+    }
+    let has_values = argument_cells[..argument_items.len()]
+        .iter()
+        .all(|argument_cell| !matches!(argument_cell, ScriptValue::NoValue));
+    let given_item = has_values.then_some(()).and_then(|()| {
+        call_quick_text(
+            text_call,
+            |argument_index| {
+                view_argument(argument_cells[argument_index as usize % SHORT_ARGUMENT_COUNT])
+            },
+            |made_bytes| {
+                if let ScriptValue::TextString(spare_text) = &mut spare_value
+                    && (spare_text.replace_short(&[made_bytes], made_bytes.len())
+                        || spare_text.replace_long(&[made_bytes], made_bytes.len()))
+                {
+                    return Some(spare_value.take_value());
+                }
+                TextValue::copy_bytes(made_bytes).map(ScriptValue::TextString)
+            },
+        )
+    });
+    if given_item.is_none() && !matches!(spare_value, ScriptValue::NoValue) {
+        slot_cells[target_slot as usize] = spare_value;
+    }
+    given_item
 }
 
 #[cfg(test)]

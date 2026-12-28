@@ -32,6 +32,34 @@ fn read_block(text_bytes: &[u8], start_offset: usize) -> __m128i {
     }
 }
 
+/// A bit for each of the 16 places from `start_offset` on where one of
+/// these bytes is in the string.
+#[inline(always)]
+pub(crate) fn find_any_places(
+    text_bytes: &[u8],
+    start_offset: usize,
+    searched_bytes: impl Iterator<Item = u8>,
+) -> u32 {
+    let text_block = read_block(text_bytes, start_offset);
+    // Safety: every x86-64 processor has these.
+    let same_places = unsafe {
+        let same_block = searched_bytes.fold(_mm_setzero_si128(), |same_block, searched_byte| {
+            _mm_or_si128(
+                same_block,
+                _mm_cmpeq_epi8(text_block, _mm_set1_epi8(searched_byte as i8)),
+            )
+        });
+        _mm_movemask_epi8(same_block) as u32
+    };
+    // The zeros after the string's end are none of its bytes.
+    let left_count = text_bytes.len().saturating_sub(start_offset);
+    if left_count < BLOCK_SIZE {
+        same_places & ((1 << left_count) - 1)
+    } else {
+        same_places
+    }
+}
+
 /// Up to 7 bytes, and zeros.
 #[inline(always)]
 fn read_short_word(short_bytes: &[u8]) -> u64 {

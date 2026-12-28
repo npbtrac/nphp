@@ -403,4 +403,11 @@ create_part_entries! {
     extern "C" fn nphp_sound_code_part(SOUND_CODE_FUNCTION);
     extern "C" fn nphp_phone_code_part(PHONE_CODE_FUNCTION);
     extern "C" fn nphp_rotate_letters_part(ROTATE_LETTERS_FUNCTION);
+    extern "C" fn nphp_shuffle_text_part(SHUFFLE_TEXT_FUNCTION);
+    extern "C" fn nphp_strip_tags_part(STRIP_TAGS_FUNCTION);
+    extern "C" fn nphp_reorder_hebrew_part(REORDER_HEBREW_FUNCTION);
+    extern "C" fn nphp_read_fields_part(READ_FIELDS_FUNCTION);
+    extern "C" fn nphp_count_replaced_part(COUNT_REPLACED_FUNCTION);
+    extern "C" fn nphp_count_replaced_any_case_part(COUNT_REPLACED_ANY_CASE_FUNCTION);
+    extern "C" fn nphp_measure_alike_part(MEASURE_ALIKE_FUNCTION);
 }
