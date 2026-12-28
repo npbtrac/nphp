@@ -1644,3 +1644,47 @@ other
         ),
     );
 }
+
+/// The array's own pointer past the end of a list that is made a table
+/// ([`pointer_past_end.php`](../../../comparison/same_output/pointer_past_end.php)
+/// has more): it keeps its number, as in PHP, and is at an element again
+/// only when there are as many.
+#[test]
+fn keep_pointer_past_end() {
+    check_answer(
+        "pointer-past-end",
+        &[(
+            "main.php",
+            r#"<?php
+for ($first_key = 1; $first_key <= 9; $first_key++) {
+    $key_items = [$first_key => 1];
+    next($key_items);
+    $key_items[] = true;
+    echo key($key_items) ?? 'none', ' ';
+}
+$grown_items = [3 => 1, 7 => 2];
+end($grown_items);
+next($grown_items);
+echo "\n";
+for ($added_count = 0; $added_count < 9; $added_count++) {
+    next($grown_items);
+    prev($grown_items);
+    $grown_items[] = $added_count;
+    echo key($grown_items) ?? 'none', ' ';
+}
+$text_items = [2 => 1];
+next($text_items);
+$text_items['name'] = 2;
+echo "\n", key($text_items) ?? 'none', ' ';
+$text_items[] = 3;
+$text_items[] = 4;
+echo key($text_items), "\n";
+"#,
+        )],
+        (
+            0,
+            "2 3 4 5 6 7 none 9 10 \nnone none none none none none 14 15 16 \nnone 4\n",
+            "",
+        ),
+    );
+}

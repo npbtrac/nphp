@@ -3901,14 +3901,15 @@ impl ArrayValue {
 
     /// Makes an array another use of which has its pointer past the end one
     /// of its own, with the pointer at the start again: PHP's copy.
+    #[inline(always)]
     pub fn leave_end(&mut self) -> Result<(), ArrayFailure> {
-        let array_view = self.find_view();
-        if array_view.count_elements() != 0
-            && array_view.find_header().pointer_place as usize >= array_view.count_places()
-        {
-            self.make_own()?;
+        let array_header = self.find_view().find_header();
+        // At the first element in almost every array, and in each that has
+        // no element: one test.
+        if array_header.pointer_place == 0 || array_header.pointer_place < array_header.used_count {
+            return Ok(());
         }
-        Ok(())
+        self.make_own()
     }
 
     /// `current`, `next` and the others where they are quick
@@ -3967,8 +3968,15 @@ impl ArrayValue {
             PointerUse::MoveLast => find_last_place(used_count),
             PointerUse::ReadValue | PointerUse::ReadPosition | PointerUse::ReadKey => return Ok(()),
         };
+        // Past the end, `next` and `prev` leave the pointer where it is, as
+        // PHP does: it may be farther than the end ([`find_closed_end`]).
+        if start_place >= used_count && found_place.is_none() {
+            return Ok(());
+        }
         let new_place = found_place.unwrap_or(used_count);
-        if new_place != old_place {
+        // A copy that started again and came to its end is a copy still:
+        // the array it was made of may get more elements.
+        if new_place != old_place || start_place != old_place {
             self.make_own()?;
             // Safety: the header of the caller's own array.
             unsafe { (*self.header_address.as_ptr()).pointer_place = new_place as u32 };
@@ -4940,13 +4948,16 @@ impl ArrayValue {
     /// PHP makes the array the variable's own before it looks, and its
     /// copy of an array with no element is a new array
     /// ([`Self::renew_shared_empty`]). Seen only where the array was a
-    /// table, or a list PHP had more room for, before it was emptied.
+    /// table, or a list PHP had more room for, before it was emptied; and
+    /// in one with elements only where its own pointer is past its end,
+    /// as the pointer of the copy is not ([`Self::leave_end`]).
     #[cold]
     #[inline(never)]
     pub fn renew_old_empty(&mut self) -> Result<(), ArrayFailure> {
         if self.find_view().is_new_empty() {
             return Ok(());
         }
+        self.leave_end()?;
         self.renew_shared_empty()
     }
 
@@ -5362,8 +5373,10 @@ impl ArrayValue {
             for place_index in new_place..(*array_header).used_count as usize {
                 item_start.add(place_index).write(ItemValue::NO_VALUE);
             }
+            let new_pointer =
+                new_pointer.unwrap_or_else(|| find_closed_end(&*array_header, new_place));
             (*array_header).used_count = new_place as u32;
-            (*array_header).pointer_place = new_pointer.unwrap_or(new_place) as u32;
+            (*array_header).pointer_place = new_pointer as u32;
             self.clear_index();
             self.fill_index(new_place);
         }
@@ -5646,14 +5659,14 @@ impl ArrayValue {
             (*new_header).used_count = new_place as u32;
             (*new_header).element_count = new_place as u32;
             // Past the end, PHP's copy of a shared array starts again.
-            let end_pointer = if old_view.find_header().use_count != 1
-                && old_pointer >= old_view.count_places()
-            {
-                0
-            } else {
-                new_place
-            };
-            (*new_header).pointer_place = new_pointer.unwrap_or(end_pointer) as u32;
+            let new_pointer = new_pointer.unwrap_or_else(|| {
+                if old_view.find_header().use_count != 1 && old_pointer >= old_view.count_places() {
+                    0
+                } else {
+                    find_closed_end(old_view.find_header(), new_place)
+                }
+            });
+            (*new_header).pointer_place = new_pointer as u32;
             (*new_header).next_key = old_view.find_header().next_key;
             if is_table {
                 // A list's keys are whole numbers; a table's are what
@@ -5795,8 +5808,27 @@ fn move_walks(
     );
 }
 
-/// The room for one element more than `element_count`: the next power of
-/// two, [`FIRST_ROOM`] at least, and never less than there was.
+/// Where an array's own pointer that is past its end stays when the places
+/// that hold nothing are closed up and `new_count` places are left.
+///
+/// PHP moves only a pointer that is before an element: one past the end
+/// keeps its number (`zend_hash_rehash` in PHP's `Zend/zend_hash.c`). A
+/// list has the places PHP's array has, so when a table is made of it the
+/// pointer is as far past the new end as places were closed up, and the
+/// elements added next are before it until they are as many. A table's
+/// places are closed up when its own room is full, which is not when PHP's
+/// is, nor the same in both modes: the pointer stays as far from the end
+/// as it was, so no script can tell when that was.
+#[cold]
+fn find_closed_end(array_header: &ArrayHeader, new_count: usize) -> usize {
+    let old_pointer = array_header.pointer_place;
+    if array_header.block_form & TABLE_FORM == 0 {
+        old_pointer as usize
+    } else {
+        new_count + old_pointer.saturating_sub(array_header.used_count) as usize
+    }
+}
+
 /// The room PHP's own array has for a list (its `nTableSize`): 8 places
 /// at least, and twice as many each time the list outgrew it, however
 /// short it was made since. nphp's blocks have the room they need, but
@@ -5813,6 +5845,8 @@ fn find_php_room(array_header: &ArrayHeader) -> u64 {
         .max(FIRST_PHP_ROOM)
 }
 
+/// The room for one element more than `element_count`: the next power of
+/// two, [`FIRST_ROOM`] at least, and never less than there was.
 fn find_grown_room(element_count: u32, room_count: u32) -> u32 {
     (element_count + 1)
         .next_power_of_two()
