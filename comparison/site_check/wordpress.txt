@@ -1,4 +1,4 @@
-Missing in nphp: 447 functions, 53 classes, 179 constants, 2 settings
+Missing in nphp: 431 functions, 53 classes, 179 constants, 2 settings
 Core:
   function class_alias: 36 files, first wp-includes/Requests/src/Autoload.php:181
   function class_exists: 173 files, first wp-admin/includes/ajax-actions.php:1611
@@ -131,7 +131,6 @@ standard:
   function fileowner: 3 files, first wp-admin/includes/class-wp-filesystem-direct.php:255
   function fileperms: 6 files, first wp-admin/includes/class-wp-filesystem-direct.php:179
   function filesize: 16 files, first wp-admin/includes/class-pclzip.php:2170
-  function floatval: 5 files, first wp-includes/ID3/module.audio-video.quicktime.php:184
   function flock: 1 file, first wp-admin/includes/misc.php:182
   function flush: 6 files, first wp-admin/includes/class-bulk-upgrader-skin.php:237
   function fopen: 35 files, first wp-admin/includes/class-ftp.php:563
@@ -150,7 +149,6 @@ standard:
   function gethostbyname: 4 files, first wp-admin/includes/class-ftp.php:286
   function getimagesize: 3 files, first wp-includes/media.php:5903
   function getimagesizefromstring: 2 files, first wp-includes/ID3/getid3.lib.php:1514
-  function gettype: 36 files, first wp-admin/includes/class-pclzip.php:559
   function glob: 9 files, first wp-admin/includes/class-language-pack-upgrader.php:432
   function header: 56 files, first wp-admin/admin-ajax.php:27
   function header_remove: 3 files, first wp-includes/class-wp.php:574
@@ -165,25 +163,12 @@ standard:
   function ignore_user_abort: 2 files, first wp-cron.php:19
   function image_type_to_mime_type: 4 files, first wp-includes/ID3/module.audio-video.asf.php:2220
   function implode: 263 files, first wp-admin/authorize-application.php:87
-  function intval: 18 files, first wp-admin/includes/class-wp-filesystem-base.php:374
   function ip2long: 2 files, first wp-admin/includes/class-ftp.php:292
   function iptcparse: 1 file, first wp-admin/includes/image.php:874
-  function is_array: 314 files, first wp-admin/customize.php:89
-  function is_bool: 25 files, first wp-admin/includes/class-wp-debug-data.php:1886
-  function is_countable: 2 files, first wp-includes/canonical.php:339
   function is_dir: 28 files, first wp-admin/includes/class-ftp.php:664
   function is_file: 27 files, first wp-admin/admin.php:270
-  function is_float: 7 files, first wp-includes/IXR/class-IXR-introspectionserver.php:111
-  function is_int: 69 files, first wp-admin/includes/class-ftp.php:281
-  function is_integer: 1 file, first wp-includes/ID3/module.audio-video.quicktime.php:321
   function is_link: 1 file, first wp-admin/includes/class-pclzip.php:2029
-  function is_null: 73 files, first wp-admin/includes/ajax-actions.php:4265
-  function is_numeric: 91 files, first wp-admin/includes/ajax-actions.php:3856
-  function is_object: 91 files, first wp-admin/includes/class-custom-image-header.php:1174
   function is_readable: 30 files, first wp-admin/includes/class-pclzip.php:1395
-  function is_resource: 11 files, first wp-admin/includes/class-ftp-pure.php:128
-  function is_scalar: 33 files, first wp-admin/admin-ajax.php:31
-  function is_string: 224 files, first wp-admin/customize.php:151
   function is_uploaded_file: 1 file, first wp-admin/includes/file.php:936
   function is_writable: 15 files, first wp-admin/includes/class-wp-filesystem-direct.php:495
   function is_writeable: 1 file, first wp-admin/includes/class-pclzip.php:3755
@@ -241,7 +226,6 @@ standard:
   function serialize: 47 files, first wp-admin/includes/class-wp-site-health.php:3804
   function setcookie: 7 files, first wp-activate.php:41
   function setlocale: 1 file, first wp-includes/class-json.php:315
-  function settype: 2 files, first wp-includes/class-pop3.php:51
   function sha1: 2 files, first wp-includes/class-wp-recovery-mode-cookie-service.php:142
   function sha1_file: 1 file, first wp-includes/ID3/getid3.php:1853
   function shell_exec: 3 files, first wp-includes/ID3/getid3.lib.php:1806

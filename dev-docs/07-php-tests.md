@@ -144,8 +144,9 @@ skips and one that never ends.
 
 ## The counts
 
-After epic 21, story 1 (2026-12-26), which made 2 more pass, both in
-`ext/standard/tests`. One of `Zend/tests` now runs and counts as different
+After epic 20, story 1 (2026-12-28), which made 7 more pass: 3 in
+`ext/random/tests`, 2 in `tests/lang`, and one each in `Zend/tests` and
+`ext/standard/tests`. Epic 21, story 1 had made 2 more pass. One of `Zend/tests` now runs and counts as different
 (`bug66218.phpt`): it looks for `dl`, a function nphp doesn't have yet.
 Epic 19, story 4 had made 9 more pass. Several count as different only as
 PHP's runner turns `fatal_error_backtraces` off, a setting nphp doesn't
@@ -153,20 +154,20 @@ have yet: their messages are PHP's.
 
 | Folder | Tests | PHP passes | nphp passes | Differs | Refused | Left out |
 |---|---:|---:|---:|---:|---:|---:|
-| `Zend/tests` | 5427 | 5287 | 183 | 199 | 4905 | 140 |
-| `tests` | 895 | 757 | 83 | 14 | 660 | 138 |
-| `ext/standard/tests` | 3900 | 3208 | 11 | 9 | 3188 | 692 |
+| `Zend/tests` | 5427 | 5287 | 184 | 199 | 4904 | 140 |
+| `tests` | 895 | 757 | 85 | 14 | 658 | 138 |
+| `ext/standard/tests` | 3900 | 3208 | 12 | 9 | 3187 | 692 |
 | `ext/spl/tests` | 801 | 796 | 0 | 0 | 796 | 5 |
 | `ext/reflection/tests` | 540 | 534 | 0 | 0 | 534 | 6 |
 | `ext/pcre/tests` | 174 | 166 | 0 | 0 | 166 | 8 |
 | `ext/date/tests` | 707 | 692 | 0 | 2 | 690 | 15 |
 | `ext/json/tests` | 97 | 95 | 0 | 0 | 95 | 2 |
 | `ext/hash/tests` | 85 | 82 | 0 | 0 | 82 | 3 |
-| `ext/random/tests` | 70 | 69 | 0 | 0 | 69 | 1 |
+| `ext/random/tests` | 70 | 69 | 3 | 0 | 66 | 1 |
 | `ext/uri/tests` | 335 | 329 | 0 | 0 | 329 | 6 |
 | `ext/opcache/tests` | 998 | 952 | 24 | 4 | 924 | 46 |
 | `ext/ctype/tests` | 49 | 48 | 0 | 0 | 48 | 1 |
-| **All** | 14078 | 13015 | 301 | 228 | 12486 | 1063 |
+| **All** | 14078 | 13015 | 308 | 228 | 12479 | 1063 |
 
 With `var_dump` and `print_r` swapped for a function of the script's own,
 89 of PHP's tests that call one of epic 21's functions of story 1 print in

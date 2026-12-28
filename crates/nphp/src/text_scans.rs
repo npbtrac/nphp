@@ -10,6 +10,8 @@ use crate::value_rules::*;
 const MOST_PLACES: usize = 255;
 /// How many bytes of a number are read.
 const NUMBER_SIZE: usize = 63;
+/// No number of so many digits is too large.
+const SAFE_DIGITS: usize = 18;
 
 /// PHP's ValueError for a format.
 #[cold]
@@ -18,6 +20,7 @@ fn refuse_format(error_message: &'static str) -> FunctionFailure<'static> {
 }
 
 /// Bytes read one by one, which end with zeros.
+#[derive(Clone, Copy)]
 struct ByteReader<'text> {
     text_bytes: &'text [u8],
     text_offset: usize,
@@ -69,6 +72,27 @@ impl<'text> ByteReader<'text> {
         read_number
     }
 
+    /// The number that is next when it has up to [`SAFE_DIGITS`]; `None` for
+    /// any other, and then nothing is read.
+    #[inline(always)]
+    fn read_short_number(&mut self) -> Option<i64> {
+        let mut read_number = 0;
+        let mut digit_count = 0;
+        for &text_byte in self.text_bytes.get(self.text_offset..)? {
+            let digit_number = text_byte.wrapping_sub(b'0');
+            if digit_number > 9 {
+                break;
+            }
+            if digit_count == SAFE_DIGITS {
+                return None;
+            }
+            read_number = read_number * 10 + i64::from(digit_number);
+            digit_count += 1;
+        }
+        self.text_offset += digit_count;
+        (digit_count > 0).then_some(read_number)
+    }
+
     /// The place `<place>$` names; `None` when the format doesn't have one
     /// next, and then nothing is read.
     fn read_place(&mut self) -> Option<usize> {
@@ -92,10 +116,9 @@ fn is_space(text_byte: u8) -> bool {
 /// Whether the format is right, and how many values it reads. (PHP's
 /// `ValidateFormat`.)
 fn check_format(
-    format_bytes: &[u8],
+    mut format_reader: ByteReader<'_>,
     variable_count: usize,
 ) -> Result<usize, FunctionFailure<'static>> {
-    let mut format_reader = ByteReader::create_reader(format_bytes);
     let mut names_places = false;
     let mut counts_places = false;
     let mut place_index = 0;
@@ -265,7 +288,8 @@ pub(crate) fn scan_text(
     kept_values: Option<ArrayView<'_>>,
 ) -> Result<ItemValue, FunctionFailure<'static>> {
     let variable_count = kept_values.map_or(0, |kept_values| kept_values.count_elements());
-    let value_count = check_format(format_bytes, variable_count)?;
+    let mut format_reader = ByteReader::create_reader(format_bytes);
+    let value_count = check_format(format_reader, variable_count)?;
     let first_place = usize::from(variable_count > 0);
     let mut value_list =
         ArrayValue::create_with_room(false, value_count + first_place).ok_or_else(fail_text)?;
@@ -280,7 +304,7 @@ pub(crate) fn scan_text(
     let mut read_count = 0;
     let ends_early = scan_fields(
         &mut ByteReader::create_reader(text_bytes),
-        &mut ByteReader::create_reader(format_bytes),
+        &mut format_reader,
         &mut |place_index, scanned_value| {
             if let Some(scanned_value) = scanned_value
                 && let Some(place_item) = value_list.find_own_item(place_index + first_place)
@@ -467,6 +491,16 @@ fn scan_whole(
     if matches!(text_reader.peek_byte(), b'-' | b'+') {
         text_reader.text_offset += 1;
         left_width -= 1;
+    }
+    if format_letter == b'd'
+        && left_width > SAFE_DIGITS
+        && let Some(short_number) = text_reader.read_short_number()
+    {
+        return Some(ScannedValue::WholeNumber(if is_negative {
+            -short_number
+        } else {
+            short_number
+        }));
     }
     let mut has_digit = false;
     let mut is_too_large = false;

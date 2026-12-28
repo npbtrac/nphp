@@ -3515,6 +3515,38 @@ nine parts of epic 19 with references and in `eval-code.php`, the interpreter
 runs exactly the same number of instructions as before, and so do the compiled
 programs, but for the two with `eval` (0.5 and 0.6% more).
 
+### Epic 20, story 1: functions on types (`comparison/parts-epic-20/`)
+
+Measured on Dec 28, 2026 on the Xeon at 2.10 GHz, PHP 8.5.13 as `php -n`,
+9 rounds, in turn. "Before" is the branch below this one, which refuses
+these functions.
+
+| Script | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| `is_int`, `is_numeric`, `is_scalar` (`type-checks.php`) | 109.8 ms, 24,044 KiB | 64.1 ms (**58.4%**), 2,672 KiB (11.1%) | 27.2 ms (24.8%), 264 KiB (1.1%) |
+| `gettype`, `get_debug_type`, `settype` (`type-names.php`) | 172.3 ms, 24,004 KiB | 99.5 ms (**57.8%**), 2,860 KiB (11.9%) | 42.8 ms (24.8%), 272 KiB (1.1%) |
+| `intval`, `floatval`, `strval`, `boolval` (`value-conversions.php`) | 302.8 ms, 24,068 KiB | 133.7 ms (44.2%), 2,596 KiB (10.8%) | 88.4 ms (**29.2%**), 368 KiB (1.5%) |
+| `script-epic-20.php` with them | 1,227.9 ms, 24,264 KiB | 477.5 ms (38.9%), 3,048 KiB (12.6%) | 252.9 ms (20.6%), 476 KiB (2.0%) |
+| `script-overall.php` with them | 4,121.2 ms, 24,164 KiB | 1,879.8 ms (45.6%), 4,180 KiB (17.3%) | 1,073.8 ms (**26.1%**), 992 KiB (4.1%) |
+
+Four are over their goal (50% interpreted, 25% compiled). In
+`type-checks.php` a turn runs 683 instructions interpreted; most of the
+time goes to tests whose answer changes from turn to turn.
+
+Scripts that don't use them, before and with them:
+
+| Script | PHP (now) | Interpreter mode before | now | Compiler mode before | now |
+|---|---|---|---|---|---|
+| `script-epic-12.php` | 1,079.2 ms | 350.6 ms | 339.6 ms | 97.5 ms | 105.3 ms |
+| `script-epic-17.php` | 2,149.0 ms | 775.5 ms | 693.2 ms | 322.1 ms | 321.0 ms |
+| `script-epic-19.php` | 1,178.4 ms | 412.6 ms | 381.3 ms | 215.1 ms | 219.8 ms |
+| `script-epic-20.php` as it was | 1,092.0 ms | 435.6 ms | 436.0 ms | 219.4 ms | 196.0 ms |
+| `script-epic-21.php` | 5,632.7 ms | 1,548.5 ms | 1,535.0 ms | 1,077.8 ms | 1,041.3 ms |
+
+Compiled, `script-epic-12.php` runs the same number of instructions as before
+(952.5 million), from a file of the same size: the 8 ms come from where the
+code stands, or from the machine.
+
 ### Epic 20, story 6: functions on numbers (`comparison/parts-epic-20/`)
 
 Measured on Dec 25, 2026 on the Xeon, PHP 8.5.13 as `php -n`, 10 rounds,

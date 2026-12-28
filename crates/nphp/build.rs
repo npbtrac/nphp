@@ -36,6 +36,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(nphp_takes_spares)");
     println!("cargo::rustc-check-cfg=cfg(nphp_shares_writers)");
     println!("cargo::rustc-check-cfg=cfg(nphp_lacks_arrays)");
+    println!("cargo::rustc-check-cfg=cfg(nphp_lacks_numbers)");
     println!("cargo::rustc-check-cfg=cfg(nphp_lacks_texts)");
     println!("cargo::rerun-if-changed=used_runtime_functions.txt");
     order_hot_functions();
@@ -148,7 +149,16 @@ fn build_runtime_piece(
             "arrays_runtime" => &["--cfg", "nphp_takes_spares", "--cfg", "nphp_lacks_texts"],
             "texts_runtime" => &["--cfg", "nphp_lacks_arrays"],
             // The other pieces have none of PHP's functions on arrays, nor
-            // of those that print or format.
+            // of those that print or format, and this one has none on
+            // numbers either.
+            "native_runtime" => &[
+                "--cfg",
+                "nphp_lacks_arrays",
+                "--cfg",
+                "nphp_lacks_numbers",
+                "--cfg",
+                "nphp_lacks_texts",
+            ],
             _ => &["--cfg", "nphp_lacks_arrays", "--cfg", "nphp_lacks_texts"],
         })
         .arg(format!("runtime/{source_name}.rs"))
