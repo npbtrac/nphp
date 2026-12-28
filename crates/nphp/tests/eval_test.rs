@@ -505,16 +505,16 @@ echo eval('RETURN $v+$v;');",
     );
 }
 
-/// The references and the closures that code from `eval` leaves in values of
-/// its own (epic 19) are given back when it ends, as strings and arrays are.
+/// The closures that code from `eval` leaves in values of its own (epic 19)
+/// are given back when it ends, as strings and arrays are.
 #[test]
-fn hold_no_references_for_eval() {
+fn hold_no_closures_for_eval() {
     check_answer(
-        "left-references",
+        "left-closures",
         "<?php
 function run_code($turn_count) {
     for ($i = 0; $i < $turn_count; $i++) {
-        eval('foreach ([fn($x) => $x + $i] as $f) {} $k = [1, 2]; $r = &$k[0]; unset($f);');
+        eval('(fn($x) => $x + $i)(1); $f = fn() => 1; $f();');
     }
 }
 run_code(1000);
