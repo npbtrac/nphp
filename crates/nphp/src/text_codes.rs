@@ -147,11 +147,7 @@ fn measure_short(first_bytes: &[u8], second_bytes: &[u8]) -> i64 {
 /// The loop of [`measure_short`]: `find_places` gives a bit for each place
 /// of the second string that has a byte.
 #[inline(always)]
-fn count_changes(
-    first_bytes: &[u8],
-    second_length: usize,
-    find_places: impl Fn(u8) -> u64,
-) -> i64 {
+fn count_changes(first_bytes: &[u8], second_length: usize, find_places: impl Fn(u8) -> u64) -> i64 {
     let last_bit = second_length - 1;
     let (mut upper_places, mut lower_places) = (u64::MAX, 0u64);
     let mut whole_cost = second_length as i64;
