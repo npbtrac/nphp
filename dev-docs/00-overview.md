@@ -280,6 +280,15 @@ What differs from PHP, in both modes, until a later story or epic:
   the emptied array was a table, or a list longer than 8 elements once
   ([the rules](06-memory-design.md#an-array)). With any other variable
   on the left (`$sum = $list + $other`) the sum is PHP's;
+- the array's own pointer, past the end or on an element that was taken
+  out, of an array that is no list and lost elements: when PHP closes up
+  the places of those (it makes the array larger, or copies it), the
+  pointer may be at another element than in nphp, or at none
+  (`unset($items['b']); end($items); next($items); $items['i'] = 9;` on
+  an array with the 8 keys `'a'` to `'h'`: `key($items)` is `null` in PHP
+  and `'i'` in nphp). It depends on the room PHP's array has, which nphp
+  would need more memory to keep ([the array's own
+  pointer](06-memory-design.md#an-arrays-own-pointer));
 - a syntax error is in nphp's words: PHP's parser names the tokens it
   expects from its own grammar;
 - a function declared twice in an included file is refused before
@@ -1988,7 +1997,8 @@ holds, `nan_arrays.php` for arrays with `NAN` in them,
 taken out and written back, in lists, lists with holes, arrays with
 string keys, arrays written with keys, copies, sums, and arrays written
 again over a long list in a loop; story 4: `array_walks.php` and
-`array_pointer.php`; story 5: `array_taking.php` and
+`array_pointer.php`, and `pointer_past_end.php` for elements added while
+the pointer is past the end; story 5: `array_taking.php` and
 `array_spreading.php`, and, for what nphp knows of an array the script
 has just written, `known_arrays.php`, `built_arrays.php` and
 `listed_values.php`; story 6: `globals_by_key.php`,
