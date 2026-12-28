@@ -109,6 +109,9 @@ pub struct CodeAssembler {
 /// them, or ends where one does, again each time it runs, which made the
 /// same loop 15 % slower when what came before it grew.
 const CODE_LINE_SIZE: usize = 32;
+/// The longest loop, in bytes of code, whose jumps are kept in such lines:
+/// about what those processors have room for, 1,536 of their operations.
+const LONGEST_LINED_LOOP: usize = 4096;
 /// The sizes of `jcc rel32`, of `jmp rel32`, and of both with one byte of
 /// offset.
 const CONDITIONAL_JUMP_SIZE: usize = 6;
@@ -886,8 +889,8 @@ impl CodeAssembler {
     }
 
     /// Puts the cold code after the rest: every position is one of
-    /// `code_bytes` then.
-    fn join_cold_code(&mut self) {
+    /// `code_bytes` then. Gives where it starts.
+    fn join_cold_code(&mut self) -> usize {
         assert!(!self.is_cold, "cold code was ended");
         let hot_size = self.code_bytes.len();
         let cold_bytes = std::mem::take(&mut self.cold_bytes);
@@ -910,6 +913,7 @@ impl CodeAssembler {
         for (fixup_offset, _) in &mut self.runtime_fixups {
             place_position(fixup_offset);
         }
+        hot_size
     }
 
     fn find_label_offset(&self, code_label: CodeLabel) -> usize {
@@ -946,10 +950,11 @@ impl CodeAssembler {
     /// in 2 bytes, not in 5 or 6, and puts bytes that do nothing before a
     /// conditional jump that would cross two lines of [`CODE_LINE_SIZE`]
     /// in the code that is not cold, before the instruction it runs as one
-    /// with. The code starts a line. Called once, when all of it is
+    /// with, but not in a long loop ([`free_long_loops`]). The code starts
+    /// a line. Called once, when all of it is
     /// written.
     pub fn shorten_jumps(&mut self) {
-        self.join_cold_code();
+        let hot_size = self.join_cold_code();
         let mut jump_fixups = self.follow_jumps();
         jump_fixups.sort_unstable_by_key(|&(fixup_offset, _)| fixup_offset);
         let mut line_jumps = std::mem::take(&mut self.line_jump_items)
@@ -987,6 +992,7 @@ impl CodeAssembler {
             });
         }
         assert!(line_jumps.next().is_none(), "every jump has its place");
+        free_long_loops(&mut jump_items, hot_size);
         // Each is short until it turns out not to reach its label; one
         // made long moves what comes after it, so all are looked at again.
         let mut moved_places = MovedPlaces::default();
@@ -1163,6 +1169,51 @@ impl CodeAssembler {
     fn emit_label_offset(&mut self, code_label: CodeLabel) {
         self.jump_fixups.push((self.find_position(), code_label));
         self.emit_bytes(&[0; 4]);
+    }
+}
+
+/// Takes the bytes before a jump that keep it in one line from the loops
+/// whose code is longer than [`LONGEST_LINED_LOOP`], except from the
+/// shorter ones in them. A line's jumps matter where the processors that
+/// ask for it (Intel's of 2015 to 2019) run the loop's decoded
+/// instructions again, and they have no room for those of a longer loop.
+/// There the bytes only cost, most on AMD's, which count one instruction
+/// for them in a cache the loop has to fit. The code before `hot_size` is
+/// what runs most: a jump back from after it is no loop's.
+fn free_long_loops(jump_items: &mut [JumpItem], hot_size: usize) {
+    // Each loop from the label a jump goes back to, to that jump.
+    let mut loop_ranges: Vec<(usize, usize)> = jump_items
+        .iter()
+        .filter(|jump_item| {
+            jump_item.start_position < hot_size
+                && jump_item.target_position <= jump_item.start_position
+        })
+        .map(|jump_item| (jump_item.target_position, jump_item.end_position))
+        .collect();
+    loop_ranges.sort_unstable();
+    let (short_ranges, long_ranges): (Vec<_>, Vec<_>) = loop_ranges
+        .into_iter()
+        .partition(|(loop_start, loop_end)| loop_end - loop_start <= LONGEST_LINED_LOOP);
+    // Whether a jump, in the order of the code, is in one of the ranges.
+    let create_check = |code_ranges: Vec<(usize, usize)>| {
+        let mut later_ranges = code_ranges.into_iter().peekable();
+        let mut covered_end = 0;
+        move |jump_position: usize| {
+            while let Some((_, loop_end)) =
+                later_ranges.next_if(|(loop_start, _)| *loop_start <= jump_position)
+            {
+                covered_end = covered_end.max(loop_end);
+            }
+            jump_position < covered_end
+        }
+    };
+    let mut is_in_short = create_check(short_ranges);
+    let mut is_in_long = create_check(long_ranges);
+    for jump_item in jump_items {
+        let start_position = jump_item.start_position;
+        if is_in_long(start_position) && !is_in_short(start_position) {
+            jump_item.line_start = None;
+        }
     }
 }
 
@@ -1428,6 +1479,38 @@ mod x86_assembler_tests {
             let jump_position = if is_label_between { 32 } else { 39 };
             assert_eq!(code_bytes[compare_position..][..7], compare_bytes);
             assert_eq!(code_bytes[jump_position..], [0x7C, 0, 0xC3]);
+        }
+    }
+
+    /// A jump that would cross a line is left where it is in a loop longer
+    /// than the processors that ask for lines have room for, and moved in
+    /// a short loop there.
+    #[test]
+    fn frees_long_loops() {
+        for (long_size, short_size) in [(200, 0), (6000, 0), (6000, 200)] {
+            let mut code_assembler = CodeAssembler::default();
+            let [end_label, long_label, short_label] =
+                [(); 3].map(|()| code_assembler.create_label());
+            code_assembler.place_label(long_label);
+            code_assembler.emit_bytes(&vec![0x90; long_size]);
+            code_assembler.place_label(short_label);
+            code_assembler.emit_bytes(&vec![0x90; short_size]);
+            // To one byte before a line's end.
+            let line_filling = (2 * CODE_LINE_SIZE - 1) - (long_size + short_size) % CODE_LINE_SIZE;
+            code_assembler.emit_bytes(&vec![0x90; line_filling]);
+            let jump_position = long_size + short_size + line_filling;
+            code_assembler.emit_jump_if(LESS_CONDITION, end_label);
+            if short_size != 0 {
+                code_assembler.emit_jump_if(LESS_CONDITION, short_label);
+            }
+            code_assembler.emit_jump(long_label);
+            code_assembler.place_label(end_label);
+            code_assembler.emit_return();
+            code_assembler.shorten_jumps();
+            let code_bytes = code_assembler.finish_code(0, 0);
+            let is_moved = code_bytes[jump_position] == 0x90;
+            assert_eq!(is_moved, long_size < 4096 || short_size != 0);
+            assert_eq!(code_bytes[jump_position + usize::from(is_moved)], 0x7C);
         }
     }
 

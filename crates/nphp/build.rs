@@ -37,6 +37,8 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(nphp_shares_writers)");
     println!("cargo::rustc-check-cfg=cfg(nphp_lacks_arrays)");
     println!("cargo::rerun-if-changed=used_runtime_functions.txt");
+    println!("cargo::rerun-if-changed=runtime_profile.profdata");
+    println!("cargo::rerun-if-env-changed={COUNTING_VARIABLE}");
     order_hot_functions();
     let output_folder = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
     let extension_items = build_extensions::read_extension_list();
@@ -177,10 +179,25 @@ fn build_runtime_piece(
     // Blocks in the order with the fewest jumps taken: programs are smaller
     // and a little faster with it.
     library_command.args(["-C", "llvm-args=-enable-ext-tsp-block-placement"]);
+    let counts_runs = std::env::var_os(COUNTING_VARIABLE).is_some();
+    if PROFILED_PIECES.contains(&piece_name) {
+        library_command.args(PROFILE_FLAGS);
+        library_command.args(if counts_runs {
+            ["-Cprofile-generate", "-Cllvm-args=-disable-vp"]
+        } else {
+            [
+                "-Cprofile-use=runtime_profile.profdata",
+                "-Cllvm-args=-no-pgo-warn-mismatch",
+            ]
+        });
+    }
     if piece_name == "names_runtime" {
         library_command.arg("-Cllvm-args=-inline-threshold=50");
     }
-    if matches!(piece_name, "eval_runtime" | "names_runtime") {
+    if matches!(
+        piece_name,
+        "native_runtime" | "types_runtime" | "eval_runtime" | "names_runtime"
+    ) {
         library_command.args(SMALL_PIECE_FLAGS);
     }
     library_builds::add_linked_libraries(&mut library_command, linked_items);
@@ -199,7 +216,11 @@ fn build_runtime_piece(
             piece_address,
             &used_text,
             &list_section_names(&library_path),
-        ),
+        ) + &if counts_runs {
+            create_counter_sections(piece_name)
+        } else {
+            String::new()
+        },
     )
     .expect("OUT_DIR is writable");
     let linked_path = output_folder.join(format!("{piece_name}.elf"));
@@ -226,6 +247,10 @@ fn build_runtime_piece(
             link_command.arg("-u").arg(list_name);
         }
     }
+    if counts_runs {
+        // No runtime for the counts: the script reads them.
+        link_command.arg("--defsym=__llvm_profile_runtime=0");
+    }
     if borrows_lists {
         let names_path = output_folder.join("names_runtime.elf");
         for (list_name, list_address) in LIST_NAMES
@@ -240,7 +265,7 @@ fn build_runtime_piece(
     let image_path = output_folder.join(format!("{piece_name}.bin"));
     run_tool(
         Command::new("objcopy")
-            .args(["-O", "binary"])
+            .args(["-O", "binary", "--remove-section=.nphp_count*"])
             .arg(&linked_path)
             .arg(&image_path),
     );
@@ -305,6 +330,54 @@ const SMALL_PIECE_FLAGS: [&str; 4] = [
     "-Cllvm-args=-align-loops=1",
 ];
 
+/// Set for a build whose compiled programs count how often each branch of
+/// the runtime is taken, for `write_runtime_profile.py`: only that script
+/// can run them, which gives them the memory for the counts.
+const COUNTING_VARIABLE: &str = "NPHP_COUNTS_RUNTIME";
+
+/// The pieces built with a profile, in the order of their counts in memory.
+/// Not the one for `eval`, which is made small: with a profile the compiler
+/// took 14 GiB of memory for it.
+const PROFILED_PIECES: [&str; 5] = [
+    "native_runtime",
+    "names_runtime",
+    "numbers_runtime",
+    "arrays_runtime",
+    "types_runtime",
+];
+
+/// How the pieces with a profile are compiled, and those that count for it.
+/// By itself the compiler copies functions into their callers before it
+/// reads the profile, and then, whatever their size, where the profile says
+/// that a call runs often: the piece for names was 45 KiB larger, the one
+/// every program has 13 KiB, and neither was faster for it.
+const PROFILE_FLAGS: [&str; 3] = [
+    "-Cllvm-args=-disable-preinline",
+    "-Cllvm-args=-inline-enable-cost-benefit-analysis=false",
+    "-Cllvm-args=-hot-callsite-threshold=325",
+];
+
+/// More of the linker's script for such a build: where the counts of a
+/// piece are, and what says whose they are, which only the script reads.
+fn create_counter_sections(piece_name: &str) -> String {
+    let Some(piece_index) = PROFILED_PIECES
+        .iter()
+        .position(|profiled_name| *profiled_name == piece_name)
+    else {
+        return String::new();
+    };
+    let counts_address = 0x6000_0000 + piece_index * 0x100_0000;
+    let data_address = 0x6800_0000 + piece_index * 0x100_0000;
+    format!(
+        "SECTIONS {{
+  .nphp_counts {counts_address:#x} : {{ *(__llvm_prf_cnts) }}
+  .nphp_count_data {data_address:#x} : {{ *(__llvm_prf_data) }}
+  .nphp_count_names : {{ *(__llvm_prf_names) }}
+}}
+"
+    )
+}
+
 /// The lists of PHP's names the piece for names has (`src/name_lists.rs`).
 const LIST_NAMES: [&str; 3] = [
     "NPHP_FUNCTION_NAMES",
@@ -360,13 +433,15 @@ fn create_linker_script(
     let list_sections = |list_text: &str, takes_name: &dyn Fn(&str) -> bool| -> String {
         list_used_functions(list_text)
             .filter(|symbol_name| takes_name(symbol_name))
-            // One marked cold is in a section of another name. Of two with
-            // one name, the compiler numbers one, anew in each build.
+            // One marked cold, or that the profile says runs most, is in a
+            // section of another name. Of two with one name, the compiler
+            // numbers one, anew in each build.
             .map(|symbol_name| {
                 let plain_name = cut_copy_number(symbol_name);
                 format!(
                     "*(.text.{plain_name} .text.{plain_name}.[0-9]* .text.unlikely.{plain_name} \
-                     .text.unlikely.{plain_name}.[0-9]*) "
+                     .text.unlikely.{plain_name}.[0-9]* .text.hot.{plain_name} \
+                     .text.hot.{plain_name}.[0-9]*) "
                 )
             })
             .collect()
@@ -490,7 +565,10 @@ fn list_new_sections(section_names: &[String], used_text: &str) -> String {
 
 /// A section's name without the mark of one for code that seldom runs.
 fn cut_cold_mark(symbol_name: &str) -> &str {
-    symbol_name.strip_prefix("unlikely.").unwrap_or(symbol_name)
+    symbol_name
+        .strip_prefix("unlikely.")
+        .or_else(|| symbol_name.strip_prefix("hot."))
+        .unwrap_or(symbol_name)
 }
 
 /// `used_runtime_functions.txt` in its two parts: the functions measured
