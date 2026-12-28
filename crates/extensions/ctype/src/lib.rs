@@ -204,6 +204,7 @@ fn check_other(
         ArgumentValue::FloatNumber(_) => ("float", false),
         ArgumentValue::TextBytes(_) => ("string", false),
         ArgumentValue::ArrayItems(_) => ("array", false),
+        ArgumentValue::ClosureItem => ("Closure", false),
         ArgumentValue::IntegerNumber(character_code) => (
             "int",
             match character_code {

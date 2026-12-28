@@ -54,7 +54,7 @@ Refused before the script runs, with the file and the line:
 | `return` outside a function | `not supported: "return" outside a function` |
 | a function named `assert` or `__autoload`, anywhere, also where it never runs | PHP's fatal error |
 | `if (...) function f() {}`, with no braces | `syntax error: unexpected "f", expecting "("`, as PHP refuses it |
-| a function without a name (`function () {}`, `fn () =>`), a type that is a class (`Store $store`), a type before `...$rest` other than `mixed` (`int ...$rest`), `&`, a function as a value (`name(...)`), a value given by its name after `...$values` in a call | `not supported: ...` |
+| a type that is a class (`Store $store`; `Closure` is one nphp knows), a type before `...$rest` other than `mixed` (`int ...$rest`), a value given by its name after `...$values` in a call | `not supported: ...` |
 | a type PHP refuses: one written twice (`int\|INT`), `?mixed`, a `void` or `never` parameter, a default value of another type, a `return` with a value in a `void` function or with none in a typed one | PHP's fatal error, at its line |
 
 Stopped while it runs, as PHP stops, in both modes:
@@ -234,11 +234,19 @@ a parameter by reference or gone over by a `foreach` by reference. Only
 they are read and written through a look for a reference; a function
 that uses no `&` has the same instructions as before.
 
+`$list[$key]` of such a variable takes the array out of the reference into a
+temporary value, reads the element and lets go of the array at once: kept
+there, it would be copied whole by the next change of the variable
+(`reference_read_copies.php`).
+
 What needs no reference has none:
 
 - a call of a small function with `&` parameters is copied into its
   caller, and the parameter is the caller's own variable there; so is
-  the element a small `function &name()` gives;
+  the element a small `function &name()` gives. Not one that links its
+  parameter to something else than its own variables
+  (`$list[0] = &$given;`, `static $given;`): that needs the reference
+  (`SharedScope::links_others`);
 - the array a `foreach` by reference goes over stays in its variable,
   unless something in the loop may unset that;
 - a `foreach` by reference whose turns only calculate with numbers
@@ -254,12 +262,13 @@ copy.
 
 Refused, with a message that names it:
 
-- `&` in a script with `eval`, or with an `include` whose name is worked
-  out, and in the code of those. In interpreter mode, which looks at a
-  file again when its `include` runs, a script with `&`, `global` or
-  `static` stops when a file changed since it was read;
-- `&$$name`, `&$GLOBALS['name']` and `$$name = &$value`, and a function
-  given `$$name` by reference; `EXTR_REFS`;
+- a function with `&` parameters, or that gives a reference, in a script
+  with `eval` or with an `include` whose name is worked out, and in the
+  code of those;
+- in interpreter mode, which looks at a file again when its `include`
+  runs, a file that changed since it was read, in a script with `&`,
+  `global` or `static`;
+- `EXTR_REFS`;
 - an element of what a call gives (`f(g()[0])`) for a parameter by
   reference; `[&$name] = f()`;
 - `set_error_handler` and `register_shutdown_function` for a function
@@ -273,10 +282,103 @@ The differences from PHP that are left:
   at once. PHP keeps a reference used once there, which only shows when
   `call_user_func_array` gives that array to a parameter by reference:
   nphp warns, PHP does not;
+- a `foreach` by reference whose variable gets another array in each
+  turn, which a second `foreach` by reference goes over there too: PHP
+  starts over with each new array, nphp goes on after the element it was
+  at;
 - two arrays that hold themselves, compared, are not equal; PHP stops
   with `Nesting level too deep`;
 - a circle of arrays is freed when the script ends, until epic 22 brings
   PHP's collector.
+
+#### Variables found by their names
+
+`&$$name`, `$$name = &$value`, `&$GLOBALS[$key]`, `global $$name` and
+`$$name` given to a parameter by reference work as in PHP, also for a
+variable the script makes that way. Which variables may become references
+is what decides how fast the others are, so nphp settles that before the
+script runs:
+
+- **All names are known** when they come from strings written in the
+  script, whatever way they take: a variable, a list, `foreach`, `?:`, a
+  parameter (`known_functions.rs`). Only the variables of those names look
+  for a reference then, as with `global $total`.
+- **Any other name** (joined, read, given by a call nphp can't follow) may
+  be any variable of the scope: for `global` and `$GLOBALS`, any of the
+  script's own. The variables of all other functions stay as they are.
+  Loops of that scope have two forms (`plain_loops.rs`): one as any other
+  loop's, which runs as long as none of its variables is shared, and one
+  that looks for a reference at each use. Once nothing else shares a
+  variable's reference, it is a plain value again (a function that linked
+  it with `global` has returned), and the loop stays in its first form.
+  A loop of the script's own also takes the second while a handler of
+  errors is set, which any warning may run.
+
+What is left to differ from PHP:
+
+- `$$name = $value` with `$name = 'value'` and no `$value` gives the
+  warning `Undefined variable $value` once more than PHP;
+- `$$name = $value` where `$value` can be a reference, and neither has a
+  value: the two warnings come in the other order;
+- an operand PHP reads again after a warning: in `$a . $missing . $a`,
+  a handler that changes `$a`, itself a reference, changes the first
+  `$a` too in PHP, not in nphp.
+- in a scope where any variable may be a reference (below, and where a
+  linked name is worked out), some warnings of variables with no value come
+  in another order or place: `$list[$missing][] = $other` warns of both
+  before it looks at `$list`, `[$missing => 1]` gives the deprecation of a
+  `null` key too, and a side of an operation over several lines warns on its
+  own line, not on the operation's. `$list .= ${"list"}` of an array warns
+  once there, where PHP warns for each side.
+
+#### Beside `eval` and files whose names are worked out
+
+The code of `eval`, and of a file whose name is worked out, may use `&`,
+`global` and `static`, and so may the script around it. It runs in the
+scope that runs it, so it can give any variable there a reference, and
+functions it declares or calls can do that to the script's own:
+
+- **The scope that runs such code** treats all its variables as ones that
+  may be references, as the scope of an unknown name does (above). Its
+  loops have the same two forms: one looks for a reference only once, after
+  each `eval`, and works out the text of the next one before that runs, with
+  plain variables (`plain_loops.rs`). It looks only when there are more
+  links than before (`count_links`): a new reference, one more use of one,
+  or an `eval` that leaves one in a variable of the scope. The other
+  functions of the script stay as they are.
+- **A function or a handler of errors that comes with such code** may link
+  the script's own variables too, so the script's loops look after each
+  call of a function that isn't the script's (`eval_linked_again.php`).
+- **The code itself** is read with a look for a reference at each
+  variable only when one of the scope's is one at that moment, or a
+  function may link the script's own (`run_eval_in`). Otherwise it has
+  the short way it had before, and a program that never uses `&` runs its
+  `eval` as fast as it did. Kept code remembers which of the two it is.
+- **`global $name` in the script's functions** reads the variable where it
+  is each time, as `eval` may give the name another reference meanwhile.
+- **`static`** in the code itself starts anew each time the code runs, as
+  in PHP, and stays while a function that code calls runs, though the
+  script has its variables back meanwhile (`eval_static_values.php`); in
+  a function it declares, the value lives as long as the function.
+- **Functions with `&` parameters, and those that give a reference**, may
+  be declared on one side and called from the other. Which parameters take
+  a reference isn't known before the call, so a call that may find a
+  function of other code asks when it runs (`AskParameter`): each
+  function says it in a few bytes, one bit for each parameter, one mark
+  for `function &name()`, and its name and its parameters' names for the
+  errors. A name in a call of the script asks only when the script itself
+  has no function of that name. Code read while the script runs asks when
+  it is read (`PlainFinder`), if the function is there by then: a call of
+  one that takes and gives plain values stays as short as it was.
+- **A function of such code runs in an interpreter of its own**, as before.
+  What it found the last time is kept for its next call
+  (`PreparedProgram::kept_run`).
+
+Refused, with a message that names it: a function with `&` parameters of
+other code given to `call_user_func`, `set_error_handler` or
+`register_shutdown_function` by a name; one with more than 63 parameters;
+and one declared in a branch of the script when other code declares the
+same name.
 
 ### `global` and `static` variables
 
@@ -316,10 +418,93 @@ own code are new each time the file runs. At the top of the script,
 A function without `global`, `static` or `&` has the same instructions as
 before.
 
-Refused, with a message that names it: `global $$name`, `static
-$GLOBALS`; and both in the code of `eval` and of a file whose name is
-worked out. `global` is refused anywhere in a script that has one of
-those, `static` only in the function that runs them.
+`global $$name` links the variable of that name in the function and the
+script's own of the same name, which are made when they aren't there
+([names](#variables-found-by-their-names)).
+
+Both work beside `eval` and in its code
+([how](#beside-eval-and-files-whose-names-are-worked-out)). Refused, with
+a message that names it: `static $GLOBALS`.
+
+### Closures, arrow functions and functions as values
+
+Epic 19 (#129), story 5: `function ($x) use ($a, &$b) { ... }`, `fn($x) =>
+$x * $a`, both with `static` before them, `name(...)`, the calls of any
+value (`$name(...)`, `$list['key'](...)`, `(expression)(...)`), the pipe
+(`$value |> name(...)`), and closures in a default value and in `const`.
+
+- **A closure is a value**: a counted block with its function's number and
+  the values it took ([its layout](06-memory-design.md#a-closure-epic-19-story-5)).
+  Its function is compiled as any other; no name finds it, and messages
+  call it `{closure:FILE:LINE}`, as PHP does. In a compiled program the
+  file's path in that name is that of the place the program runs in.
+- **What it takes** is the function's first variables after its
+  parameters: a call copies them from the closure when it starts
+  (`UseClosure`, `TakeValue`). A `use (&$name)` variable is a reference
+  both hold. An arrow function takes each variable of the outer scope that
+  it reads and that has a value when it is made.
+- **`static` variables** are the closure's own: two closures made on one
+  line count apart, a copy of one counts with it. The closure holds a
+  reference for each.
+- **`name(...)`** is a closure with a number only, for the script's
+  functions, nphp's own and those of code from `eval`. Two of one function
+  are `==` and not `===`, as in PHP.
+- **A call** finds a closure where it finds a name: `$name(...)`,
+  `call_user_func`, `call_user_func_array`, `set_error_handler`,
+  `register_shutdown_function` and a parameter of the type `callable` take
+  both. A closure is kept until its call has started, so a value of the
+  call that gives the variable another function changes nothing.
+- **Code from `eval` and included files** can make closures, call those of
+  the script, and hand theirs to it. A closure keeps the code it is from.
+
+**A call of a value runs a copy of the function, when it can.** The
+function `$add(...)` calls is only known when it runs, but it is most
+likely one that the script gave that variable:
+
+1. `closure_sources.rs` reads the program and lists, for each variable and
+   for what each function gives, the functions it may be: up to four, or
+   any. It follows assignments, values of calls, `return`s and the
+   elements of arrays.
+2. The call looks at the value (`JumpUnlessClosure`). When it is a closure
+   of a listed function, a copy of that body runs, as for a
+   [small function called by its name](#fast-calls), and reads what
+   the closure took from it (`CopyTaken`). Any other value goes on to the
+   call that finds a function (`FindFunction`, `CallFound`), so a wrong
+   guess costs time and changes nothing.
+3. `settled_paths.rs` shortens the copy: `===` and `!==` between two
+   values written in the script are settled, a second look at the same
+   closure is dropped, a `return` right after a jump is done at once, and
+   a value read for the last time is moved into the closure that takes it.
+   Only the captured values the copy still reads are taken from the
+   closure.
+
+An argument that is a variable is made a reference before a call only when
+the function may take it by reference. `known_functions.rs` works out which
+functions a called value may be at all; unlike the list above it leaves
+none out, and when it can't tell, it says "any function".
+
+A body that calls values is copied too, so in
+`apply_twice(fn($x) => $x + 1, 5)` all three calls are copies. A stack
+trace shows the calls as PHP does.
+
+A script without closures has the same instructions as before. Interpreter
+mode runs the copies in its loop of numbers, which has a form with the
+steps on closures; when a call elsewhere in the turn left that loop, the
+look at the closure goes back into it (`LookThenTurn`).
+
+**What nphp keeps between calls** for closures is nothing of its own: a
+closure's values and its `static` variables are in the closure, and go
+with it. The function the last call of a worked-out name found is kept as
+before, for names only: a closure says itself which function it is of.
+
+Still missing: a closure's methods (`bind`, `call`, `fromCallable`) and
+`instanceof`, which come with classes (epic 22); `==` and the other
+comparisons of a closure with a number give what PHP gives, without PHP's
+notice; `foo(...)` made in the script and one made in code from `eval` are
+not `==`. An arrow function in an arrow function: PHP's outer one also
+takes the inner one's parameters along when the outer scope has variables
+of those names, which only shows in what it keeps alive. A stack trace
+leaves out the values of a call past the function's parameters.
 
 ### Functions that are declared only in some runs
 

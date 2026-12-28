@@ -48,6 +48,12 @@ mod error_handlers;
 #[path = "../src/array_blocks.rs"]
 #[allow(dead_code)]
 mod array_blocks;
+#[path = "../src/closure_blocks.rs"]
+#[allow(dead_code)]
+mod closure_blocks;
+#[path = "../src/item_scans.rs"]
+#[allow(dead_code)]
+mod item_scans;
 #[path = "../src/reference_blocks.rs"]
 #[allow(dead_code)]
 mod reference_blocks;
@@ -636,6 +642,9 @@ pub unsafe extern "C" fn nphp_step_value(
             StepOutcome::RefusedArray => {
                 return write_failure(OperationFailure::ArrayStep(step_direction));
             }
+            StepOutcome::RefusedClosure => {
+                return write_failure(OperationFailure::ClosureStep(step_direction));
+            }
             StepOutcome::IncrementedText => {
                 let value_rules::ValueView::TextBytes(text_bytes) = view_cell(variable_cell) else {
                     return 0;
@@ -705,7 +714,11 @@ unsafe fn write_character(target_cell: *mut ValueCell, text_byte: u8) -> u64 {
         if value_cells::read_tag(target_cell) == TEXT_TAG {
             let text_block = (*target_cell).cell_payload as *mut text_heap::TextBlock;
             if (*text_block).reference_count == 1 && (*text_block).text_length == 1 {
-                *text_heap::find_text_bytes(text_block) = text_byte;
+                // All eight bytes a block has at least, as they are read
+                // next (`value_cells::is_same_view`).
+                text_heap::find_text_bytes(text_block)
+                    .cast::<u64>()
+                    .write_unaligned(u64::from(text_byte));
                 return 0;
             }
         }
@@ -1339,17 +1352,25 @@ pub unsafe extern "C" fn nphp_read_path(
 
 /// `target = [...]`: an empty array, with room for as many elements as
 /// are written in it (`has_keys`: a table, for a key that is a string). 0,
-/// or the length of the message of why it fails.
+/// or the length of the message of why it fails. `kept_cell`: the variable
+/// an array with keys goes to, whose own array's block it may take, or null.
 ///
 /// # Safety
-/// `target_cell` is a cell of the program's memory.
+/// `target_cell` is a cell of the program's memory, as `kept_cell` is.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nphp_start_array(
     target_cell: *mut ValueCell,
     element_count: u64,
     has_keys: u64,
+    kept_cell: *mut ValueCell,
 ) -> u64 {
-    match ArrayValue::create_with_room(has_keys != 0, element_count as usize) {
+    let room_count = element_count as usize;
+    // Safety: the caller's promise; a cell is an item's.
+    let kept_item = unsafe { (kept_cell as *mut ItemValue).as_mut() };
+    let new_array = kept_item
+        .and_then(|kept_item| ArrayValue::create_over(kept_item, (true, room_count)))
+        .or_else(|| ArrayValue::create_with_room(has_keys != 0, room_count));
+    match new_array {
         Some(array_value) => {
             // Safety: the caller's promise.
             unsafe { write_item(target_cell, ItemValue::create_array(array_value)) };
@@ -1421,6 +1442,18 @@ pub extern "C" fn nphp_refuse_reference(use_number: u64) -> u64 {
     })
 }
 
+/// PHP's warning for a `foreach` over a value that is no array; a closure
+/// is an object with nothing to walk, and no warning.
+#[cold]
+#[inline(never)]
+fn keep_walk_warning(value_view: value_rules::ValueView<'_>) {
+    if !matches!(value_view, value_rules::ValueView::ClosureItem(_)) {
+        value_cells::keep_message(E_WARNING, |message_writer| {
+            value_rules::write_walk_warning(value_view, message_writer)
+        });
+    }
+}
+
 /// The start of a `foreach` over the source: its array in `list_cell`,
 /// or an empty one, with PHP's warning kept, when it has none; and the
 /// first place to look at in the cell after it.
@@ -1434,9 +1467,7 @@ pub unsafe extern "C" fn nphp_start_walk(list_cell: *mut ValueCell, source_cell:
         if value_cells::read_tag(source_cell) == ARRAY_TAG {
             copy_cell(list_cell, source_cell);
         } else {
-            value_cells::keep_message(E_WARNING, |message_writer| {
-                value_rules::write_walk_warning(view_cell(source_cell), message_writer)
-            });
+            keep_walk_warning(view_cell(source_cell));
             release_value(list_cell);
             *list_cell = ValueCell {
                 cell_payload: array_blocks::ArrayValue::create_empty().into_address(),
@@ -1468,9 +1499,7 @@ pub unsafe extern "C" fn nphp_start_shared_walk(
     unsafe {
         if walked_cell != list_cell {
             if value_cells::read_tag(walked_cell) != ARRAY_TAG {
-                value_cells::keep_message(E_WARNING, |message_writer| {
-                    value_rules::write_walk_warning(view_cell(walked_cell), message_writer)
-                });
+                keep_walk_warning(view_cell(walked_cell));
                 return 0;
             }
             let Some(record_address) = walk_records::start_walk() else {
@@ -1495,9 +1524,7 @@ pub unsafe extern "C" fn nphp_start_shared_walk(
         if let Some(shared_value) = &shared_result
             && shared_value.find_value().view_array().is_none()
         {
-            value_cells::keep_message(E_WARNING, |message_writer| {
-                value_rules::write_walk_warning(shared_value.view_value(), message_writer)
-            });
+            keep_walk_warning(shared_value.view_value());
             shared_result = reference_blocks::ReferenceValue::create_reference(
                 ItemValue::create_array(array_blocks::ArrayValue::create_empty()),
             );
@@ -1560,9 +1587,7 @@ pub unsafe extern "C" fn nphp_walk_shared(
                 return match walk_end {
                     walk_records::WalkEnd::LastElement => 0,
                     walk_records::WalkEnd::OtherValue => {
-                        value_cells::keep_message(E_WARNING, |message_writer| {
-                            value_rules::write_walk_warning(walked_item.view_value(), message_writer)
-                        });
+                        keep_walk_warning(walked_item.view_value());
                         0
                     }
                     walk_records::WalkEnd::ArrayFailed(array_failure) => write_failure(array_failure.into()),
@@ -1680,6 +1705,47 @@ pub unsafe extern "C" fn nphp_end_shared_walk(list_cell: *mut ValueCell) {
 /// The target is a cell with an array; the others have values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nphp_add_element(
+    target_cell: *mut ValueCell,
+    key_cell: *const ValueCell,
+    source_cell: *const ValueCell,
+) -> u64 {
+    // Safety: the caller's promise; a cell is an item's. The array has the
+    // value's bytes, and that is one use more of its block, when it has
+    // one; the other way counts its own when nothing was done here.
+    unsafe {
+        let source_item = source_cell as *const ItemValue;
+        if !key_cell.is_null()
+            && let Some(array_value) = (*(target_cell as *mut ItemValue)).find_array_mut()
+        {
+            let key_item = &*(key_cell as *const ItemValue);
+            match array_value.add_plain_key(key_item, source_item.read()) {
+                Ok(()) if (*source_item).is_block() => return count_added_block(source_cell),
+                Ok(()) => return 0,
+                Err(item_value) => core::mem::forget(item_value),
+            }
+        }
+        add_any_element(target_cell, key_cell, source_cell)
+    }
+}
+
+/// Counts the use of a value's block that a copy of its bytes is. 0, which
+/// [`nphp_add_element`] gives.
+///
+/// # Safety
+/// The cell has a value.
+#[inline(never)]
+unsafe extern "C" fn count_added_block(source_cell: *const ValueCell) -> u64 {
+    // Safety: the caller's promise; the array has the copy already.
+    core::mem::forget(unsafe { ItemValue::copy_from(source_cell) });
+    0
+}
+
+/// [`nphp_add_element`] of any key and value.
+///
+/// # Safety
+/// As [`nphp_add_element`]'s.
+#[inline(never)]
+unsafe extern "C" fn add_any_element(
     target_cell: *mut ValueCell,
     key_cell: *const ValueCell,
     source_cell: *const ValueCell,
@@ -1959,11 +2025,43 @@ unsafe fn find_text_item_slowly(block_address: u64, text_block: *mut TextBlock) 
             (*text_block).text_length as usize,
         );
         let array_view = ArrayView::from_address(block_address);
+        if let Some(key_word) = ItemValue::read_block_word(text_block) {
+            return array_view
+                .find_packed_text(key_word, key_bytes)
+                .map_or(0, |item_value| item_value.find_cell() as u64);
+        }
         match value_rules::find_text_key(key_bytes) {
             ArrayKey::TextKey(key_bytes) => array_view
                 .find_text_quickly(key_bytes)
                 .map_or(0, |item_value| item_value.find_cell() as u64),
             array_key => find_item_address(array_view, array_key),
+        }
+    }
+}
+
+/// Whether the array at `block_address` has the whole number as a key: 1 or
+/// 0 (`array_key_exists`).
+///
+/// # Safety
+/// The address is that of a live array.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_has_number_key(block_address: u64, key_number: i64) -> u64 {
+    // Safety: the caller's promise.
+    let array_view = unsafe { ArrayView::from_address(block_address) };
+    u64::from(array_view.has_whole_key(key_number))
+}
+
+/// Whether the array at `block_address` has the string as a key: 1 or 0.
+///
+/// # Safety
+/// As [`nphp_find_text_item`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_has_text_key(block_address: u64, text_block: *mut TextBlock) -> u64 {
+    // Safety: the caller's promise.
+    unsafe {
+        match ItemValue::read_block_word(text_block) {
+            Some(key_word) => u64::from(ArrayView::from_address(block_address).has_word_key(key_word)),
+            None => u64::from(nphp_find_text_item(block_address, text_block) != 0),
         }
     }
 }
@@ -2227,6 +2325,33 @@ pub unsafe extern "C" fn nphp_find_joined_item(
     if array_view.has_number_keys() {
         return 0;
     }
+    // A key the table has in its own 8 bytes, of a number of four digits at
+    // most: with nothing for the processor to guess about how many.
+    // Safety: the caller's promise; bytes of 0 follow the string's.
+    let (left_length, left_word) =
+        unsafe { (*left_record as usize, *left_record.add(1)) };
+    if left_length < key_texts::MOST_PACKED_KEY
+        && let Some((number_size, sign_count)) = split_short_number(right_number)
+    {
+        let (digit_bytes, digit_count) = value_rules::pack_short_number(number_size);
+        let digit_start = left_length + sign_count;
+        let text_length = digit_start + digit_count;
+        if text_length <= key_texts::MOST_PACKED_KEY {
+            let sign_word = (sign_count as u64 * u64::from(b'-')) << (8 * left_length);
+            let digit_word = u64::from(u32::from_le_bytes(digit_bytes)) << (8 * digit_start);
+            let text_word = left_word | sign_word | digit_word;
+            let key_word = key_texts::join_key_word(text_word, text_length);
+            return array_view
+                .find_word_quickly(key_word)
+                .map_or(0, |item_value| item_value.find_cell() as u64);
+        }
+    }
+    find_long_joined(array_view, left_record, right_number)
+}
+
+/// [`nphp_find_joined_item`] of a longer key.
+#[inline(never)]
+fn find_long_joined(array_view: ArrayView<'_>, left_record: *const u64, right_number: i64) -> u64 {
     let mut key_bytes = [0u8; MOST_JOINED_KEY + 20];
     // Safety: the caller's promise; the room is longer than the record's
     // bytes.
@@ -4161,7 +4286,7 @@ pub unsafe extern "C" fn nphp_read_argument(
     let converted_result = value_rules::refuse_own_argument(
         value_rules::RAND_FUNCTION,
         if is_strict { 2 } else { 0 },
-        |argument_index| argument_views[argument_index],
+        &|argument_index| argument_views[argument_index],
         is_strict,
         &notice_list,
     )

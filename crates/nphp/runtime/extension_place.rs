@@ -131,7 +131,7 @@ pub unsafe fn finish_stop(host_call: &HostCall<'_>, stop_number: u64) -> RawValu
     let message_length = if stop_number & HAS_FRAMES_FLAG != 0 {
         stop_number & !HAS_FRAMES_FLAG
     } else {
-        append_frame_text(stop_number, |frame_writer| host_call.write_frame(frame_writer))
+        append_frame_text(stop_number, &mut |frame_writer| host_call.write_frame(frame_writer))
     };
     create_failed_value(message_length)
 }
@@ -375,6 +375,7 @@ fn create_viewed_value(value_view: ValueView<'_>) -> ItemValue {
         })
         .unwrap_or(ItemValue::NULL_VALUE),
         ValueView::ArrayItems(array_view) => ItemValue::create_array(array_view.share_array()),
+        ValueView::ClosureItem(closure_view) => ItemValue::create_closure(closure_view.share_closure()),
     }
 }
 

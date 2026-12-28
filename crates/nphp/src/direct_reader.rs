@@ -19,11 +19,12 @@ use super::{
     LevelJumps, PairOperation, SideRank, ValueOperand, cast_constant, create_pair_place,
     create_place, test_constant, turn_sides,
 };
+use crate::array_functions::takes_count;
 use crate::direct_lexer::{DirectKind, DirectToken, DirectTokens, read_direct_tokens};
 use crate::extension_registry::{find_constant, find_function_name};
 use crate::scope_names::ScopeNames;
 use crate::script_program::{
-    AssignTarget, CombineOperator, IncludeKind, LogicOperator, ScriptConstant, ScriptFile,
+    AssignTarget, CombineOperator, LogicOperator, PlainFinder, ScriptConstant, ScriptFile,
     ScriptFunction, ScriptProgram, UnsetScope,
 };
 use crate::script_reader::{
@@ -56,6 +57,7 @@ pub fn read_direct_program(
     code_name: &str,
     (code_path, real_path): (&str, &str),
     variable_names: &Rc<ScopeNames>,
+    plain_finder: PlainFinder<'_>,
 ) -> Option<(ScriptProgram, BytecodeProgram)> {
     let shared_count = variable_names.count_names();
     let mut scope_names = ScopeNames::share_names(variable_names);
@@ -68,6 +70,8 @@ pub fn read_direct_program(
     )?;
     let variable_count = scope_names.count_names() as u32;
     let mut block_compiler = BlockCompiler::create_compiler(variable_count);
+    // A variable it shares may hold one.
+    block_compiler.has_closures = true;
     let mut unset_scope = find_unset_scope(&direct_tokens)?;
     block_compiler.unset_scope = unset_scope.clone();
     // Most tokens are a mark or a value of an instruction.
@@ -89,6 +93,7 @@ pub fn read_direct_program(
         function_items: Vec::new(),
         switch_level_items: Vec::new(),
         last_match: (0, 0),
+        plain_finder,
     };
     while direct_reader.peek_token().token_kind != DirectKind::FileEnd {
         direct_reader.read_statement()?;
@@ -125,8 +130,13 @@ pub fn read_direct_program(
         global_slot_items: Vec::new(),
         uses_globals: false,
         keeps_files: false,
+        makes_closures: false,
         links_variables: false,
         linked_global_slots: Vec::new(),
+        shares_names: false,
+        sharing_scopes: Vec::new(),
+        links_globals: false,
+        links_known_names: false,
         static_count: 0,
         static_start_items: Vec::new(),
         changes_named_items: false,
@@ -187,7 +197,7 @@ fn find_unset_scope(direct_tokens: &DirectTokens) -> Option<UnsetScope> {
                 DirectKind::VariableSlot => {
                     unset_scope
                         .slot_items
-                        .insert(inner_token.token_number as usize);
+                        .add_slot(inner_token.token_number as usize);
                 }
                 _ if inner_token.is_mark(mark!(",")) => {}
                 _ => return None,
@@ -392,7 +402,7 @@ struct CasePlace {
     is_default: bool,
 }
 
-struct DirectReader<'code> {
+struct DirectReader<'code, 'finder> {
     source_bytes: &'code [u8],
     token_items: &'code [DirectToken],
     owned_text_items: &'code [Vec<u8>],
@@ -408,6 +418,7 @@ struct DirectReader<'code> {
     switch_level_items: Vec<bool>,
     /// The token that ends the `match` read last, and its last line.
     last_match: (usize, u32),
+    plain_finder: PlainFinder<'finder>,
 }
 
 /// How tightly each operator binds, as [`crate::script_reader`] has them.
@@ -542,7 +553,7 @@ fn find_combine_operator(mark_kind: MarkKind) -> Option<CombineOperator> {
 }
 
 // The tokens.
-impl<'code> DirectReader<'code> {
+impl<'code> DirectReader<'code, '_> {
     #[inline(always)]
     fn peek_token(&self) -> DirectToken {
         // The last token is always FileEnd, and nothing moves past it.
@@ -657,7 +668,7 @@ impl<'code> DirectReader<'code> {
 }
 
 // What is done with a value once its user is known.
-impl DirectReader<'_> {
+impl DirectReader<'_, '_> {
     /// Puts a value into `target_slot`.
     fn finish_into(&mut self, mut pending_value: PendingValue, target_slot: u32) -> Option<()> {
         let silence_slot = pending_value.silence_slot.take();
@@ -866,7 +877,7 @@ impl DirectReader<'_> {
 }
 
 // The statements.
-impl DirectReader<'_> {
+impl DirectReader<'_, '_> {
     fn read_statement(&mut self) -> Option<()> {
         let first_token = self.peek_token();
         let line_number = first_token.line_number;
@@ -1622,7 +1633,7 @@ impl DirectReader<'_> {
 }
 
 // The values.
-impl DirectReader<'_> {
+impl DirectReader<'_, '_> {
     /// A whole expression. When it is all that `wanted_slot` gets, what
     /// has several ends writes it there itself.
     fn read_expression(&mut self, wanted_slot: Option<u32>) -> Option<PendingValue> {
@@ -2129,13 +2140,9 @@ impl DirectReader<'_> {
                     _ => Some(read_value),
                 }
             }
-            Some(mark!("(")) => {
-                let called_value = self.read_found_call(variable_value, line_number)?;
-                if matches!(self.peek_token().find_mark(), Some(mark!("(") | mark!("["))) {
-                    return None;
-                }
-                Some(called_value)
-            }
+            // Which function it calls, and what that takes by reference, is
+            // known only then.
+            Some(mark!("(")) => None,
             Some(step_mark @ (mark!("++") | mark!("--"))) => {
                 self.skip_token();
                 Some(PendingValue::create_pending(
@@ -2342,36 +2349,17 @@ impl DirectReader<'_> {
                 return self.read_match(wanted_slot);
             }
         }
-        let include_kind = if word_kind == word!("include") {
-            Some(IncludeKind::IncludeEach)
-        } else if word_kind == word!("require_once") {
-            Some(IncludeKind::RequireOnce)
-        } else if word_kind == word!("require") {
-            Some(IncludeKind::RequireEach)
-        } else if word_kind == word!("include_once") {
-            Some(IncludeKind::IncludeOnce)
-        } else {
-            None
-        };
-        if let Some(include_kind) = include_kind {
-            self.enter_nesting()?;
-            let path_value = self.read_expression(None)?;
-            self.nesting_depth -= 1;
-            let path_compiled = self.finish_value(path_value)?;
-            return Some(PendingValue::create_called(
-                PendingKind::LastInstruction(
-                    CodeInstruction::IncludePath {
-                        target_slot: 0,
-                        path_operand: path_compiled.value_operand,
-                        frame_index: 0,
-                        file_index: 0,
-                        line_number,
-                        include_kind,
-                    },
-                    create_place(line_number, [path_compiled.read_line, 0]),
-                ),
-                line_number,
-            ));
+        // What it includes may give any variable here a reference, which the
+        // other reader's steps look for.
+        if [
+            word!("include"),
+            word!("require_once"),
+            word!("require"),
+            word!("include_once"),
+        ]
+        .contains(&word_kind)
+        {
+            return None;
         }
         if is_call {
             return None;
@@ -2473,7 +2461,9 @@ impl DirectReader<'_> {
         // An extension's is found by its name too, and is no function a
         // declaration could make.
         if !is_known && find_function_name(function_name).is_none() {
-            if is_php_function(function_name) {
+            // One that isn't declared yet, or that takes or gives a
+            // reference, is the other reader's.
+            if is_php_function(function_name) || !(self.plain_finder)(function_name) {
                 return None;
             }
             self.function_items.push(ScriptFunction {
@@ -2484,6 +2474,7 @@ impl DirectReader<'_> {
                 is_spread_called: false,
                 call_index: self.function_items.len(),
                 is_contested: true,
+                is_unnamed: false,
             });
         }
         let name_operand = self.block_compiler.add_text(function_name.as_bytes());
@@ -2500,13 +2491,16 @@ impl DirectReader<'_> {
         line_number: u32,
     ) -> Option<PendingValue> {
         let callee_slot = self.block_compiler.allocate_temporary();
-        let name_compiled = self.finish_value(name_value)?;
+        let mut name_compiled = self.finish_value(name_value)?;
+        let argument_count = self.count_arguments();
+        if argument_count != 0 {
+            name_compiled = self.block_compiler.keep_called_value(name_compiled);
+        }
         self.emit_found_name(
             (callee_slot, FindKind::VariableCall),
             name_compiled,
             line_number,
         );
-        let argument_count = self.count_arguments();
         self.skip_token();
         self.read_call_values(callee_slot, argument_count, false, line_number)
     }
@@ -2601,6 +2595,49 @@ impl DirectReader<'_> {
         ))
     }
 
+    /// The values of a call of a function on arrays, up to its `)`, looked
+    /// at where they are when it runs ([`CodeInstruction::CallArray`]).
+    fn read_array_call(
+        &mut self,
+        function_number: i64,
+        argument_count: u32,
+        line_number: u32,
+    ) -> Option<PendingValue> {
+        let mut call_operands = self.block_compiler.start_call_operands();
+        for argument_index in 0..argument_count {
+            // An argument given by its name.
+            if self.peek_token().token_kind == DirectKind::NameWord
+                && self.peek_next_token().is_mark(mark!(":"))
+            {
+                return None;
+            }
+            let argument_value = self.read_expression(None)?;
+            let argument_compiled = self.finish_value(argument_value)?;
+            // What comes after a variable may change it.
+            let stays_variable =
+                argument_index + 1 == argument_count || reads_values_late(function_number);
+            self.block_compiler.add_call_operand(
+                &mut call_operands,
+                argument_compiled,
+                stays_variable,
+                line_number,
+            );
+            if self.is_mark_next(mark!(",")) {
+                self.skip_token();
+            }
+        }
+        self.expect_mark(mark!(")"))?;
+        self.block_compiler
+            .settle_written_search(&mut call_operands, function_number);
+        Some(PendingValue::create_called(
+            PendingKind::LastInstruction(
+                call_operands.create_array_call(function_number, 0),
+                create_place(line_number, call_operands.operand_lines),
+            ),
+            line_number,
+        ))
+    }
+
     /// At the `(` of a call of one of nphp's own functions.
     fn read_own_call(&mut self, name_token: DirectToken) -> Option<PendingValue> {
         let line_number = name_token.line_number;
@@ -2669,22 +2706,38 @@ impl DirectReader<'_> {
                 line_number,
             ));
         }
+        if let Some(function_number) = find_word_number(word_kind)
+            && takes_count(function_number, argument_count)
+        {
+            return self.read_array_call(
+                find_named_number(function_number, argument_count),
+                argument_count,
+                line_number,
+            );
+        }
         let callee_slot = self.block_compiler.allocate_temporary();
         if word_kind == word!("call_user_func") {
             if argument_count == 0 {
                 return None;
             }
             let name_value = self.read_expression(None)?;
-            // One of nphp's own functions by its name is the other's.
-            if name_value.find_written().is_some_and(|value_operand| {
-                matches!(
-                    self.block_compiler.find_constant(value_operand),
-                    Some(ScriptConstant::TextBytes(name_bytes)) if is_own_name(&name_bytes)
-                )
-            }) {
+            // One of nphp's own functions by its name is the other's, and so
+            // is one that may take a reference.
+            let written_value = self
+                .block_compiler
+                .find_constant(name_value.find_written()?);
+            let Some(ScriptConstant::TextBytes(name_bytes)) = written_value else {
+                return None;
+            };
+            if is_own_name(&name_bytes)
+                || !core::str::from_utf8(&name_bytes).is_ok_and(|name| (self.plain_finder)(name))
+            {
                 return None;
             }
-            let name_compiled = self.finish_value(name_value)?;
+            let mut name_compiled = self.finish_value(name_value)?;
+            if argument_count != 1 {
+                name_compiled = self.block_compiler.keep_called_value(name_compiled);
+            }
             self.emit_found_name(
                 (callee_slot, FindKind::UserCall),
                 name_compiled,
@@ -3189,6 +3242,12 @@ mod direct_reader_tests {
         block_text
     }
 
+    /// Whether other code declared a function, which gives and takes values:
+    /// some names, for both answers.
+    fn is_plain_name(function_name: &str) -> bool {
+        !function_name.len().is_multiple_of(5)
+    }
+
     /// Reads the code both ways, which must give the same; gives whether
     /// the direct one knows it.
     fn check_code(source_bytes: &[u8], code_name: &str) -> bool {
@@ -3198,17 +3257,28 @@ mod direct_reader_tests {
         }
         let outer_names = Rc::new(outer_names);
         let code_places = (code_name, "/real/folder/code.php");
-        let Some((mut direct_program, direct_bytecode)) =
-            read_direct_program(source_bytes, false, code_name, code_places, &outer_names)
-        else {
+        let Some((mut direct_program, direct_bytecode)) = read_direct_program(
+            source_bytes,
+            false,
+            code_name,
+            code_places,
+            &outer_names,
+            &mut is_plain_name,
+        ) else {
             return false;
         };
         // Code that starts with `<?php ` reads the same from inside the
         // tags, as `eval` reads its code (improvement 15.1, #202).
         if let Some(code_bytes) = source_bytes.strip_prefix(b"<?php ") {
-            let (inside_program, inside_bytecode) =
-                read_direct_program(code_bytes, true, code_name, code_places, &outer_names)
-                    .unwrap_or_else(|| panic!("{code_name}: not read from inside the tags"));
+            let (inside_program, inside_bytecode) = read_direct_program(
+                code_bytes,
+                true,
+                code_name,
+                code_places,
+                &outer_names,
+                &mut is_plain_name,
+            )
+            .unwrap_or_else(|| panic!("{code_name}: not read from inside the tags"));
             assert_eq!(inside_program, direct_program, "{code_name}");
             assert_eq!(
                 describe_bytecode(&inside_bytecode),
@@ -3216,9 +3286,14 @@ mod direct_reader_tests {
                 "{code_name}"
             );
         }
-        let mut whole_program: ScriptProgram =
-            read_included_code(source_bytes, code_name, code_places, &outer_names)
-                .unwrap_or_else(|script_error| panic!("{code_name}: {script_error}"));
+        let mut whole_program: ScriptProgram = read_included_code(
+            source_bytes,
+            code_name,
+            code_places,
+            (&outer_names, false),
+            &mut is_plain_name,
+        )
+        .unwrap_or_else(|script_error| panic!("{code_name}: {script_error}"));
         let whole_bytecode = compile_bytecode(&mut whole_program);
         // Their order says nothing: no instruction has their numbers.
         for script_program in [&mut direct_program, &mut whole_program] {

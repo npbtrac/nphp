@@ -420,7 +420,7 @@ pub(super) fn turn_plain_walk(
 /// Puts what `find_number` makes of the whole number in a reference in its
 /// place; `false`, with nothing done, for another value or no result.
 #[inline(always)]
-fn replace_shared_number(
+pub(super) fn replace_shared_number(
     shared_value: &ReferenceValue,
     find_number: impl FnOnce(i64) -> Option<i64>,
 ) -> bool {
@@ -437,7 +437,23 @@ fn replace_shared_number(
     true
 }
 
-/// The whole number in the reference a variable has.
+/// A sum, a difference or a product that is a whole number.
+#[inline(always)]
+pub(super) fn compute_whole_number(
+    arithmetic_operator: ArithmeticOperator,
+    left_number: i64,
+    right_number: i64,
+) -> Option<i64> {
+    match arithmetic_operator {
+        ArithmeticOperator::AddOperator => left_number.checked_add(right_number),
+        ArithmeticOperator::SubtractOperator => left_number.checked_sub(right_number),
+        ArithmeticOperator::MultiplyOperator => left_number.checked_mul(right_number),
+        _ => None,
+    }
+}
+
+/// The whole number of a variable used with `&`: in its reference, or its
+/// own, when it has none yet.
 #[inline(always)]
 pub(super) fn read_shared_number(slot_cells: &[ScriptValue], shared_slot: u32) -> Option<i64> {
     match slot_cells.get(shared_slot as usize)? {
@@ -445,26 +461,55 @@ pub(super) fn read_shared_number(slot_cells: &[ScriptValue], shared_slot: u32) -
             ItemValue::IntegerNumber(shared_number) => Some(*shared_number),
             _ => None,
         },
+        ScriptValue::IntegerNumber(own_number) => Some(*own_number),
         _ => None,
     }
 }
 
-/// Puts a slot's whole number over the one in the reference a variable
-/// has; `false`, with nothing done, for any other values.
+/// Whether a slot has a reference that something else has too: one from
+/// `first_slot` on whose bit of `slot_bits` is set. A slot whose reference
+/// nothing else has gets its value.
+#[inline(always)]
+pub(super) fn has_shared_slot(
+    slot_cells: &mut [ScriptValue],
+    first_slot: u32,
+    mut slot_bits: u64,
+) -> bool {
+    let near_cells = &mut slot_cells[first_slot as usize..];
+    while slot_bits != 0 {
+        let slot_cell = near_cells.get_mut(slot_bits.trailing_zeros() as usize);
+        if let Some(slot_cell @ ScriptValue::SharedValue(_)) = slot_cell {
+            let held_value = core::mem::replace(slot_cell, ScriptValue::NoValue);
+            *slot_cell = held_value.settle_reference();
+            if let ScriptValue::SharedValue(_) = slot_cell {
+                return true;
+            }
+        }
+        slot_bits &= slot_bits - 1;
+    }
+    false
+}
+
+/// Puts a slot's whole number over the one a variable used with `&` has, in
+/// its reference or its own; `false`, with nothing done, for any other
+/// values.
 #[inline(always)]
 pub(super) fn write_shared_number(
-    slot_cells: &[ScriptValue],
+    slot_cells: &mut [ScriptValue],
     shared_slot: u32,
     source_slot: u32,
 ) -> bool {
-    match (
-        slot_cells.get(shared_slot as usize),
-        slot_cells.get(source_slot as usize),
-    ) {
-        (
-            Some(ScriptValue::SharedValue(shared_value)),
-            Some(ScriptValue::IntegerNumber(new_number)),
-        ) => replace_shared_number(shared_value, |_| Some(*new_number)),
+    let Some(&ScriptValue::IntegerNumber(new_number)) = slot_cells.get(source_slot as usize) else {
+        return false;
+    };
+    match slot_cells.get_mut(shared_slot as usize) {
+        Some(ScriptValue::SharedValue(shared_value)) => {
+            replace_shared_number(shared_value, |_| Some(new_number))
+        }
+        Some(ScriptValue::IntegerNumber(own_number)) => {
+            *own_number = new_number;
+            true
+        }
         _ => false,
     }
 }
@@ -473,7 +518,7 @@ pub(super) fn write_shared_number(
 /// nothing done, for any other values and for a result that is none.
 #[inline(always)]
 pub(super) fn change_shared_number(
-    slot_cells: &[ScriptValue],
+    slot_cells: &mut [ScriptValue],
     arithmetic_operator: ArithmeticOperator,
     [shared_slot, right_slot]: [u32; 2],
     right_number: i64,
@@ -483,24 +528,49 @@ pub(super) fn change_shared_number(
         None if right_slot == NO_RESULT_SLOT => right_number,
         _ => return false,
     };
-    let Some(ScriptValue::SharedValue(shared_value)) = slot_cells.get(shared_slot as usize) else {
-        return false;
-    };
-    replace_shared_number(shared_value, |left_number| match arithmetic_operator {
-        ArithmeticOperator::AddOperator => left_number.checked_add(right_number),
-        ArithmeticOperator::SubtractOperator => left_number.checked_sub(right_number),
-        ArithmeticOperator::MultiplyOperator => left_number.checked_mul(right_number),
-        _ => None,
-    })
+    let find_number =
+        |left_number: i64| compute_whole_number(arithmetic_operator, left_number, right_number);
+    match slot_cells.get_mut(shared_slot as usize) {
+        Some(ScriptValue::SharedValue(shared_value)) => {
+            replace_shared_number(shared_value, find_number)
+        }
+        Some(ScriptValue::IntegerNumber(own_number)) => match find_number(*own_number) {
+            Some(new_number) => {
+                *own_number = new_number;
+                true
+            }
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// Adds a whole number to the one a slot has: `false`, with nothing done,
+/// for any other value and for a sum that is no whole number.
+#[inline(always)]
+pub(super) fn add_to_total(
+    slot_cells: &mut [ScriptValue],
+    total_slot: u32,
+    added_number: i64,
+) -> bool {
+    if let Some(ScriptValue::IntegerNumber(total_number)) = slot_cells.get_mut(total_slot as usize)
+        && let Some(new_number) = total_number.checked_add(added_number)
+    {
+        *total_number = new_number;
+        return true;
+    }
+    false
 }
 
 /// `$result = &$container[<key>]` of an element that is a reference:
-/// `false`, with nothing done, for any other.
+/// `false`, with nothing done, for any other. With `ends_key` the slot of
+/// the key, a whole number then, has no value after.
 #[inline(always)]
 pub(super) fn take_shared_element(
     slot_cells: &mut [ScriptValue],
     [result_slot, container_slot, key_slot]: [u32; 3],
     key_number: i64,
+    ends_key: bool,
 ) -> bool {
     let key_number = if key_slot == NO_RESULT_SLOT {
         key_number
@@ -518,6 +588,9 @@ pub(super) fn take_shared_element(
         return false;
     };
     slot_cells[result_slot as usize] = ScriptValue::SharedValue(shared_value);
+    if ends_key && let Some(key_cell) = slot_cells.get_mut(key_slot as usize) {
+        key_cell.put_unset();
+    }
     true
 }
 
@@ -530,12 +603,7 @@ pub(super) fn compute_shared_numbers(
 ) -> Option<i64> {
     let left_number = read_shared_number(slot_cells, left_slot)?;
     let right_number = read_shared_number(slot_cells, right_slot)?;
-    match arithmetic_operator {
-        ArithmeticOperator::AddOperator => left_number.checked_add(right_number),
-        ArithmeticOperator::SubtractOperator => left_number.checked_sub(right_number),
-        ArithmeticOperator::MultiplyOperator => left_number.checked_mul(right_number),
-        _ => None,
-    }
+    compute_whole_number(arithmetic_operator, left_number, right_number)
 }
 
 /// Makes the steps for elements and variables that are references already:
@@ -554,7 +622,7 @@ fn choose_shared_steps(run_instruction_items: &mut [RunInstruction], joined_rang
                 RunInstruction::GeneralStep(CodeInstruction::PathKey {
                     key_operand: Some(key_operand),
                 }),
-                ..,
+                ref later_steps @ ..,
             ] if result_slot != NO_RESULT_SLOT => {
                 let (key_slot, key_number) = match key_operand {
                     ValueOperand::SlotValue(key_slot) => (key_slot, 0),
@@ -566,6 +634,11 @@ fn choose_shared_steps(run_instruction_items: &mut [RunInstruction], joined_rang
                     container_slot,
                     key_slot,
                     key_number,
+                    ends_key: step_index + 2 < joined_range.end
+                        && ![result_slot, container_slot, NO_RESULT_SLOT].contains(&key_slot)
+                        && later_steps
+                            .first()
+                            .is_some_and(|later_step| ends_slot(later_step, key_slot)),
                 }
             }
             [
@@ -599,11 +672,37 @@ fn choose_shared_steps(run_instruction_items: &mut [RunInstruction], joined_rang
                 {
                     continue;
                 }
+                // `$total += $left + $right`: the total's step comes next.
+                let total_slot = match later_steps.get(1) {
+                    Some(&RunInstruction::AddSlots {
+                        target_slot: total_slot,
+                        left_slot: added_slot,
+                        right_slot: sum_slot,
+                    }) if total_slot == added_slot
+                        && sum_slot == target_slot
+                        && step_index + 3 < joined_range.end
+                        && ![target_slot, first_target, second_target].contains(&total_slot) =>
+                    {
+                        total_slot
+                    }
+                    _ => NO_RESULT_SLOT,
+                };
+                // The two values were not made: nothing ends them.
+                let mut after_index = step_index + 3 + usize::from(total_slot != NO_RESULT_SLOT);
+                for ended_slot in [first_target, second_target] {
+                    if after_index < joined_range.end
+                        && ends_slot(&run_instruction_items[after_index], ended_slot)
+                    {
+                        after_index += 1;
+                    }
+                }
                 RunInstruction::ComputeShared {
                     arithmetic_operator,
                     target_slot,
                     left_slot,
                     right_slot,
+                    total_slot,
+                    after_index: after_index as u32,
                 }
             }
             _ => continue,
@@ -634,6 +733,15 @@ fn read_slot_sum(run_instruction: RunInstruction) -> Option<(ArithmeticOperator,
     }
 }
 
+/// Whether a step only ends the value of this slot.
+fn ends_slot(run_instruction: &RunInstruction, ended_slot: u32) -> bool {
+    matches!(
+        run_instruction,
+        RunInstruction::GeneralStep(CodeInstruction::UnsetSlot { variable_slot, .. })
+            if *variable_slot == ended_slot
+    )
+}
+
 /// Whether both temporary values end soon, with sums of others only before
 /// that: nothing reads them.
 fn ends_values(later_steps: &[RunInstruction], value_slots: [u32; 2]) -> bool {
@@ -658,21 +766,55 @@ fn ends_values(later_steps: &[RunInstruction], value_slots: [u32; 2]) -> bool {
     false
 }
 
+/// The step after a [`RunInstruction::LinkByName`], which a link that
+/// answers it goes past.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LinkCheck {
+    OtherStep,
+    /// The jump for a name that is no plain one.
+    JumpIfOther,
+}
+
+/// Tells each step that links a name what is after it.
+fn join_link_checks(run_instruction_items: &mut [RunInstruction], joined_range: &Range<usize>) {
+    for link_index in joined_range.start..joined_range.end.saturating_sub(1) {
+        let after_step = run_instruction_items[link_index + 1];
+        let RunInstruction::LinkByName {
+            checked_slot,
+            next_check,
+            ..
+        } = &mut run_instruction_items[link_index]
+        else {
+            continue;
+        };
+        *next_check = match after_step {
+            RunInstruction::JumpIfSlot {
+                condition_slot,
+                jump_when: false,
+                ..
+            } if condition_slot == *checked_slot => LinkCheck::JumpIfOther,
+            _ => LinkCheck::OtherStep,
+        };
+    }
+}
+
 /// Joins `$shared <operator>= $right` of a variable used with `&` in one
 /// [`RunInstruction::ChangeShared`]: where the end of the temporary value
-/// comes right after, nothing else reads it.
+/// comes right after, nothing else reads it. `$variable = ++$shared` too,
+/// whose copy of the temporary value comes just before that end.
 pub(super) fn join_shared_changes(
     run_instruction_items: &mut [RunInstruction],
     joined_range: &Range<usize>,
 ) {
     choose_shared_steps(run_instruction_items, joined_range);
+    join_link_checks(run_instruction_items, joined_range);
     for read_index in joined_range.start..joined_range.end.saturating_sub(3) {
         let RunInstruction::GeneralStep(CodeInstruction::ReadShared {
             target_slot,
             variable_slot: shared_slot,
             frame_index,
             is_quiet: false,
-            is_taken: false,
+            ..
         }) = run_instruction_items[read_index]
         else {
             continue;
@@ -706,8 +848,43 @@ pub(super) fn join_shared_changes(
                     NO_RESULT_SLOT,
                     right_number,
                 ),
+                RunInstruction::AddConstant {
+                    target_slot,
+                    left_slot,
+                    right_number,
+                    is_turned: false,
+                } => (
+                    ArithmeticOperator::AddOperator,
+                    [target_slot, left_slot],
+                    NO_RESULT_SLOT,
+                    right_number,
+                ),
+                RunInstruction::StepAlone {
+                    step_direction,
+                    variable_slot,
+                } => (
+                    match step_direction {
+                        StepDirection::StepUp => ArithmeticOperator::AddOperator,
+                        StepDirection::StepDown => ArithmeticOperator::SubtractOperator,
+                    },
+                    [variable_slot; 2],
+                    NO_RESULT_SLOT,
+                    1,
+                ),
                 _ => continue,
             };
+        let (given_slot, end_index) = match run_instruction_items[read_index + 3] {
+            RunInstruction::CopySlot {
+                target_slot: given_slot,
+                source_slot,
+            } if source_slot == target_slot
+                && ![target_slot, shared_slot].contains(&given_slot)
+                && read_index + 4 < joined_range.end =>
+            {
+                (given_slot, read_index + 4)
+            }
+            _ => (NO_RESULT_SLOT, read_index + 3),
+        };
         if changed_slots == [target_slot; 2]
             && right_slot != target_slot
             && matches!(
@@ -724,7 +901,7 @@ pub(super) fn join_shared_changes(
                 }) if variable_slot == shared_slot && source_slot == target_slot
             )
             && matches!(
-                run_instruction_items[read_index + 3],
+                run_instruction_items[end_index],
                 RunInstruction::GeneralStep(CodeInstruction::UnsetSlot { variable_slot, .. })
                     if variable_slot == target_slot
             )
@@ -736,8 +913,122 @@ pub(super) fn join_shared_changes(
                 right_number,
                 target_slot,
                 frame_index,
-                after_index: read_index as u32 + 4,
+                given_slot,
+                after_index: end_index as u32 + 1,
             };
         }
     }
+    join_named_changes(run_instruction_items, joined_range);
+}
+
+/// Joins the link of a variable by its name with the change made through
+/// it, when the link ends right after ([`RunInstruction::ChangeNamed`]).
+fn join_named_changes(run_instruction_items: &mut [RunInstruction], joined_range: &Range<usize>) {
+    for link_index in joined_range.clone() {
+        let joined_steps = &run_instruction_items[link_index..joined_range.end];
+        if let Some(joined_step) = find_named_change(joined_steps, link_index as u32) {
+            run_instruction_items[link_index] = joined_step;
+        }
+    }
+}
+
+/// The step for the link that `joined_steps` start with, whose index is
+/// `link_index`.
+fn find_named_change(joined_steps: &[RunInstruction], link_index: u32) -> Option<RunInstruction> {
+    let RunInstruction::LinkByName {
+        linked_slot,
+        name_operand: ValueOperand::SlotValue(name_slot),
+        frame_index,
+        place_index,
+        is_stored: false,
+        checked_slot,
+        own_frame,
+        ..
+    } = *joined_steps.first()?
+    else {
+        return None;
+    };
+    let mut step_index = 1;
+    if checked_slot != NO_RESULT_SLOT {
+        let RunInstruction::JumpIfSlot {
+            condition_slot,
+            jump_when: false,
+            ..
+        } = *joined_steps.get(step_index)?
+        else {
+            return None;
+        };
+        if condition_slot != checked_slot {
+            return None;
+        }
+        step_index += 1;
+    }
+    // The other value may be copied first.
+    let mut copied_value = None;
+    if let RunInstruction::GeneralStep(CodeInstruction::ReadShared {
+        target_slot,
+        variable_slot,
+        is_quiet: false,
+        is_taken: false,
+        ..
+    }) = *joined_steps.get(step_index)?
+    {
+        copied_value = Some((target_slot, variable_slot));
+        step_index += 1;
+    }
+    let RunInstruction::ChangeShared {
+        arithmetic_operator,
+        shared_slot,
+        right_slot,
+        right_number,
+        given_slot: NO_RESULT_SLOT,
+        after_index,
+        ..
+    } = *joined_steps.get(step_index)?
+    else {
+        return None;
+    };
+    let right_slot = match copied_value {
+        Some((copy_slot, variable_slot)) if copy_slot == right_slot => variable_slot,
+        Some(_) => return None,
+        None => right_slot,
+    };
+    if shared_slot != linked_slot || [linked_slot, name_slot].contains(&right_slot) {
+        return None;
+    }
+    // The link ends, and so does the copy.
+    let mut ended_slots = vec![linked_slot];
+    ended_slots.extend(copied_value.map(|(copy_slot, _)| copy_slot));
+    let mut after_step = after_index.checked_sub(link_index)? as usize;
+    while !ended_slots.is_empty() {
+        let RunInstruction::GeneralStep(CodeInstruction::UnsetSlot { variable_slot, .. }) =
+            *joined_steps.get(after_step)?
+        else {
+            return None;
+        };
+        let ended_count = ended_slots.len();
+        ended_slots.retain(|&ended_slot| ended_slot != variable_slot);
+        if ended_slots.len() == ended_count {
+            return None;
+        }
+        after_step += 1;
+    }
+    let after_index = match joined_steps.get(after_step) {
+        Some(&RunInstruction::JumpAlways { target_index }) if target_index > link_index => {
+            target_index
+        }
+        _ => link_index + after_step as u32,
+    };
+    Some(RunInstruction::ChangeNamed {
+        arithmetic_operator,
+        linked_slot,
+        name_slot,
+        frame_index,
+        place_index,
+        checked_slot,
+        own_frame,
+        right_slot,
+        after_index,
+        right_number,
+    })
 }

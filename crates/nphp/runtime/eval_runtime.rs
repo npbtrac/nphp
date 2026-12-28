@@ -81,8 +81,12 @@ mod random_source;
 mod seeded_source;
 #[path = "../src/float_functions.rs"]
 mod float_functions;
+#[path = "../src/array_functions.rs"]
+mod array_functions;
 #[path = "../src/number_functions.rs"]
 mod number_functions;
+#[path = "../src/own_arguments.rs"]
+mod own_arguments;
 #[path = "../src/script_interpreter.rs"]
 #[allow(dead_code)]
 mod script_interpreter;
@@ -92,6 +96,12 @@ mod error_handlers;
 #[path = "../src/array_blocks.rs"]
 #[allow(dead_code)]
 mod array_blocks;
+#[path = "../src/closure_blocks.rs"]
+#[allow(dead_code)]
+mod closure_blocks;
+#[path = "../src/item_scans.rs"]
+#[allow(dead_code)]
+mod item_scans;
 #[path = "../src/reference_blocks.rs"]
 #[allow(dead_code)]
 mod reference_blocks;
@@ -100,6 +110,8 @@ mod reference_blocks;
 mod walk_records;
 #[path = "../src/program_walk.rs"]
 mod program_walk;
+#[path = "../src/shared_arguments.rs"]
+mod shared_arguments;
 #[path = "../src/shared_variables.rs"]
 mod shared_variables;
 #[path = "../src/scope_rules.rs"]
@@ -142,6 +154,9 @@ mod source_files;
 #[path = "variable_names.rs"]
 #[allow(dead_code)]
 mod variable_names;
+#[path = "closure_calls.rs"]
+#[allow(dead_code)]
+mod closure_calls;
 #[path = "function_names.rs"]
 #[allow(dead_code)]
 mod function_names;
@@ -156,6 +171,8 @@ mod constant_names;
 mod site_places;
 #[path = "eval_glue.rs"]
 mod eval_glue;
+#[path = "array_cells.rs"]
+mod array_cells;
 #[path = "number_cells.rs"]
 #[allow(dead_code)]
 mod number_cells;

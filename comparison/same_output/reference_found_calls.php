@@ -37,3 +37,35 @@ for ($i = 0; $i < 20000; $i++) {
     }
 }
 echo $i, "\n";
+
+// The function a variable names changes where a call gets the variable
+// itself.
+function count_up(&$given_number) { $given_number++; return $given_number; }
+function keep_number($given_number) { return $given_number; }
+function choose_count(&$chosen_name) { $chosen_name = 'count_up'; }
+function choose_inside() {
+    $inner_name = 'keep_number';
+    $inner_number = 5;
+    choose_count($inner_name);
+    return $inner_name($inner_number) + $inner_number;
+}
+$counted_number = 1;
+$first_name = $second_name = $third_name = $fourth_name = 'keep_number';
+$choosing_name = 'choose_count';
+$choosing_items = ['choose_count'];
+echo $first_name($counted_number), $counted_number, "\n";
+choose_count($first_name);
+echo $first_name($counted_number), $counted_number, "\n";
+$choosing_name($second_name);
+echo $second_name($counted_number), $counted_number, "\n";
+choose_count(chosen_name: $third_name);
+echo $third_name($counted_number), $counted_number, "\n";
+$choosing_items[0]($fourth_name);
+echo $fourth_name($counted_number), $counted_number, "\n", choose_inside(), "\n";
+$closure_items = [fn($given_number) => $given_number];
+choose_count($closure_items[0]);
+echo $closure_items[0]($counted_number), $counted_number, "\n";
+$sixth_name = 'keep_number';
+$name_of_name = 'sixth_name';
+choose_count($$name_of_name);
+echo $sixth_name($counted_number), $counted_number, "\n";

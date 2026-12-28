@@ -5,6 +5,9 @@
 #[cfg(not(nphp_runtime))]
 use super::quick_shared::turn_plain_walk;
 use super::{ScriptInterpreter, *};
+use crate::reference_blocks::AskedUse;
+use crate::script_bytecode::{AskedPlace, SharingSource, find_added_slot};
+use crate::shared_arguments::describe_sharing;
 
 impl ScriptInterpreter<'_> {
     /// One of these steps, as [`Self::run_general_step`] runs the others.
@@ -24,7 +27,7 @@ impl ScriptInterpreter<'_> {
             } => self.read_shared(
                 target_slot,
                 (variable_slot, frame_index),
-                (is_quiet, is_taken),
+                (is_quiet, is_taken.then_some(*instruction_index)),
             ),
             CodeInstruction::WriteShared {
                 variable_slot,
@@ -43,11 +46,53 @@ impl ScriptInterpreter<'_> {
                 self.slot_cells[target_slot as usize] = shared_value;
                 Ok(())
             }
+            CodeInstruction::LinkByName {
+                linked_slot,
+                name_operand,
+                frame_index,
+                is_stored,
+                checked_slot,
+                own_frame,
+            } => self.link_by_name(
+                (linked_slot, is_stored),
+                (name_operand, frame_index),
+                [checked_slot, own_frame],
+            ),
             CodeInstruction::ShareSpread {
                 array_slot,
                 source_slot,
-                text_index,
-            } => self.share_spread(array_slot, source_slot, text_index),
+                sharing_source: SharingSource::WrittenText(text_index),
+            } => {
+                let text_items = &self.bytecode_program.text_items;
+                let spread_sharing = SpreadSharing::read_bytes(&text_items[text_index as usize]);
+                self.share_spread(array_slot, source_slot, spread_sharing)
+            }
+            CodeInstruction::ShareSpread {
+                array_slot,
+                source_slot,
+                sharing_source:
+                    SharingSource::FoundCallee {
+                        callee_slot,
+                        sharing_way,
+                    },
+            } => match self.find_outside_sharing(callee_slot) {
+                Some(sharing_bytes) => self.share_spread(
+                    array_slot,
+                    source_slot,
+                    SpreadSharing::read_bytes(&sharing_bytes).use_way(sharing_way),
+                ),
+                None => Ok(()),
+            },
+            CodeInstruction::AskParameter {
+                target_slot,
+                callee_slot,
+                asked_place,
+                asked_use,
+            } => {
+                let is_shared = self.ask_parameter(callee_slot, asked_place, asked_use)?;
+                self.write_integer(target_slot, i64::from(is_shared));
+                self.check_messages()
+            }
             CodeInstruction::BindResult {
                 target_slot,
                 source_slot,
@@ -137,38 +182,51 @@ impl ScriptInterpreter<'_> {
     }
 
     /// `$name` of a variable used with `&`: the value of its reference,
-    /// when it has one.
+    /// when it has one. An array is taken from it when `taken_for`, the
+    /// index of the step that changes it, is there and can't refuse it.
     #[inline(never)]
     pub(super) fn read_shared(
         &mut self,
         target_slot: u32,
         (variable_slot, frame_index): (u32, u32),
-        (is_quiet, is_taken): (bool, bool),
+        (is_quiet, taken_for): (bool, Option<usize>),
     ) -> Result<(), InstructionFailure> {
+        // `$list += 5` stops the script, and what runs at its end still
+        // finds the list.
+        let is_taken = taken_for.is_some_and(|change_index| {
+            let code_block = &self.bytecode_program.block_items[self.running_block];
+            match code_block.instruction_items.get(change_index) {
+                Some(&change_step) => find_added_slot(change_step).is_none_or(|added_slot| {
+                    added_slot != NO_RESULT_SLOT
+                        && matches!(
+                            self.slot_cells[added_slot as usize],
+                            ScriptValue::ArrayItems(_)
+                        )
+                }),
+                None => false,
+            }
+        });
         let variable_cell = &mut self.slot_cells[variable_slot as usize];
         let found_value = match variable_cell {
-            ScriptValue::SharedValue(shared_value) => {
-                let held_value = shared_value.find_value();
-                if is_taken && held_value.view_array().is_some() {
-                    let empty_array = ItemValue::create_array(ArrayValue::create_empty());
-                    take_item(shared_value.swap_value(empty_array))
-                } else {
-                    read_item(held_value)
-                }
-                .ok_or_else(create_text_failure)?
-            }
-            _ => match copy_or_take(variable_cell, is_taken) {
+            ScriptValue::SharedValue(shared_value) => copy_or_take_shared(shared_value, is_taken)?,
+            _ => match copy_or_take(variable_cell, is_taken)? {
                 Some(found_value) => found_value,
                 None => {
                     if !is_quiet {
+                        // `$GLOBALS['name']`, of the script's own.
+                        let is_global = frame_index == GLOBAL_FRAME;
+                        let named_frame = if is_global { 0 } else { frame_index as usize };
                         let variable_name = self
                             .bytecode_program
-                            .find_variable_names(self.script_program, frame_index as usize)
+                            .find_variable_names(self.script_program, named_frame)
                             .find_name(variable_slot as usize)
                             .unwrap_or_default();
+                        let name_failure = match is_global {
+                            true => NameFailure::UnsetGlobal(variable_name.as_bytes()),
+                            false => NameFailure::UnsetName(variable_name.as_bytes()),
+                        };
                         let mut error_message = String::new();
-                        let _ = NameFailure::UnsetName(variable_name.as_bytes())
-                            .write_message(&mut error_message);
+                        let _ = name_failure.write_message(&mut error_message);
                         self.add_message(E_WARNING, error_message);
                     }
                     ScriptValue::NullValue
@@ -217,9 +275,8 @@ impl ScriptInterpreter<'_> {
             let walked_view =
                 view_value(&self.slot_cells[walked_slot as usize]).unwrap_or(ValueView::NullValue);
             if !matches!(walked_view, ValueView::ArrayItems(_)) {
-                let mut warning_text = String::new();
-                let _ = write_walk_warning(walked_view, &mut warning_text);
-                self.add_message(E_WARNING, warning_text);
+                let warning_text = create_walk_warning(walked_view);
+                self.add_walk_warning(warning_text);
                 return self.check_messages();
             }
             let record_address =
@@ -236,9 +293,8 @@ impl ScriptInterpreter<'_> {
         let walked_value = if walked_value.find_value().view_array().is_some() {
             walked_value
         } else {
-            let mut warning_text = String::new();
-            let _ = write_walk_warning(walked_value.view_value(), &mut warning_text);
-            self.add_message(E_WARNING, warning_text);
+            let warning_text = create_walk_warning(walked_value.view_value());
+            self.add_walk_warning(warning_text);
             ReferenceValue::create_reference(ItemValue::create_array(ArrayValue::create_empty()))
                 .ok_or_else(create_text_failure)?
         };
@@ -248,6 +304,112 @@ impl ScriptInterpreter<'_> {
         self.check_messages()
     }
 
+    /// What a function takes and gives by reference that the program
+    /// doesn't have, by its name in lower case.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn describe_outside_function(&mut self, lower_name: &[u8]) -> Option<Box<[u8]>> {
+        let shared_world = self.shared_world.borrow();
+        if shared_world.has_eval_function(lower_name) {
+            return shared_world.describe_eval_function(lower_name);
+        }
+        drop(shared_world);
+        self.eval_host.as_mut()?.describe_host_function(lower_name)
+    }
+
+    /// The same of the function a call found, whose number is in the slot;
+    /// `None` too for one of the program's own.
+    fn find_outside_sharing(&mut self, callee_slot: u32) -> Option<Rc<[u8]>> {
+        let ScriptValue::IntegerNumber(callee_number) = self.slot_cells[callee_slot as usize]
+        else {
+            return None;
+        };
+        let function_number = self.resolve_closure(callee_number);
+        self.find_numbered_sharing(function_number)
+    }
+
+    fn find_numbered_sharing(&self, function_number: i64) -> Option<Rc<[u8]>> {
+        let outside_index = usize::try_from(function_number.checked_sub(OUTSIDE_FUNCTION_BASE)?);
+        let outside_function = self.outside_function_items.get(outside_index.ok()?)?;
+        outside_function.sharing_bytes.clone()
+    }
+
+    /// [`CodeInstruction::AskParameter`]: whether it is a reference.
+    #[inline(never)]
+    fn ask_parameter(
+        &mut self,
+        callee_slot: u32,
+        asked_place: AskedPlace,
+        asked_use: AskedUse,
+    ) -> Result<bool, InstructionFailure> {
+        let Some(sharing_bytes) = self.find_outside_sharing(callee_slot) else {
+            return Ok(false);
+        };
+        let spread_sharing = SpreadSharing::read_bytes(&sharing_bytes);
+        let argument_position = match asked_place {
+            AskedPlace::PlaceNumber(place_number) => Some(place_number as usize),
+            AskedPlace::NamedText(text_index) => {
+                spread_sharing.find_position(&self.bytecode_program.text_items[text_index as usize])
+            }
+            AskedPlace::AnyPlace => None,
+        };
+        let Some(argument_position) = argument_position else {
+            return match asked_place {
+                AskedPlace::AnyPlace => Err(refuse_unbuilt(false)),
+                _ => Ok(false),
+            };
+        };
+        if !spread_sharing.is_shared(argument_position) {
+            return Ok(false);
+        }
+        let mut message_text = String::new();
+        match asked_use {
+            AskedUse::GiveAnswer => {}
+            AskedUse::RefuseValue => {
+                let _ = spread_sharing.write_refusal(argument_position, &mut message_text);
+                return Err(InstructionFailure::ThrownError(Box::new(ThrownError {
+                    thrown_class: Some(ThrownClass::Error),
+                    error_message: message_text,
+                    call_frame: None,
+                    error_place: None,
+                })));
+            }
+            AskedUse::WarnValue => {
+                let _ = spread_sharing.write_warning(argument_position, &mut message_text);
+                self.add_message(E_WARNING, message_text);
+            }
+            AskedUse::RefuseUnbuilt => return Err(refuse_unbuilt(false)),
+        }
+        Ok(true)
+    }
+
+    /// [`Self::refuse_shared_callee`] of a function a call found.
+    pub(super) fn refuse_shared_number(
+        &mut self,
+        function_number: Option<i64>,
+    ) -> Result<(), InstructionFailure> {
+        let Some(function_number) = function_number else {
+            return Ok(());
+        };
+        let function_number = self.resolve_closure(function_number);
+        match self.find_numbered_sharing(function_number) {
+            Some(_) => Err(refuse_unbuilt(true)),
+            None => Ok(()),
+        }
+    }
+
+    /// Refuses a function that takes or gives anything by reference, by its
+    /// name in lower case, where PHP itself calls it.
+    pub(super) fn refuse_shared_callee(
+        &mut self,
+        lower_name: &[u8],
+    ) -> Result<(), InstructionFailure> {
+        match self.describe_outside_function(lower_name) {
+            Some(_) => Err(refuse_unbuilt(true)),
+            None => Ok(()),
+        }
+    }
+
     /// [`CodeInstruction::ShareSpread`].
     #[cold]
     #[inline(never)]
@@ -255,10 +417,8 @@ impl ScriptInterpreter<'_> {
         &mut self,
         array_slot: u32,
         source_slot: u32,
-        text_index: u32,
+        spread_sharing: SpreadSharing<'_>,
     ) -> Result<(), InstructionFailure> {
-        let spread_sharing =
-            SpreadSharing::read_bytes(&self.bytecode_program.text_items[text_index as usize]);
         if source_slot == NO_RESULT_SLOT {
             let value_array = match self.take_slot(array_slot) {
                 ScriptValue::ArrayItems(value_array) => value_array,
@@ -339,20 +499,17 @@ impl ScriptInterpreter<'_> {
             ScriptValue::SharedValue(shared_value) => Some(shared_value.clone()),
             _ => None,
         };
-        let Some(walked_item) = walked_cell.see_through_mut().find_item_mut() else {
-            return Ok(false);
-        };
-        // Safety: the slot has the record of the loop, which goes on.
-        let found_element = unsafe { crate::walk_records::find_next(record_address, walked_item) };
+        let found_element = change_walked(walked_cell, |walked_item| {
+            // Safety: the slot has the record of the loop, which goes on.
+            unsafe { crate::walk_records::find_next(record_address, walked_item) }
+        })?;
         let (shared_value, item_place) = match found_element {
             Ok(found_element) => found_element,
             Err(crate::walk_records::WalkEnd::LastElement) => return Ok(false),
             Err(crate::walk_records::WalkEnd::OtherValue) => {
-                let mut warning_text = String::new();
-                let walked_view =
-                    view_argument(self.slot_cells[walked_slot as usize].see_through());
-                let _ = write_walk_warning(walked_view, &mut warning_text);
-                self.add_message(E_WARNING, warning_text);
+                let walked_view = view_walked(&self.slot_cells[walked_slot as usize]);
+                let warning_text = create_walk_warning(walked_view);
+                self.add_walk_warning(warning_text);
                 return Ok(false);
             }
             Err(crate::walk_records::WalkEnd::ArrayFailed(array_failure)) => {
@@ -370,11 +527,7 @@ impl ScriptInterpreter<'_> {
         match &kept_reference {
             // Safety: nothing looks at the reference's value here.
             Some(shared_value) => settle_last(unsafe { &mut *shared_value.find_value_mut() }),
-            None => {
-                if let Some(walked_item) = self.slot_cells[walked_slot as usize].find_item_mut() {
-                    settle_last(walked_item);
-                }
-            }
+            None => change_walked(&mut self.slot_cells[walked_slot as usize], settle_last)?,
         }
         Ok(true)
     }
@@ -386,8 +539,8 @@ impl ScriptInterpreter<'_> {
         key_slot: u32,
         item_place: usize,
     ) -> Result<(), InstructionFailure> {
-        let walked_cell = self.slot_cells[walked_slot as usize].see_through();
-        let ValueView::ArrayItems(array_view) = view_argument(walked_cell) else {
+        let walked_cell = &self.slot_cells[walked_slot as usize];
+        let ValueView::ArrayItems(array_view) = view_walked(walked_cell) else {
             return Ok(());
         };
         let found_key = match array_view.find_place_text(item_place) {
@@ -425,9 +578,24 @@ pub(super) fn turn_shared_loop(
     unsafe { crate::walk_records::turn_quickly(record_number as u64, walked_item, value_item) }
 }
 
+/// `copy_or_take` of a reference's value.
+pub(super) fn copy_or_take_shared(
+    shared_value: &ReferenceValue,
+    is_taken: bool,
+) -> Result<ScriptValue, InstructionFailure> {
+    let held_value = shared_value.find_value();
+    if is_taken && held_value.view_array().is_some() {
+        let empty_array = ItemValue::create_array(ArrayValue::create_empty());
+        take_item(shared_value.swap_value(empty_array))
+    } else {
+        read_item(held_value)
+    }
+    .ok_or_else(create_text_failure)
+}
+
 /// The reference of a variable, which is made when it has none: `null`
 /// is in that of one with no value.
-fn share_cell(source_cell: &mut ScriptValue) -> Result<ScriptValue, InstructionFailure> {
+pub(super) fn share_cell(source_cell: &mut ScriptValue) -> Result<ScriptValue, InstructionFailure> {
     if let ScriptValue::SharedValue(shared_value) = source_cell {
         return Ok(ScriptValue::SharedValue(shared_value.clone()));
     }
@@ -440,4 +608,88 @@ fn share_cell(source_cell: &mut ScriptValue) -> Result<ScriptValue, InstructionF
         .ok_or_else(create_text_failure)?;
     *source_cell = ScriptValue::SharedValue(shared_value.clone());
     Ok(ScriptValue::SharedValue(shared_value))
+}
+
+/// What `change_item` gives for the value a `foreach` by reference walks:
+/// the variable's, or its reference's.
+#[inline(always)]
+fn change_walked<ChangeAnswer>(
+    walked_cell: &mut ScriptValue,
+    change_item: impl FnOnce(&mut ItemValue) -> ChangeAnswer,
+) -> Result<ChangeAnswer, InstructionFailure> {
+    if let ScriptValue::SharedValue(shared_value) = walked_cell {
+        // Safety: nothing else looks at the reference's value meanwhile.
+        return Ok(change_item(unsafe { &mut *shared_value.find_value_mut() }));
+    }
+    #[cfg(not(nphp_runtime))]
+    return Ok(change_item(walked_cell));
+    // In a compiled program a slot of code from `eval` is no array's
+    // element: its value is one while it changes.
+    #[cfg(nphp_runtime)]
+    {
+        let mut walked_item =
+            create_item(walked_cell.take_value()).ok_or_else(create_text_failure)?;
+        let change_answer = change_item(&mut walked_item);
+        *walked_cell = take_item(walked_item).ok_or_else(create_text_failure)?;
+        Ok(change_answer)
+    }
+}
+
+/// The value a `foreach` by reference walks.
+fn view_walked(walked_cell: &ScriptValue) -> ValueView<'_> {
+    match walked_cell {
+        ScriptValue::SharedValue(shared_value) => shared_value.view_value(),
+        walked_value => view_argument(walked_value),
+    }
+}
+
+/// The whole number of a variable that may have a reference, in it or its
+/// own (`quick_shared.rs` has interpreter mode's).
+#[cfg(nphp_runtime)]
+#[inline(always)]
+pub(super) fn read_shared_number(slot_cells: &[ScriptValue], shared_slot: u32) -> Option<i64> {
+    match slot_cells.get(shared_slot as usize)? {
+        ScriptValue::SharedValue(shared_value) => shared_value.find_value().view_integer(),
+        ScriptValue::IntegerNumber(own_number) => Some(*own_number),
+        _ => None,
+    }
+}
+
+/// Puts a slot's whole number over the one such a variable has; `false`,
+/// with nothing done, for any other values.
+#[cfg(nphp_runtime)]
+#[inline(always)]
+pub(super) fn write_shared_number(
+    slot_cells: &mut [ScriptValue],
+    shared_slot: u32,
+    source_slot: u32,
+) -> bool {
+    let Some(&ScriptValue::IntegerNumber(new_number)) = slot_cells.get(source_slot as usize) else {
+        return false;
+    };
+    match slot_cells.get_mut(shared_slot as usize) {
+        Some(ScriptValue::SharedValue(shared_value)) => {
+            // Safety: nothing else looks at the reference's value meanwhile.
+            unsafe { &mut *shared_value.find_value_mut() }.replace_integer(new_number)
+        }
+        Some(ScriptValue::IntegerNumber(own_number)) => {
+            *own_number = new_number;
+            true
+        }
+        _ => false,
+    }
+}
+
+impl SharedWorld {
+    /// What a function code from `eval` declared takes and gives by
+    /// reference.
+    pub(crate) fn describe_eval_function(&self, lower_name: &[u8]) -> Option<Box<[u8]>> {
+        let eval_function = self.eval_functions.find_function(lower_name)?;
+        let arrived_program = &eval_function.find_program().script_program;
+        describe_sharing(&arrived_program.function_items[eval_function.function_index as usize])
+    }
+}
+
+pub(super) fn refuse_unbuilt(is_call: bool) -> InstructionFailure {
+    InstructionFailure::DescribedFailure(String::from(find_unbuilt_text(is_call)))
 }

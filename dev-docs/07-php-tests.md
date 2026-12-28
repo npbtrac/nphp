@@ -11,7 +11,7 @@ The core's test folders at the tag `php-8.5.13` (commit
 `46bcb661df53d9ded93fef239e15707bf7cea2e9`): `Zend/tests`, `tests`, and
 the `tests` folders of `ext/standard`, `ext/spl`, `ext/reflection`,
 `ext/pcre`, `ext/date`, `ext/json`, `ext/hash`, `ext/random`, `ext/uri`
-and `ext/opcache`: 14,029 tests.
+and `ext/opcache`: 14,029 tests, and since epic 34 `ext/ctype`: 14,078.
 
 They are not kept in the repository.
 [`comparison/php_tests/fetch_php_tests.sh`](../comparison/php_tests/fetch_php_tests.sh)
@@ -144,16 +144,18 @@ skips and one that never ends.
 
 ## The counts
 
-After epic 19, story 4 (2026-12-26), which made 9 more pass, all with
-`global` or `static`. Five more now run and count as different, only as
+After epic 21, story 1 (2026-12-26), which made 2 more pass, both in
+`ext/standard/tests`. One of `Zend/tests` now runs and counts as different
+(`bug66218.phpt`): it looks for `dl`, a function nphp doesn't have yet.
+Epic 19, story 4 had made 9 more pass. Several count as different only as
 PHP's runner turns `fatal_error_backtraces` off, a setting nphp doesn't
 have yet: their messages are PHP's.
 
 | Folder | Tests | PHP passes | nphp passes | Differs | Refused | Left out |
 |---|---:|---:|---:|---:|---:|---:|
-| `Zend/tests` | 5427 | 5287 | 161 | 185 | 4941 | 140 |
-| `tests` | 895 | 757 | 82 | 14 | 661 | 138 |
-| `ext/standard/tests` | 3900 | 3208 | 8 | 9 | 3191 | 692 |
+| `Zend/tests` | 5427 | 5287 | 183 | 199 | 4905 | 140 |
+| `tests` | 895 | 757 | 83 | 14 | 660 | 138 |
+| `ext/standard/tests` | 3900 | 3208 | 11 | 9 | 3188 | 692 |
 | `ext/spl/tests` | 801 | 796 | 0 | 0 | 796 | 5 |
 | `ext/reflection/tests` | 540 | 534 | 0 | 0 | 534 | 6 |
 | `ext/pcre/tests` | 174 | 166 | 0 | 0 | 166 | 8 |
@@ -162,10 +164,17 @@ have yet: their messages are PHP's.
 | `ext/hash/tests` | 85 | 82 | 0 | 0 | 82 | 3 |
 | `ext/random/tests` | 70 | 69 | 0 | 0 | 69 | 1 |
 | `ext/uri/tests` | 335 | 329 | 0 | 0 | 329 | 6 |
-| `ext/opcache/tests` | 998 | 952 | 20 | 1 | 931 | 46 |
-| **All** | 14029 | 12967 | 271 | 211 | 12485 | 1062 |
+| `ext/opcache/tests` | 998 | 952 | 24 | 4 | 924 | 46 |
+| `ext/ctype/tests` | 49 | 48 | 0 | 0 | 48 | 1 |
+| **All** | 14078 | 13015 | 301 | 228 | 12486 | 1063 |
 
-`ext/ctype/tests` (epic 34, story 3; not in the table's sum): 49 tests,
+With `var_dump` and `print_r` swapped for a function of the script's own,
+89 of PHP's tests that call one of epic 21's functions of story 1 print in
+both modes what PHP prints for the same files. The others: 5 print keys
+taken at random, 1 has its `declare` out of place then, and nphp refuses
+75 for something else in them (`try`, `class`, references and the like).
+
+`ext/ctype/tests` (epic 34, story 3): 49 tests,
 PHP passes 48, 1 left out (it needs a German locale). nphp has all of
 `ctype` and still refuses the 48, each for a function of PHP's core it
 has not yet: `setlocale` with its constants (46), `chr` and `var_dump`.

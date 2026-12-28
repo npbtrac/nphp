@@ -1394,3 +1394,24 @@ Stack trace:
 #1 {main}
   thrown in ROOT/main.php on line 4
 
+##### a message in eval before the function it calls
+<?php
+function show($shown) {
+    echo "show $shown\n";
+    return true;
+}
+eval("\n\ntwin_filter([1, 2], 'show', null);");
+$long_code = "\ntwin_map('show', [3]); twin_filter([4], 'show', null);";
+eval($long_code);
+echo "after\n";
+--- answer 0
+
+Deprecated: array_filter(): Passing null to parameter #3 ($mode) of type int is deprecated in ROOT/main.php(6) : eval()'d code on line 3
+show 1
+show 2
+show 3
+
+Deprecated: array_filter(): Passing null to parameter #3 ($mode) of type int is deprecated in ROOT/main.php(8) : eval()'d code on line 2
+show 4
+after
+

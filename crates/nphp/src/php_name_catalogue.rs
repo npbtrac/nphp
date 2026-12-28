@@ -275,7 +275,8 @@ mod php_name_catalogue_tests {
                 class_code.as_bytes(),
                 "nphp check",
                 "nphp check",
-                &Rc::new(ScopeNames::default()),
+                (&Rc::new(ScopeNames::default()), false),
+                &mut |_| false,
             )
             .is_ok();
             assert_eq!(

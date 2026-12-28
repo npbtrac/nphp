@@ -11,6 +11,7 @@ argument_values.rs: pub enum ArgumentValue<'value>: IntegerNumber(i64)
 argument_values.rs: pub enum ArgumentValue<'value>: FloatNumber(f64)
 argument_values.rs: pub enum ArgumentValue<'value>: TextBytes(&'value [u8])
 argument_values.rs: pub enum ArgumentValue<'value>: ArrayItems(ArrayReader<'value>)
+argument_values.rs: pub enum ArgumentValue<'value>: ClosureItem
 argument_values.rs: pub enum ArrayKey<'key>
 argument_values.rs: pub enum ArrayKey<'key>: WholeNumber(i64)
 argument_values.rs: pub enum ArrayKey<'key>: TextBytes(&'key [u8])
@@ -155,9 +156,10 @@ item_descriptions.rs: impl ValueType: pub const INTEGER_TYPE: ValueType = ValueT
 item_descriptions.rs: impl ValueType: pub const FLOAT_TYPE: ValueType = ValueType(1 << 4)
 item_descriptions.rs: impl ValueType: pub const TEXT_TYPE: ValueType = ValueType(1 << 5)
 item_descriptions.rs: impl ValueType: pub const ARRAY_TYPE: ValueType = ValueType(1 << 6)
-item_descriptions.rs: impl ValueType: pub const CALLABLE_TYPE: ValueType = ValueType(1 << 7)
-item_descriptions.rs: impl ValueType: pub const VOID_TYPE: ValueType = ValueType(1 << 9)
-item_descriptions.rs: impl ValueType: pub const MIXED_TYPE: ValueType = ValueType(((1 << 7) - 1) | (1 << 11))
+item_descriptions.rs: impl ValueType: pub const CLOSURE_TYPE: ValueType = ValueType(1 << 8)
+item_descriptions.rs: impl ValueType: pub const CALLABLE_TYPE: ValueType = ValueType(1 << 9)
+item_descriptions.rs: impl ValueType: pub const VOID_TYPE: ValueType = ValueType(1 << 11)
+item_descriptions.rs: impl ValueType: pub const MIXED_TYPE: ValueType = ValueType(((1 << 7) - 1) | (1 << 8) | (1 << 13))
 item_descriptions.rs: impl ValueType: pub const fn join_type(self, other_type: ValueType) -> ValueType
 item_descriptions.rs: impl ValueType: pub const fn allow_null(self) -> ValueType
 item_descriptions.rs: impl ValueType: pub const fn has_type(self, other_type: ValueType) -> bool

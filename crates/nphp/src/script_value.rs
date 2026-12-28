@@ -18,6 +18,7 @@ use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 
 use crate::array_blocks::ArrayValue;
+use crate::closure_blocks::ClosureValue;
 use crate::key_texts::{MOST_PACKED_KEY, join_key_word};
 use crate::native_layout::MAX_TEXT_TOTAL;
 use crate::reference_blocks::ReferenceValue;
@@ -46,6 +47,8 @@ pub enum ScriptValue {
     /// A value other variables or elements have too (`&`, epic 19): in a
     /// variable or an element only, never in a temporary value.
     SharedValue(ReferenceValue) = 7,
+    /// A closure (epic 19, story 5), shared as a string is.
+    ClosureItem(ClosureValue) = 8,
 }
 
 impl Clone for ScriptValue {
@@ -66,6 +69,64 @@ impl Clone for ScriptValue {
 /// value.
 type ValueHalves = [MaybeUninit<u64>; 2];
 const _: () = assert!(size_of::<ScriptValue>() == 16 && align_of::<ScriptValue>() == 8);
+
+/// A value on its way from one place to another as its two halves, which
+/// stay in the processor's registers: a [`ScriptValue`] that is one of
+/// several kinds is put together on the stack. It must be written
+/// somewhere: its use of a block isn't given back by itself.
+#[must_use]
+pub struct SplitValue(ValueHalves);
+
+impl SplitValue {
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub fn create_split(script_value: ScriptValue) -> SplitValue {
+        SplitValue(match script_value {
+            ScriptValue::IntegerNumber(whole_number) => {
+                [MaybeUninit::new(3), MaybeUninit::new(whole_number as u64)]
+            }
+            ScriptValue::FloatNumber(float_value) => {
+                [MaybeUninit::new(4), MaybeUninit::new(float_value.to_bits())]
+            }
+            ScriptValue::BooleanValue(boolean_value) => [
+                MaybeUninit::new(2 | u64::from(boolean_value) << 8),
+                MaybeUninit::new(0),
+            ],
+            ScriptValue::NullValue => [MaybeUninit::new(1), MaybeUninit::new(0)],
+            _ => {
+                let value_halves = script_value.read_halves();
+                core::mem::forget(script_value);
+                value_halves
+            }
+        })
+    }
+
+    /// A copy of a value: one use more of its block.
+    #[cfg(not(nphp_runtime))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub fn copy_value(script_value: &ScriptValue) -> SplitValue {
+        script_value.count_use();
+        SplitValue(script_value.read_halves())
+    }
+
+    /// Writes a value that has no block, in a place that holds nothing.
+    ///
+    /// # Safety
+    /// The value has no block, so that the copy is no use of it, and the
+    /// place may be written.
+    #[cfg(not(nphp_runtime))]
+    #[inline(always)]
+    pub unsafe fn copy_plain(&self, item_address: *mut ScriptValue) {
+        // Safety: the caller's promise.
+        unsafe { item_address.cast::<ValueHalves>().write(self.0) };
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub fn join_value(self) -> ScriptValue {
+        // Safety: the halves are a value's, whose use of its block goes
+        // with them.
+        unsafe { core::mem::transmute::<ValueHalves, ScriptValue>(self.0) }
+    }
+}
 
 /// A new value in the place of another. The usual way, `*slot = value`,
 /// may make the value on the stack, in parts, while the old one is let go
@@ -142,6 +203,26 @@ impl ScriptValue {
         }
     }
 
+    /// [`ScriptValue::write_over`] of a value in its halves.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub fn write_split(&mut self, split_value: SplitValue) {
+        self.put_halves(split_value.0);
+    }
+
+    /// Any value, where the caller has let go of the old one or knows that
+    /// it needs none: nothing is asked of it.
+    #[cfg_attr(not(any(debug_assertions, nphp_runtime)), inline(always))]
+    #[cfg_attr(nphp_runtime, inline(never))]
+    pub fn write_unheld(&mut self, new_value: ScriptValue) {
+        let new_halves = SplitValue::create_split(new_value).0;
+        // Safety: the place is this value's, and the halves are a value's.
+        unsafe {
+            core::ptr::from_mut(self)
+                .cast::<ValueHalves>()
+                .write(new_halves);
+        }
+    }
+
     /// One use more of its block, when it has one: that of a copy of its
     /// bytes.
     #[cfg_attr(not(debug_assertions), inline(always))]
@@ -150,6 +231,7 @@ impl ScriptValue {
             ScriptValue::TextString(text_value) => core::mem::forget(text_value.clone()),
             ScriptValue::ArrayItems(array_value) => core::mem::forget(array_value.clone()),
             ScriptValue::SharedValue(shared_value) => core::mem::forget(shared_value.clone()),
+            ScriptValue::ClosureItem(closure_value) => core::mem::forget(closure_value.clone()),
             ScriptValue::NoValue
             | ScriptValue::NullValue
             | ScriptValue::BooleanValue(_)
@@ -235,7 +317,10 @@ impl ScriptValue {
     fn put_halves(&mut self, new_halves: ValueHalves) {
         let is_counted = matches!(
             self,
-            ScriptValue::TextString(_) | ScriptValue::ArrayItems(_) | ScriptValue::SharedValue(_)
+            ScriptValue::TextString(_)
+                | ScriptValue::ArrayItems(_)
+                | ScriptValue::SharedValue(_)
+                | ScriptValue::ClosureItem(_)
         );
         let old_halves = is_counted.then(|| self.read_halves());
         // Safety: the place is this value's, whose own bytes are let go of
@@ -282,6 +367,9 @@ impl ScriptValue {
             ScriptValue::TextString(text_value) => ValueView::TextBytes(text_value.find_bytes()),
             ScriptValue::ArrayItems(array_value) => ValueView::ArrayItems(array_value.find_view()),
             ScriptValue::SharedValue(shared_value) => shared_value.view_value(),
+            ScriptValue::ClosureItem(closure_value) => {
+                ValueView::ClosureItem(closure_value.find_view())
+            }
         }
     }
 
@@ -553,6 +641,23 @@ impl Clone for TextValue {
         // which a script has 1 GiB: 4 bytes hold their count.
         use_count.set(use_count.get() + 1);
         TextValue(self.0)
+    }
+}
+
+impl TextValue {
+    /// Ends this use of the string when it is not the last one: `false`,
+    /// with nothing done, when it is. This is then no string any more, and
+    /// is not dropped.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn release_shared(&self) -> bool {
+        // Safety: the block is live while this uses it.
+        let use_count = unsafe { &self.0.as_ref().use_count };
+        let is_shared = use_count.get() > 1;
+        if is_shared {
+            use_count.set(use_count.get() - 1);
+        }
+        is_shared
     }
 }
 
@@ -956,6 +1061,166 @@ impl PackedText {
     }
 }
 
+/// A string whose block is the smallest there is, as the last 12 of the
+/// block's 16 bytes are: its form and its bytes, with 0 after the last.
+#[cfg(not(nphp_runtime))]
+#[derive(Clone, Copy)]
+pub struct TinyText {
+    form_word: u32,
+    next_word: u64,
+}
+
+#[cfg(not(nphp_runtime))]
+impl TinyText {
+    /// The text before a number, for [`TinyText::join_number`]: at most
+    /// seven bytes, the first the lowest, and their count the highest.
+    pub fn pack_text(text_bytes: &[u8]) -> Option<u64> {
+        let mut packed_bytes = [0; 8];
+        packed_bytes[..7]
+            .get_mut(..text_bytes.len())?
+            .copy_from_slice(text_bytes);
+        packed_bytes[7] = text_bytes.len() as u8;
+        Some(u64::from_le_bytes(packed_bytes))
+    }
+
+    /// A text as [`TinyText::pack_text`] gives it, then a whole number
+    /// below 10,000 in decimal: at most eleven bytes.
+    #[inline(always)]
+    pub fn join_number(packed_text: u64, short_number: u32) -> TinyText {
+        let (digit_bytes, digit_count) = pack_short_number(short_number);
+        let digit_bytes = u64::from(u32::from_le_bytes(digit_bytes));
+        let text_length = (packed_text >> 56) as usize;
+        let text_bytes = packed_text << 8 >> 8;
+        let text_bits = 8 * (text_length as u32 & 7);
+        // The first eight bytes, then those after them.
+        let low_bytes = text_bytes | digit_bytes << text_bits;
+        let high_bytes = (digit_bytes >> 1) >> (63 - text_bits);
+        TinyText {
+            form_word: (text_length + digit_count) as u32 | (low_bytes as u32) << 8,
+            next_word: low_bytes >> 24 | high_bytes << 40,
+        }
+    }
+
+    /// Whether another string is this one.
+    #[inline(always)]
+    pub fn is_text(self, other_text: &TextValue) -> bool {
+        // Safety: a live block has a head. The form of a string says its
+        // block's size, and one of the same form is as this one is.
+        let text_head = unsafe { other_text.0.as_ref() };
+        text_head.form_word == self.form_word && text_head.next_word == self.next_word
+    }
+}
+
+/// Another string compared with parts one after the other, none of which
+/// is written anywhere: `is_same` as far as they were added. Each part
+/// gives a new one of these, which stays in the processor's registers.
+#[cfg(not(nphp_runtime))]
+#[derive(Clone, Copy)]
+pub struct ComparedParts<'text> {
+    /// The string's bytes; of a short string all its block has for them,
+    /// 0 after the last, so that most parts are compared as one number.
+    block_bytes: &'text [u8],
+    text_length: usize,
+    added_length: usize,
+    is_same: bool,
+}
+
+#[cfg(not(nphp_runtime))]
+impl<'text> ComparedParts<'text> {
+    #[inline(always)]
+    pub fn create_parts(compared_text: &'text TextValue) -> ComparedParts<'text> {
+        let text_form = compared_text.read_form();
+        let text_length = usize::from(text_form);
+        let block_bytes = if text_form == LONG_FORM || text_length <= TINY_TEXT_SIZE {
+            compared_text.find_bytes()
+        } else {
+            // Safety: the block of a short string has that many, each
+            // written when it was made.
+            unsafe {
+                core::slice::from_raw_parts(
+                    compared_text.find_block_bytes(INLINE_OFFSET),
+                    SHORT_TEXT_SIZE,
+                )
+            }
+        };
+        ComparedParts {
+            block_bytes,
+            text_length: if text_form == LONG_FORM {
+                block_bytes.len()
+            } else {
+                text_length
+            },
+            added_length: 0,
+            is_same: true,
+        }
+    }
+
+    #[inline(always)]
+    pub fn add_text(self, part_text: &TextValue) -> ComparedParts<'text> {
+        let part_length = usize::from(part_text.read_form());
+        if part_length <= 8 {
+            // Safety: a live block has a head.
+            let text_head = unsafe { part_text.0.as_ref() };
+            return self.add_packed(
+                u64::from(text_head.form_word >> 8) | text_head.next_word << 24,
+                part_length,
+            );
+        }
+        self.add_bytes(part_text.find_bytes())
+    }
+
+    #[inline(always)]
+    pub fn add_number(self, whole_number: i64) -> ComparedParts<'text> {
+        if let Ok(short_number @ 0..=9999) = u32::try_from(whole_number) {
+            let (digit_bytes, digit_count) = pack_short_number(short_number);
+            return self.add_packed(u64::from(u32::from_le_bytes(digit_bytes)), digit_count);
+        }
+        let mut integer_buffer = [0; 20];
+        self.add_bytes(format_integer(whole_number, &mut integer_buffer))
+    }
+
+    /// Whether the parts added are the whole string.
+    #[inline(always)]
+    pub fn is_whole(self) -> bool {
+        self.is_same && self.added_length == self.text_length
+    }
+
+    /// At most eight bytes, the first the lowest and 0 past the last.
+    #[inline(always)]
+    fn add_packed(self, part_bytes: u64, part_length: usize) -> ComparedParts<'text> {
+        if let Some(own_bytes) = self
+            .block_bytes
+            .get(self.added_length..self.added_length + 8)
+            .and_then(|own_bytes| own_bytes.first_chunk::<8>())
+        {
+            // The bytes of the string that are past the part don't count.
+            let part_mask = u64::MAX.unbounded_shr(64 - 8 * part_length as u32);
+            return ComparedParts {
+                added_length: self.added_length + part_length,
+                is_same: self.is_same & (u64::from_le_bytes(*own_bytes) & part_mask == part_bytes),
+                ..self
+            };
+        }
+        self.add_bytes(&part_bytes.to_le_bytes()[..part_length.min(8)])
+    }
+
+    #[inline(always)]
+    fn add_bytes(self, part_bytes: &[u8]) -> ComparedParts<'text> {
+        ComparedParts {
+            added_length: self.added_length + part_bytes.len(),
+            is_same: self.is_same & has_bytes_at(self.block_bytes, self.added_length, part_bytes),
+            ..self
+        }
+    }
+}
+
+/// Whether these bytes are at a place of others.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn has_bytes_at(all_bytes: &[u8], byte_offset: usize, part_bytes: &[u8]) -> bool {
+    all_bytes.get(byte_offset..byte_offset + part_bytes.len()) == Some(part_bytes)
+}
+
 /// Counts a string whose length changes: `false`, with nothing done, past
 /// a limit.
 #[inline(always)]
@@ -1238,6 +1503,26 @@ impl TextValue {
         true
     }
 
+    /// [`TextValue::replace_packed`] of a string of the smallest block.
+    #[cfg(not(nphp_runtime))]
+    #[inline(always)]
+    pub fn replace_tiny(&mut self, tiny_text: TinyText) -> bool {
+        let Some(old_length) = self.find_own_short() else {
+            return false;
+        };
+        let new_length = usize::from(tiny_text.form_word as u8);
+        if old_length > TINY_TEXT_SIZE || !change_short_bytes(old_length, new_length) {
+            return false;
+        }
+        // Safety: nothing else uses the block, which has a head.
+        unsafe {
+            let text_head = self.0.as_ptr();
+            (*text_head).form_word = tiny_text.form_word;
+            (*text_head).next_word = tiny_text.next_word;
+        }
+        true
+    }
+
     /// Makes a string that nothing else uses the one gathered, when both
     /// have blocks of one size or both are long: `false`, with nothing
     /// done, for any other and past a memory limit.
@@ -1386,6 +1671,22 @@ impl TextValue {
         (text_length <= PackedText::MOST_BYTES).then_some(((form_word >> 8) as u8, text_length))
     }
 
+    /// The form of the string's block with the 7 bytes after it: the
+    /// length and the first 7 bytes of a string that is not long, and what
+    /// two equal strings always have the same.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn read_start_word(&self) -> u64 {
+        // Safety: the block is live while this uses it, and has a head,
+        // whose last 12 bytes these are the first 8 of.
+        unsafe {
+            (self.0.as_ptr() as *const u8)
+                .add(FORM_OFFSET)
+                .cast::<u64>()
+                .read_unaligned()
+        }
+    }
+
     /// The word an array has for the string as its key when it is one of
     /// at most 7 bytes ([`crate::key_texts::join_key_word`]); 0 for a
     /// longer one.
@@ -1402,6 +1703,36 @@ impl TextValue {
         // Those past its last one are 0, as in every short string.
         debug_assert!(first_bytes >> (8 * text_length) == 0);
         join_key_word(first_bytes, text_length)
+    }
+
+    /// The form and 7 bytes of a short string: the block's from the fifth
+    /// on, of its first 16, which are written in every form.
+    #[inline(always)]
+    pub fn find_form_start(&self) -> *const u64 {
+        // Safety: inside the block.
+        unsafe {
+            (self.0.as_ptr() as *const u8)
+                .add(core::mem::offset_of!(TextHead, form_word))
+                .cast()
+        }
+    }
+
+    /// [`Self::pack_word`] of a string that starts with a letter or any
+    /// other byte past the digits; `None` for another one. For many
+    /// strings one after the other: the form and the bytes are one read of
+    /// memory, for which the processor waits when they were just written.
+    #[inline(always)]
+    pub fn pack_letter_word(&self) -> Option<u64> {
+        // Safety: the block is live while this uses it.
+        let form_bytes = unsafe { self.find_form_start().read_unaligned() };
+        let text_length = form_bytes & 0xFF;
+        if text_length > MOST_PACKED_KEY as u64 || (form_bytes >> 8) as u8 <= b'9' {
+            return None;
+        }
+        // The length twice, and one more, in the place of the length.
+        let key_word = form_bytes + text_length + 1;
+        debug_assert_eq!(key_word, self.pack_word());
+        Some(key_word)
     }
 
     /// The string of an array's key of at most 7 bytes, 0 past the last;
@@ -1605,8 +1936,10 @@ impl TextValue {
     }
 }
 
-/// In a compiled program the code that arrives while it runs is never
-/// beside `&` (it is refused), so none of its variables is a reference.
+/// In a compiled program, code that arrives while it runs may have
+/// references in its slots, whose values aren't of this type: the steps of
+/// variables that may be one look through them (`shared_steps.rs`, and
+/// those that find a variable by its name), and no other step meets one.
 #[cfg(nphp_runtime)]
 impl ScriptValue {
     #[inline(always)]
@@ -1619,11 +1952,32 @@ impl ScriptValue {
         self
     }
 
+    /// Gives the variable, or its reference, a value; `None` past a memory
+    /// limit.
+    #[inline(always)]
+    pub fn write_through(&mut self, new_value: ScriptValue) -> Option<()> {
+        if let ScriptValue::SharedValue(shared_value) = self {
+            shared_value.replace_value(crate::item_crossing::create_item(new_value)?);
+            return Some(());
+        }
+        self.write_over(new_value);
+        Some(())
+    }
+
+    /// The value as a copy of its scope has it: a reference only one place
+    /// uses is a value like any other. Past a memory limit it stays one.
     #[inline(always)]
     pub fn copy_item(&self) -> ScriptValue {
+        if let ScriptValue::SharedValue(shared_value) = self
+            && shared_value.is_last()
+            && let Some(held_value) = crate::item_crossing::read_item(shared_value.find_value())
+        {
+            return held_value;
+        }
         self.clone()
     }
 
+    /// The value as an array's element: never, in this program.
     #[inline(always)]
     pub fn find_item_mut(&mut self) -> Option<&mut crate::array_items::ItemValue> {
         None
@@ -1631,7 +1985,7 @@ impl ScriptValue {
 
     #[inline(always)]
     pub fn is_reference(&self) -> bool {
-        false
+        matches!(self, ScriptValue::SharedValue(_))
     }
 }
 

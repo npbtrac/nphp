@@ -30,7 +30,9 @@ rest held 384 KiB of a program that includes files. `--keep-parts` leaves
 each function of the runtime in its part, only puts them in order again for
 the build it is given, and forgets none: without the ones that build had
 no more, the next one had them again. The first time it still finds some
-that are new, the second time next to none.
+that are new, the second time next to none; go on until it writes the list
+it found (in epic 21 the fifth time: before, one function of 15 KiB stood
+alone in one build, in the next another).
 
 runs scripts of comparison/ (the loops of the measured ones cut to a few
 turns) in both modes with a breakpoint at the start of every function,
@@ -52,9 +54,12 @@ PIECE_NAMES = ("native_runtime", "names_runtime", "types_runtime", "eval_runtime
 COMPARISON_FOLDER = pathlib.Path(__file__).resolve().parents[2] / "comparison"
 TURN_COUNT = 60
 RARE_LINE = "# rare: no measured loop takes those from here on."
+FAR_LINE = "# far: the script nearest to its limit takes none from here on."
 # The script with the least room under its memory limit: what it takes
 # stands together, before what only others take.
 NEAREST_SCRIPT = "script-epic-12-include.php"
+# Parts with loops whose steps no whole script has.
+MEASURED_PARTS = (COMPARISON_FOLDER / "parts-epic-19/links-in-eval.php",)
 
 PTRACE_TRACEME = 0
 PTRACE_CONT = 7
@@ -165,12 +170,13 @@ def copy_scripts(script_folder):
     with few turns, then those whose output must be PHP's."""
     os.symlink(COMPARISON_FOLDER / "parts-epic-12-include", script_folder / "parts-epic-12-include")
     measured_items = []
-    for source_path in sorted(COMPARISON_FOLDER.glob("script-*.php")):
+    source_items = sorted(COMPARISON_FOLDER.glob("script-*.php"))
+    for source_path in [*source_items, *MEASURED_PARTS]:
         if source_path.name == "script-web.php":
             continue
         script_text = source_path.read_text()
         copy_path = script_folder / source_path.name
-        copy_path.write_text(re.sub(r"< 1000000;", f"< {TURN_COUNT};", script_text))
+        copy_path.write_text(re.sub(r"< 10{5,6};", f"< {TURN_COUNT};", script_text))
         measured_items.append(copy_path)
     return measured_items, sorted((COMPARISON_FOLDER / "same_output").glob("*.php"))
 
@@ -206,7 +212,7 @@ def write_list(list_path, function_items, use_counts, is_in_parts=False, keeps_p
     header_lines = [
         list_line
         for list_line in list_path.read_text().splitlines()
-        if list_line.startswith("#") and not list_line.startswith("# rare")
+        if list_line.startswith("#") and not list_line.startswith(("# rare", "# far"))
     ]
     nearest_counts, measured_counts, other_counts = use_counts
     # Those a loop takes: any measured script but NEAREST_SCRIPT.
@@ -254,6 +260,13 @@ def write_list(list_path, function_items, use_counts, is_in_parts=False, keeps_p
         rare_start = len(header_lines) + len(used_items) + len(left_names)
         list_lines[rare_start:rare_start] = [name for name in rare_names if name in gone_names]
         list_lines.insert(looped_count + len(left_names), RARE_LINE)
+        # In both parts, those the nearest script takes are the first.
+        nearest_items = [address for address in used_items if nearest_counts[address]]
+        looped_nearest = sum(address in looped_items for address in nearest_items)
+        rare_index = list_lines.index(RARE_LINE)
+        rare_nearest = len(nearest_items) - looped_nearest
+        list_lines.insert(rare_index + 1 + rare_nearest, FAR_LINE)
+        list_lines.insert(len(header_lines) + looped_nearest, FAR_LINE)
     list_path.write_text("\n".join(list_lines) + "\n")
     print(f"{list_path.name}: {len(used_items)} functions of {len(function_items)}")
 

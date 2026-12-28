@@ -62,6 +62,10 @@ pub fn find_level_constant(constant_name: &[u8]) -> Option<i64> {
         .map(|&(_, level_value)| level_value)
 }
 
+/// Not a level of PHP's: a message that is an `Error` PHP throws, which
+/// stops the script where the messages that wait are given.
+pub const THROWN_LEVEL: i64 = 0;
+
 /// The word PHP puts before a message of this level.
 pub fn find_level_label(error_level: i64) -> &'static str {
     match error_level {
@@ -230,6 +234,13 @@ pub enum ValueNotice {
     FirstByteOnly,
     /// An array made a string.
     ArrayText,
+    /// A closure made a string, which stops the script: PHP throws.
+    ClosureText,
+    /// A closure used as an array, which stops it too.
+    ClosureContainer,
+    /// A closure made a number: the type's name.
+    ClosureNumber(&'static str),
+
     /// `$list[null]`.
     NullArrayKey,
     /// `unset($name[0])` where `$name` is `false`.
@@ -241,9 +252,51 @@ pub enum ValueNotice {
     DeprecatedUse(&'static str),
     /// `[$first] = <value>` of what is no array: its type.
     NoArraySource(&'static str),
+    /// One of a function on arrays alone.
+    #[cfg(not(nphp_lacks_arrays))]
+    ArrayCall(ArrayNotice),
     /// `count($list, COUNT_RECURSIVE)` came to an array it is in: the
     /// function's name.
     FoundRecursion(&'static str),
+}
+
+/// What PHP's functions on arrays warn of, but for what others do too. The
+/// pieces of a compiled program that have none of these functions are built
+/// without it.
+#[cfg(not(nphp_lacks_arrays))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ArrayNotice {
+    /// A value `array_count_values` leaves out.
+    UncountedValue,
+    /// A value `array_sum` or, when so, `array_product` takes as no
+    /// number: its type.
+    RefusedTotal(bool, &'static str),
+    /// An argument of `range` taken in another way than given: what it
+    /// must be, and how it is taken.
+    RangeText(ArgumentSpot, &'static str),
+}
+
+#[cfg(not(nphp_lacks_arrays))]
+impl ArrayNotice {
+    fn write_text(self, message_writer: &mut impl Write) -> core::fmt::Result {
+        match self {
+            ArrayNotice::UncountedValue => message_writer.write_str(
+                "array_count_values(): Can only count string and integer values, entry skipped",
+            ),
+            ArrayNotice::RefusedTotal(is_product, type_name) => {
+                message_writer.write_str(if is_product {
+                    "array_product(): Multiplication"
+                } else {
+                    "array_sum(): Addition"
+                })?;
+                write!(message_writer, " is not supported on type {type_name}")
+            }
+            ArrayNotice::RangeText(argument_spot, rule_text) => {
+                argument_spot.write_start(message_writer)?;
+                write!(message_writer, " must {rule_text}")
+            }
+        }
+    }
 }
 
 impl ValueNotice {
@@ -259,12 +312,23 @@ impl ValueNotice {
             | ValueNotice::DeprecatedUse(_)
             | ValueNotice::NullArrayKey
             | ValueNotice::ZeroNegativePower => E_DEPRECATED,
+            ValueNotice::ClosureText | ValueNotice::ClosureContainer => THROWN_LEVEL,
             _ => E_WARNING,
         }
     }
 
     /// The message, as PHP gives it.
+    #[inline(always)]
     pub fn write_message(self, message_writer: &mut impl Write) -> core::fmt::Result {
+        #[cfg(nphp_shares_writers)]
+        let message_writer: &mut dyn Write = message_writer;
+        self.write_text(message_writer)
+    }
+
+    /// [`Self::write_message`]: the piece for `eval`, which writes to a
+    /// string too, has one copy for all it is written to.
+    fn write_text(self, mut message_writer: &mut (impl Write + ?Sized)) -> core::fmt::Result {
+        let message_writer = &mut message_writer;
         match self {
             ValueNotice::NonNumericValue => {
                 message_writer.write_str("A non-numeric value encountered")
@@ -329,6 +393,16 @@ impl ValueNotice {
             ValueNotice::FirstByteOnly => message_writer
                 .write_str("Only the first byte will be assigned to the string offset"),
             ValueNotice::ArrayText => message_writer.write_str("Array to string conversion"),
+            ValueNotice::ClosureText => {
+                message_writer.write_str("Object of class Closure could not be converted to string")
+            }
+            ValueNotice::ClosureContainer => {
+                message_writer.write_str("Cannot use object of type Closure as array")
+            }
+            ValueNotice::ClosureNumber(type_name) => write!(
+                message_writer,
+                "Object of class Closure could not be converted to {type_name}"
+            ),
             ValueNotice::NullArrayKey => message_writer.write_str(
                 "Using null as an array offset is deprecated, use an empty string instead",
             ),
@@ -344,6 +418,8 @@ impl ValueNotice {
             ValueNotice::NoArraySource(type_name) => {
                 write!(message_writer, "Cannot use {type_name} as array")
             }
+            #[cfg(not(nphp_lacks_arrays))]
+            ValueNotice::ArrayCall(array_notice) => array_notice.write_text(message_writer),
             ValueNotice::EmptyDecrement => {
                 message_writer.write_str("Decrement on empty string is deprecated as non-numeric")
             }
@@ -545,6 +621,7 @@ pub fn write_trace_value(
     match value_view {
         ValueView::NullValue => trace_writer.write_str("NULL"),
         ValueView::ArrayItems(_) => trace_writer.write_str("Array"),
+        ValueView::ClosureItem(_) => trace_writer.write_str("Object(Closure)"),
         ValueView::BooleanValue(true) => trace_writer.write_str("true"),
         ValueView::BooleanValue(false) => trace_writer.write_str("false"),
         ValueView::IntegerNumber(integer_value) => write!(trace_writer, "{integer_value}"),

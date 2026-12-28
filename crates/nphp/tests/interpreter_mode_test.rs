@@ -406,18 +406,8 @@ fn refuse_what_is_not_on_the_list() {
             "<?php function f() { return [1]; } [&$a, $b] = f();",
             "a reference (\"&\") to an element of what a call gives",
         ),
-        (
-            "named-reference",
-            "<?php $a = 'b'; $c = &$$a;",
-            "a reference (\"&\") to a variable found by its name",
-        ),
         ("new", "<?php $a = new Foo();", "the keyword \"new\""),
         ("class", "<?php class A {}", "the keyword \"class\""),
-        (
-            "closure",
-            "<?php $f = function () {};",
-            "a function without a name",
-        ),
         ("arrow", "<?php $a = 1; echo $a->b;", "the operator \"->\""),
         ("static-call", "<?php A::b();", "the name \"A\""),
         (
@@ -471,8 +461,8 @@ fn refuse_what_is_not_on_the_list() {
     );
     check_refusal(
         "late-error",
-        &[("main.php", "<?php echo 1;\n\n\necho 2 |> 3;")],
-        "nphp: not supported: the operator \"|>\" in main.php on line 4",
+        &[("main.php", "<?php echo 1;\n\n\necho 2 . new B;")],
+        "nphp: not supported: the keyword \"new\" in main.php on line 4",
     );
 }
 
@@ -482,9 +472,9 @@ fn refuse_bad_includes() {
         "in-include",
         &[
             ("main.php", "<?php echo 1; include('part.php');"),
-            ("part.php", "<?php\necho 1 |> 2;"),
+            ("part.php", "<?php\necho 1 . new B;"),
         ],
-        "nphp: not supported: the operator \"|>\" in part.php on line 2",
+        "nphp: not supported: the keyword \"new\" in part.php on line 2",
     );
     // A file that isn't there: PHP's two warnings, and the script goes
     // on.

@@ -248,7 +248,7 @@ pub unsafe extern "C" fn nphp_report_stop(
         } else if is_few_arguments {
             write_stop_place_text(output_writer, message_text, place_record);
         } else {
-            output_writer.write_bytes(message_text);
+            write_named_text(output_writer, message_text);
         }
         let _ = output_writer.write_str(" in ");
         write_error_path(output_writer);
@@ -287,7 +287,7 @@ pub unsafe extern "C" fn nphp_report_stop(
                 frame_text = marked_text.get(inner_length + 1..).unwrap_or_default();
             }
             write_frame_head(output_writer, frame_count, stop_place);
-            output_writer.write_bytes(frame_text);
+            write_named_text(output_writer, frame_text);
             output_writer.write_bytes(b"\n");
             frame_count += 1;
         }
@@ -555,7 +555,7 @@ unsafe fn write_begun_report(
             }
             _ => {
                 let _ = write!(output_writer, "#{frame_count} ");
-                output_writer.write_bytes(frame_text);
+                write_named_text(output_writer, frame_text);
             }
         }
         output_writer.write_bytes(b"\n");
@@ -583,11 +583,11 @@ fn write_stop_place_text(output_writer: &mut OutputWriter, report_text: &[u8], p
     if place_record.is_null() {
         // A call with no place (a function for the end): PHP names none.
         for text_part in text_parts {
-            output_writer.write_bytes(text_part.strip_suffix(b" in ").unwrap_or(text_part));
+            write_named_text(output_writer, text_part.strip_suffix(b" in ").unwrap_or(text_part));
         }
         return;
     }
-    output_writer.write_bytes(text_parts.next().unwrap_or_default());
+    write_named_text(output_writer, text_parts.next().unwrap_or_default());
     for text_part in text_parts {
         // Safety: the place is not null here, and is a record nphp wrote.
         let (stop_line, stop_part, _) = unsafe { read_place(place_record) };
@@ -734,6 +734,15 @@ unsafe fn write_notices(output_writer: &mut OutputWriter, place_record: *const u
         }
         let is_declined = notice_level & DECLINED_LEVEL_FLAG != 0;
         let notice_level = notice_level & !DECLINED_LEVEL_FLAG;
+        if notice_level == crate::php_messages::THROWN_LEVEL {
+            let message_length = crate::value_cells::write_stop(ThrownClass::Error as u8, |message_writer| {
+                message_writer.write_bytes(notice_bytes)
+            });
+            // Safety: the block came from keep_message, uncounted, and
+            // nothing else holds it now.
+            unsafe { release_uncounted(pending_block) };
+            return message_length;
+        }
         let handler_answer = if is_declined {
             HANDLER_NONE
         } else {
@@ -783,7 +792,8 @@ fn write_frame_head(output_writer: &mut OutputWriter, frame_count: u32, call_pla
 
 /// `name(value, value)`, the values from `parameter_cells`.
 fn write_call_text(output_writer: &mut OutputWriter, function_name: &[u8], parameter_views: &mut dyn Iterator<Item = crate::value_rules::ValueView<'_>>) {
-    let _ = crate::php_messages::write_call_frame(function_name, parameter_views, output_writer);
+    write_named_text(output_writer, function_name);
+    let _ = crate::php_messages::write_call_frame(b"", parameter_views, output_writer);
     output_writer.write_bytes(b"\n");
 }
 
@@ -1024,6 +1034,9 @@ unsafe fn write_frames(
                             let found_record = &*(found_record as *const FoundRecord);
                             let caller_frame = *((frame_pointer - 8) as *const u64);
                             user_values = found_record.find_user_values(caller_frame);
+                            // A call in a copied body: the copied call is the
+                            // next frame.
+                            handler_inline = read_place(found_record.place_record).2;
                             found_record.place_record
                         }
                     }
@@ -1179,6 +1192,27 @@ unsafe fn write_include_frame(output_writer: &mut OutputWriter, frame_count: u32
 #[inline(never)]
 fn write_site_path(output_writer: &mut OutputWriter, path_part: &[u8]) {
     visit_site_path(path_part, |path_piece| output_writer.write_bytes(path_piece));
+}
+
+/// Writes a text that may have names of closures, whose paths nphp marks
+/// (`{closure:`, [`PATH_START`]): with the root before them.
+fn write_named_text(output_writer: &mut OutputWriter, named_text: &[u8]) {
+    const MARKED_HEAD: &[u8] = b"{closure:\x01";
+    let mut text_rest = named_text;
+    while let Some(name_start) = text_rest
+        .windows(MARKED_HEAD.len())
+        .position(|text_part| text_part == MARKED_HEAD)
+    {
+        // The offsets are positions found in the text, so the slices stay
+        // inside it.
+        let name_end = text_rest[name_start..]
+            .iter()
+            .position(|&text_byte| text_byte == PATH_END)
+            .map_or(text_rest.len(), |end_offset| name_start + end_offset + 1);
+        write_marked_text(output_writer, &text_rest[..name_end]);
+        text_rest = &text_rest[name_end..];
+    }
+    output_writer.write_bytes(text_rest);
 }
 
 /// Writes a text nphp wrote when it compiled, with the root before each

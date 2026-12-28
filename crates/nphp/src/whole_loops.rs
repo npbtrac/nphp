@@ -13,7 +13,7 @@
 //! each can go on where the other stopped.
 
 use crate::script_bytecode::{
-    BytecodeProgram, CodeInstruction, NO_RESULT_SLOT, ValueOperand, find_jump_target,
+    BytecodeProgram, ClosureStep, CodeInstruction, NO_RESULT_SLOT, ValueOperand, find_jump_target,
 };
 use crate::value_rules::{ArithmeticOperator, CastKind, ScopeUse};
 
@@ -109,6 +109,12 @@ fn find_slot_effect(
     file_depth: usize,
 ) -> SlotEffect {
     SlotEffect::WrittenSlots(match code_instruction {
+        // A variable whose reference nothing else has gets its value.
+        CodeInstruction::JumpIfShared {
+            first_slot,
+            slot_bits,
+            ..
+        } => crate::script_bytecode::list_marked_slots(first_slot, slot_bits).collect(),
         CodeInstruction::PrintText { .. }
         | CodeInstruction::EchoValue { .. }
         | CodeInstruction::GiveNotice { .. }
@@ -118,6 +124,7 @@ fn find_slot_effect(
         | CodeInstruction::JumpIfPresent { .. }
         | CodeInstruction::JumpUnlessDeclared { .. }
         | CodeInstruction::JumpUnlessArray { .. }
+        | CodeInstruction::JumpUnlessClosure { .. }
         | CodeInstruction::CheckDeclared { .. }
         | CodeInstruction::JumpIfLess { .. }
         | CodeInstruction::StartCall { .. }
@@ -164,6 +171,19 @@ fn find_slot_effect(
             scope_use: ScopeUse::CollectNames | ScopeUse::ListVariables,
             ..
         } => vec![target_slot],
+        CodeInstruction::UseClosure {
+            target_slot,
+            closure_step,
+        } => match closure_step {
+            ClosureStep::CreateClosure {
+                first_slot,
+                value_count,
+                ..
+            } => core::iter::once(target_slot)
+                .chain(first_slot..first_slot + value_count)
+                .collect(),
+            _ => vec![target_slot],
+        },
         CodeInstruction::CopyValue { target_slot, .. }
         | CodeInstruction::CheckType { target_slot, .. }
         | CodeInstruction::ArithmeticValue { target_slot, .. }
@@ -209,6 +229,12 @@ fn find_slot_effect(
         }
         // Neither has a function of an extension, nor one it calls.
         CodeInstruction::CallExtension {
+            target_slot,
+            call_bits,
+            argument_items,
+            ..
+        }
+        | CodeInstruction::CallArray {
             target_slot,
             call_bits,
             argument_items,
@@ -455,6 +481,7 @@ fn gives_other_type(code_instruction: CodeInstruction) -> bool {
         | CodeInstruction::NotValue { .. }
         | CodeInstruction::LoadPlacePath { .. }
         | CodeInstruction::CallExtension { .. }
+        | CodeInstruction::CallArray { .. }
         | CodeInstruction::CallExtensionSlots { .. } => true,
         _ => false,
     }

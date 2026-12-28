@@ -48,6 +48,12 @@ mod error_handlers;
 #[path = "../src/array_blocks.rs"]
 #[allow(dead_code)]
 mod array_blocks;
+#[path = "../src/closure_blocks.rs"]
+#[allow(dead_code)]
+mod closure_blocks;
+#[path = "../src/item_scans.rs"]
+#[allow(dead_code)]
+mod item_scans;
 #[path = "../src/reference_blocks.rs"]
 #[allow(dead_code)]
 mod reference_blocks;

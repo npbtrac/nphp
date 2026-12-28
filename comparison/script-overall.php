@@ -27,11 +27,15 @@ $shared_total = 0;
 $counted_calls = 0;
 $global_total = 0;
 $shared_check = 0;
+$north_total = 0;
+$south_total = 0;
 $changed_total = 0;
 $changed_check = 0;
 $shared_list = [];
 $math_total = 0;
 $math_check = 0;
+$look_total = 0;
+$look_check = 0;
 $shifted_total = 0;
 $shifted_check = 0;
 if (!function_exists('shift_number')) {
@@ -43,6 +47,13 @@ set_error_handler('take_notice');
 $piece_items = ['', '42', '7', 'a1', '-', 'hello', 'World', 'xyz'];
 $kind_total = 0;
 $kind_check = 0;
+$closure_total = 0;
+$closure_check = 0;
+$outside_number = rand(1, 9);
+$add_outside = function ($some_number) use ($outside_number) {
+    return $some_number + $outside_number;
+};
+$scale_outside = fn($some_number) => $some_number * $outside_number;
 for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     // Epic 12: rand, +, ++, for, <, echo, text outside the tags.
     $first_number = rand(-1000000, -1) + rand(0, 1000000);
@@ -176,6 +187,10 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     add_into($shared_total, $given_number);
     $counted_calls = count_calls();
     add_global($given_number);
+    $side_name = rand(0, 1) ? 'north_total' : 'south_total';
+    add_named($side_name, $given_number);
+    $closure_total += $add_outside($given_number) + $scale_outside($given_number);
+    $closure_check += $given_number + $outside_number + $given_number * $outside_number;
     $shared_check += $given_number;
     $shared_list[] = $given_number;
     if ($turn_index % 100 == 99) {
@@ -206,6 +221,13 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $math_check += ($math_number < 0 ? -$math_number : $math_number) + $math_number + $math_part;
     $math_total += round($math_part / 2) + sqrt($math_part * $math_part) + hexdec(dechex($math_part));
     $math_check += ($math_part + $math_part % 2) / 2 + $math_part * 2;
+
+    // Epic 21: functions that look into an array: a value and a key that
+    // are in it, its last key and value, and the sum of its values.
+    $look_list = [$math_part, $form_kind, $step_number];
+    $look_total += in_array($step_number, $look_list) + array_key_exists($form_number % 3, $look_list);
+    $look_total += array_key_last($look_list) + array_sum($look_list);
+    $look_check += $math_part + $form_kind + $step_number + 4;
 }
 
 function change_item($given_list, $new_number) {
@@ -226,6 +248,10 @@ function grow_sum($some_number, $base_number = BASE_NUMBER * 2, $number_pair = [
 function count_calls() {
     static $call_count = 0;
     return ++$call_count;
+}
+function add_named($total_name, $added_number) {
+    global $$total_name;
+    $$total_name += $added_number;
 }
 function add_global($added_number) {
     global $global_total;
@@ -268,8 +294,11 @@ echo $default_total, ' ', $default_check, "\n";
 echo $shared_total, ' ', $shared_check, "\n";
 echo $counted_calls, ' ', $turn_index, "\n";
 echo $global_total, ' ', $shared_check, "\n";
+echo $north_total + $south_total, ' ', $shared_check, "\n";
+echo $closure_total, ' ', $closure_check, "\n";
 echo $changed_total, ' ', $changed_check, "\n";
 echo $math_total, ' ', $math_check, "\n";
+echo $look_total, ' ', $look_check, "\n";
 echo $shifted_total, ' ', $shifted_check, "\n";
 echo $kind_total, ' ', $kind_check, "\n";
 echo $turn_count;

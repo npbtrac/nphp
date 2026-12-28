@@ -7,6 +7,16 @@
 //! script, then the script's constant data. Its memory (the variables,
 //! the output buffer, the strings' heap state) starts at
 //! [`DATA_ADDRESS`] and is pointed to by rbx while the program runs.
+//!
+//! The runtime's other pieces are far from the program's code, and no two
+//! that a loop runs in turn are a multiple of 4 MiB apart: a processor
+//! that keeps what it learned of a jump by the low 22 bits of its address
+//! takes one for the other then, and guesses wrong (`space-strings.php`,
+//! epic 34, took 15 ms or 32 ms by where the linker had put a function).
+//! So each has its own place in those 4 MiB: the runtime every program
+//! has and the program's code are at 0, the piece for arrays at 1 MiB,
+//! those of extensions from 1.25 MiB on, then those for numbers, for names
+//! and for types at 2, 3 and 3.75 MiB, and the one for `eval` from 2 MiB on.
 
 /// Where the program's file is loaded.
 pub const CODE_ADDRESS: u64 = 0x0040_0000;
@@ -16,18 +26,28 @@ pub const RUNTIME_ADDRESS: u64 = CODE_ADDRESS + 0x1000;
 pub const DATA_ADDRESS: u64 = 0x4000_0000;
 /// Where the runtime's piece for variables found by name
 /// (`runtime/names_runtime.rs`) is loaded, in a program that has one:
-/// 1 MiB below the program's memory.
-pub const NAMES_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x10_0000;
+/// 1 MiB below the program's memory, but for 16 KiB: of its 88 KiB of
+/// constant data, what most programs read is in the last 40 (`build.rs`),
+/// and Linux maps 64 KiB at a time, from a multiple of 64 KiB on.
+pub const NAMES_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x10_0000 + 0x4000;
 /// Where the runtime's piece for PHP's functions on numbers
 /// (`runtime/numbers_runtime.rs`) is loaded, in a program that can call
 /// one: the 1 MiB below the piece for names.
-pub const NUMBERS_RUNTIME_ADDRESS: u64 = NAMES_RUNTIME_ADDRESS - 0x10_0000;
+pub const NUMBERS_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x20_0000;
+/// Where the runtime's piece for PHP's functions on arrays
+/// (`runtime/arrays_runtime.rs`) is loaded, in a program that can call one:
+/// the 1 MiB below the piece for numbers.
+pub const ARRAYS_RUNTIME_ADDRESS: u64 = NUMBERS_RUNTIME_ADDRESS - 0x10_0000;
+/// With the count of a call's values the piece for arrays gets: the call's
+/// file has `strict_types`.
+#[allow(dead_code)]
+pub const STRICT_CALL_FACT: u64 = 1 << 8;
 /// Where the runtime's piece for types (`runtime/types_runtime.rs`) is
 /// loaded, in a program that has one: the last 256 KiB there.
 pub const TYPES_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x4_0000;
 /// Where the runtime's piece for `eval` (`runtime/eval_runtime.rs`: nphp's
 /// reader and interpreter) is loaded, in a program that uses `eval`.
-pub const EVAL_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x1000_0000;
+pub const EVAL_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x1000_0000 + 0x20_0000;
 /// Where the program's own code and constant data may end.
 pub const CODE_END_ADDRESS: u64 = EVAL_RUNTIME_ADDRESS;
 
@@ -91,7 +111,7 @@ pub const RETURN_CELL_ADDRESS: u64 = DATA_ADDRESS + RETURN_CELL_FIELD as u64;
 /// The strings' heap state ([`crate::text_heap::HeapState`]), at this
 /// offset of the program's memory, and what the runtime keeps after it.
 pub const HEAP_STATE_FIELD: u32 = 1024;
-pub const HEAP_STATE_SIZE: u32 = HEAP_LISTS_SIZE + 5336;
+pub const HEAP_STATE_SIZE: u32 = HEAP_LISTS_SIZE + 6120;
 /// The state itself: the lists of freed blocks, and three numbers. Other
 /// fields of the program follow it.
 pub const HEAP_LISTS_SIZE: u32 = 568;
@@ -249,11 +269,18 @@ const _: () = assert!(HASH_SEED_FIELD + 16 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE
 pub const STRICT_SCOPE_USE: u64 = 0x100;
 /// The script's own scope (epic 18, story 6): the address of its first
 /// variable and of its table of names, 0 in a program that finds none of
-/// its variables by name; then whether a function of the program can reach
-/// them through `$GLOBALS`, or run code that arrives, which can (not 0).
+/// its variables by name; then what the runtime's piece for `eval` has to
+/// know of the program ([`REACHES_GLOBALS_USE`] and the two after it).
 pub const GLOBAL_BASE_FIELD: u32 = CALL_RULE_FIELD + 8;
 pub const GLOBAL_TABLE_FIELD: u32 = CALL_RULE_FIELD + 16;
 pub const GLOBAL_USE_FIELD: u32 = CALL_RULE_FIELD + 24;
+/// A function of the program can reach the script's variables through
+/// `$GLOBALS`, or run code that arrives, which can.
+pub const REACHES_GLOBALS_USE: u64 = 1;
+/// One may give one of those a reference (`ScriptProgram::links_globals`).
+pub const LINKS_GLOBALS_USE: u64 = 2;
+/// The program makes references at all.
+pub const MAKES_REFERENCES_USE: u64 = 4;
 pub const GLOBAL_BASE_ADDRESS: u64 = DATA_ADDRESS + GLOBAL_BASE_FIELD as u64;
 pub const GLOBAL_TABLE_ADDRESS: u64 = DATA_ADDRESS + GLOBAL_TABLE_FIELD as u64;
 pub const GLOBAL_USE_ADDRESS: u64 = DATA_ADDRESS + GLOBAL_USE_FIELD as u64;
@@ -281,7 +308,7 @@ pub const FILE_LIST_ADDRESS: u64 = DATA_ADDRESS + FILE_LIST_FIELD as u64;
 /// The strings of the short keys read last (`key_texts.rs`, `KeptKey`,
 /// since improvement 18.3), 16 bytes for each.
 pub const KEPT_KEYS_FIELD: u32 = FILE_LIST_FIELD + 16;
-pub const KEPT_KEYS_SIZE: u32 = 256;
+pub const KEPT_KEYS_SIZE: u32 = 1024;
 pub const KEPT_KEYS_ADDRESS: u64 = DATA_ADDRESS + KEPT_KEYS_FIELD as u64;
 /// The last string key a table was found not to have (`array_blocks.rs`,
 /// `LastMiss`, since improvement 18.3).
@@ -297,10 +324,13 @@ pub const SEEDED_STATE_ADDRESS: u64 = DATA_ADDRESS + SEEDED_STATE_FIELD as u64;
 /// name (`runtime/numbers_runtime.rs`), in a program that carries it.
 pub const NUMBER_CALL_FIELD: u32 = SEEDED_STATE_FIELD + 8;
 pub const NUMBER_CALL_ADDRESS: u64 = DATA_ADDRESS + NUMBER_CALL_FIELD as u64;
+/// The same for a function on arrays (`runtime/arrays_runtime.rs`).
+pub const ARRAY_CALL_FIELD: u32 = NUMBER_CALL_FIELD + 8;
+pub const ARRAY_CALL_ADDRESS: u64 = DATA_ADDRESS + ARRAY_CALL_FIELD as u64;
 /// The address of the table of the extensions the program carries (epic
 /// 34, story 1; `runtime/extension_links.rs`), in its constant data; 0 for
 /// none.
-pub const EXTENSION_TABLE_FIELD: u32 = NUMBER_CALL_FIELD + 8;
+pub const EXTENSION_TABLE_FIELD: u32 = ARRAY_CALL_FIELD + 8;
 pub const EXTENSION_TABLE_ADDRESS: u64 = DATA_ADDRESS + EXTENSION_TABLE_FIELD as u64;
 /// How many calls the extensions' functions make of the script's run
 /// inside each other (`MAX_CALLBACK_DEPTH`).
@@ -310,21 +340,46 @@ pub const CALLBACK_DEPTH_ADDRESS: u64 = DATA_ADDRESS + CALLBACK_DEPTH_FIELD as u
 /// `eval` calls a function of an extension; 0 when no such call runs.
 pub const EVAL_SPOT_FIELD: u32 = CALLBACK_DEPTH_FIELD + 8;
 pub const EVAL_SPOT_ADDRESS: u64 = DATA_ADDRESS + EVAL_SPOT_FIELD as u64;
+/// The address of the cell a function on arrays gives its value to, for the
+/// one call that is run: when that is an array nothing else uses, the new
+/// one may take its block. 0 for none; an entry of
+/// `runtime/arrays_runtime.rs` leaves 0.
+pub const SPARE_CELL_FIELD: u32 = EVAL_SPOT_FIELD + 8;
+pub const SPARE_CELL_ADDRESS: u64 = DATA_ADDRESS + SPARE_CELL_FIELD as u64;
 /// The address of the record of the last loop by reference started, of
 /// those that run (`src/walk_records.rs`); 0 for none.
-pub const WALK_RECORD_FIELD: u32 = EVAL_SPOT_FIELD + 8;
+pub const WALK_RECORD_FIELD: u32 = SPARE_CELL_FIELD + 8;
 #[allow(dead_code)]
 pub const WALK_RECORD_ADDRESS: u64 = DATA_ADDRESS + WALK_RECORD_FIELD as u64;
 /// The call that calls a function of an extension with [`USER_CALL_FLAG`]
 /// (`UserCall` in `runtime/value_cells.rs`): right only until something
 /// else is called, so the extension's piece reads it first.
 pub const USER_CALL_FIELD: u32 = WALK_RECORD_FIELD + 8;
+/// In place of the length of a name in the table of the script's
+/// functions: that of a closure, which no name finds.
+pub const HIDDEN_NAME_LENGTH: u32 = u32::MAX;
+/// In the table of the script's functions: with the length of a
+/// parameter's name, that it is `&$name`; with the count of the parameters
+/// a call must give, that the function has `&...$rest`, and that it gives a
+/// reference.
+pub const SHARED_PARAMETER_FLAG: u32 = 1 << 31;
+pub const SHARED_REST_FLAG: u32 = 1 << 30;
+pub const SHARED_RESULT_FLAG: u32 = 1 << 31;
+/// The address of the closure called last, whose values its function
+/// takes when it starts (epic 19, story 5).
+pub const CALLED_CLOSURE_FIELD: u32 = USER_CALL_FIELD + 8;
+pub const CALLED_CLOSURE_ADDRESS: u64 = DATA_ADDRESS + CALLED_CLOSURE_FIELD as u64;
+/// The routine of the piece for `eval` that finds the functions of the
+/// closures of code from `eval`; 0 until that piece starts.
+pub const EVAL_CLOSURE_FIELD: u32 = CALLED_CLOSURE_FIELD + 8;
+pub const EVAL_CLOSURE_ADDRESS: u64 = DATA_ADDRESS + EVAL_CLOSURE_FIELD as u64;
+const _: () = assert!(EVAL_CLOSURE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 #[allow(dead_code)]
 pub const USER_CALL_ADDRESS: u64 = DATA_ADDRESS + USER_CALL_FIELD as u64;
 /// The fields of the heap, of arrays, of scopes, of the piece for
 /// `eval` and of extensions, each with its size, in the order they are in: none may be where
 /// another is, and the last ends where the fields here do.
-const LAST_FIELD_ITEMS: [(u32, u32); 27] = [
+const LAST_FIELD_ITEMS: [(u32, u32); 29] = [
     (HEAP_STATE_FIELD, HEAP_LISTS_SIZE),
     (SETTINGS_STATE_FIELD, 8),
     (NAME_SHAPE_FIELD, 8),
@@ -348,9 +403,11 @@ const LAST_FIELD_ITEMS: [(u32, u32); 27] = [
     (LAST_MISS_FIELD, LAST_MISS_SIZE),
     (SEEDED_STATE_FIELD, 8),
     (NUMBER_CALL_FIELD, 8),
+    (ARRAY_CALL_FIELD, 8),
     (EXTENSION_TABLE_FIELD, 8),
     (CALLBACK_DEPTH_FIELD, 8),
     (EVAL_SPOT_FIELD, 8),
+    (SPARE_CELL_FIELD, 8),
     (WALK_RECORD_FIELD, 8),
 ];
 const _: () = {
@@ -409,13 +466,16 @@ pub const FLOAT_TAG: u8 = 5;
 pub const TEXT_TAG: u8 = 6;
 /// An array (epic 18): its payload is its block ([`crate::array_blocks`]).
 /// The types whose payload is a counted block are those from [`TEXT_TAG`]
-/// to [`REFERENCE_TAG`], so one comparison finds them.
+/// to [`CLOSURE_TAG`], so one comparison finds them.
 pub const ARRAY_TAG: u8 = 7;
 /// A reference (`&`, epic 19): its payload is its block
 /// ([`crate::reference_blocks`]). Only a variable used with `&` has it.
 pub const REFERENCE_TAG: u8 = ARRAY_TAG + 1;
+/// A closure (epic 19): its payload is its block
+/// ([`crate::closure_blocks`]).
+pub const CLOSURE_TAG: u8 = REFERENCE_TAG + 1;
 /// The first tag past those of values.
-pub const FIRST_OTHER_TAG: u8 = REFERENCE_TAG + 1;
+pub const FIRST_OTHER_TAG: u8 = CLOSURE_TAG + 1;
 /// Not a value: the hidden cell of a scope that has made variables by
 /// name (`$$name = ...`), whose payload is where they are kept.
 pub const STORE_TAG: u8 = 0x40;
@@ -437,6 +497,9 @@ pub const STRICT_PLACE_FLAG: u32 = 1 << 31;
 pub const INTERNAL_PLACE_FLAG: u32 = 1 << 30;
 pub const PLACE_LENGTH_MASK: u32 = INTERNAL_PLACE_FLAG - 1;
 
+/// Where a place's record has the address of its file's path.
+pub const PLACE_PATH_OFFSET: usize = 16;
+
 /// The use count of a string that is never freed: one written in the
 /// script, kept in the program's constant data.
 pub const STATIC_COUNT: u64 = u64::MAX;
@@ -456,9 +519,10 @@ pub const MAX_TEXT_TOTAL: u64 = 1 << 30;
 /// Where the runtime's pieces for extensions (`runtime/extension_runtime.rs`,
 /// epic 34, story 1) are loaded, one after the other, in a program that
 /// carries some: between the piece for `eval` and the one for names.
-pub const EXTENSION_PIECES_ADDRESS: u64 = EVAL_RUNTIME_ADDRESS + 0x0800_0000;
-/// The room each has.
-pub const EXTENSION_PIECE_SIZE: u64 = 0x0040_0000;
+pub const EXTENSION_PIECES_ADDRESS: u64 = DATA_ADDRESS - 0x0800_0000 + 0x14_0000;
+/// The room each has: 4 MiB, and 128 KiB so that they too are at places
+/// of their own in those.
+pub const EXTENSION_PIECE_SIZE: u64 = 0x0042_0000;
 /// What each has in the program's memory (`runtime/extension_place.rs`).
 pub const EXTENSION_PLACE_SIZE: u32 = 16;
 /// What the program's code leaves on the stack around a call of a function
@@ -481,9 +545,9 @@ pub const USER_CALL_FLAG: u64 = 1 << 33;
 pub const EXTENSION_RECORD_LINE: u32 = u32::MAX;
 /// How many there can be: a program's headers, two for each, are in the
 /// page before the runtime every program carries.
-pub const MOST_EXTENSIONS: u64 = 29;
+pub const MOST_EXTENSIONS: u64 = 28;
 const _: () = assert!(
-    EXTENSION_PIECES_ADDRESS + MOST_EXTENSIONS * EXTENSION_PIECE_SIZE <= NAMES_RUNTIME_ADDRESS
+    EXTENSION_PIECES_ADDRESS + MOST_EXTENSIONS * EXTENSION_PIECE_SIZE <= ARRAYS_RUNTIME_ADDRESS
 );
 
 /// The table of the functions a compiled program can find by name starts

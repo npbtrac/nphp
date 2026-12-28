@@ -20,6 +20,9 @@ pub enum ArgumentValue<'value> {
     TextBytes(&'value [u8]),
     /// An array.
     ArrayItems(ArrayReader<'value>),
+    /// A closure: what a parameter of type `callable` is given is
+    /// called by its number, so this says no more of it.
+    ClosureItem,
 }
 
 /// A key of an array.

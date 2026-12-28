@@ -13,6 +13,7 @@ use core::fmt::Write;
 pub mod float_power;
 
 use crate::array_blocks::{ArrayFailure, ArrayKey, ArrayView, WalkStack, WalkedPair};
+use crate::closure_blocks::ClosureView;
 use crate::name_lists;
 use crate::php_messages::{
     E_USER_DEPRECATED, E_USER_ERROR, E_USER_NOTICE, E_USER_WARNING, NoticeList, ThrownClass,
@@ -29,6 +30,8 @@ pub enum ValueView<'value> {
     TextBytes(&'value [u8]),
     /// An array (epic 18).
     ArrayItems(ArrayView<'value>),
+    /// A closure (epic 19, story 5).
+    ClosureItem(ClosureView<'value>),
 }
 
 /// A number: what arithmetic gives.
@@ -214,7 +217,8 @@ pub fn compare_number_text(
 
 /// `left <operator> right` on two floats, or a whole number and a float
 /// (`is_same_type` false), as PHP compares them: as floats, and NAN equal
-/// to nothing.
+/// to nothing. (Interpreter mode has `compare_any_floats` instead.)
+#[cfg_attr(not(nphp_runtime), allow(dead_code))]
 #[inline(always)]
 pub fn compare_float_pair(
     comparison_operator: ComparisonOperator,
@@ -352,6 +356,9 @@ pub fn is_identical(left_view: ValueView<'_>, right_view: ValueView<'_>) -> bool
         (ValueView::TextBytes(left_bytes), ValueView::TextBytes(right_bytes)) => {
             is_same_bytes(left_bytes, right_bytes)
         }
+        (ValueView::ClosureItem(left_closure), ValueView::ClosureItem(right_closure)) => {
+            left_closure.is_same_closure(right_closure)
+        }
         _ => false,
     }
 }
@@ -405,10 +412,16 @@ pub enum OperationFailure {
     ScalarUnset,
     /// A key that is an array (`$list[[]]`): what it was a key for.
     ArrayAsKey(KeyUse),
+    /// [`Self::ArrayAsKey`] of a closure.
+    ClosureAsKey(KeyUse),
     /// `$list[] = 1` past the largest key.
     NextKeyTaken,
+    /// `$closure[0]`, to read or to change.
+    ClosureContainer,
     /// `++` or `--` on an array.
     ArrayStep(StepDirection),
+    /// `++` or `--` on a closure.
+    ClosureStep(StepDirection),
     /// `...<value>` of what is no array: the value as PHP names it, and
     /// whether it is in a call.
     NotUnpacked(&'static str, bool),
@@ -436,12 +449,15 @@ impl OperationFailure {
             OperationFailure::UnsupportedOffset
             | OperationFailure::NotUnpacked(_, true)
             | OperationFailure::ArrayAsKey(_)
+            | OperationFailure::ClosureAsKey(_)
+            | OperationFailure::ClosureStep(_)
             | OperationFailure::ArrayStep(_) => Some(ThrownClass::TypeError),
             OperationFailure::ValueByReference(_)
             | OperationFailure::NotUnpacked(_, false)
             | OperationFailure::EmptyOffsetText
             | OperationFailure::RefusedOffset(_)
             | OperationFailure::ScalarContainer
+            | OperationFailure::ClosureContainer
             | OperationFailure::NextKeyTaken
             | OperationFailure::ScalarUnset => Some(ThrownClass::Error),
             OperationFailure::TextTooLarge
@@ -459,7 +475,17 @@ impl OperationFailure {
     }
 
     /// The message, as PHP gives it (nphp's own words for its limits).
+    #[inline(always)]
     pub fn write_message(self, message_writer: &mut impl Write) -> core::fmt::Result {
+        #[cfg(nphp_shares_writers)]
+        let message_writer: &mut dyn Write = message_writer;
+        self.write_text(message_writer)
+    }
+
+    /// [`Self::write_message`]: the piece for `eval`, which writes to a
+    /// string too, has one copy for all it is written to.
+    fn write_text(self, mut message_writer: &mut (impl Write + ?Sized)) -> core::fmt::Result {
+        let message_writer = &mut message_writer;
         match self {
             OperationFailure::DivisionByZero => message_writer.write_str("Division by zero"),
             OperationFailure::ModuloByZero => message_writer.write_str("Modulo by zero"),
@@ -520,6 +546,21 @@ impl OperationFailure {
                 KeyUse::UnsetKey => "Cannot unset offset of type array on array",
                 KeyUse::PlainKey => "Cannot access offset of type array on array",
             }),
+            OperationFailure::ClosureAsKey(key_use) => message_writer.write_str(match key_use {
+                KeyUse::TextOffset => "Cannot access offset of type Closure on string",
+                KeyUse::PresentTest => "Cannot access offset of type Closure in isset or empty",
+                KeyUse::UnsetKey => "Cannot unset offset of type Closure on array",
+                KeyUse::PlainKey => "Cannot access offset of type Closure on array",
+            }),
+            OperationFailure::ClosureContainer => {
+                message_writer.write_str("Cannot use object of type Closure as array")
+            }
+            OperationFailure::ClosureStep(StepDirection::StepUp) => {
+                message_writer.write_str("Cannot increment Closure")
+            }
+            OperationFailure::ClosureStep(StepDirection::StepDown) => {
+                message_writer.write_str("Cannot decrement Closure")
+            }
             OperationFailure::NextKeyTaken => message_writer.write_str(
                 "Cannot add element to the array as the next element is already occupied",
             ),
@@ -659,6 +700,7 @@ fn find_other_key(
             })
         }
         ValueView::ArrayItems(_) => return Err(OperationFailure::ArrayAsKey(key_use)),
+        ValueView::ClosureItem(_) => return Err(OperationFailure::ClosureAsKey(key_use)),
         // The caller looked at these.
         ValueView::IntegerNumber(key_number) => ArrayKey::WholeNumber(key_number),
         ValueView::TextBytes(_) => ArrayKey::TextKey(b""),
@@ -851,6 +893,7 @@ pub fn check_unset_offset(
                 Err(OperationFailure::RefusedOffset(offset_refusal))
             }
         },
+        ValueView::ClosureItem(_) => Err(OperationFailure::ClosureContainer),
         _ => Err(OperationFailure::ScalarUnset),
     }
 }
@@ -876,7 +919,14 @@ pub fn find_text_offset<'key>(
             _ if read_kind.is_quiet() => return Ok(None),
             _ => return Err(OperationFailure::UnsupportedOffset),
         },
-        ValueView::ArrayItems(_) if read_kind == OffsetReadKind::PresentTest => return Ok(None),
+        ValueView::ArrayItems(_) | ValueView::ClosureItem(_)
+            if read_kind == OffsetReadKind::PresentTest =>
+        {
+            return Ok(None);
+        }
+        ValueView::ClosureItem(_) => {
+            return Err(OperationFailure::ClosureAsKey(KeyUse::TextOffset));
+        }
         ValueView::ArrayItems(_) => {
             return Err(OperationFailure::ArrayAsKey(KeyUse::TextOffset));
         }
@@ -923,7 +973,9 @@ pub fn find_text_offset<'key>(
 /// warning, unless it is `null`; what it gives is `null`.
 #[cold]
 pub fn warn_other_source(source_view: ValueView<'_>, notice_list: &NoticeList) {
-    if source_view != ValueView::NullValue {
+    if let ValueView::ClosureItem(_) = source_view {
+        notice_list.add_notice(ValueNotice::ClosureContainer);
+    } else if source_view != ValueView::NullValue {
         notice_list.add_notice(ValueNotice::NoArraySource(find_type_name(source_view)));
     }
 }
@@ -935,7 +987,9 @@ pub fn warn_other_container(
     is_quiet: bool,
     notice_list: &NoticeList,
 ) {
-    if !is_quiet {
+    if let ValueView::ClosureItem(_) = container_view {
+        notice_list.add_notice(ValueNotice::ClosureContainer);
+    } else if !is_quiet {
         notice_list.add_notice(ValueNotice::NonTextOffset(match container_view {
             ValueView::BooleanValue(true) => "true",
             ValueView::BooleanValue(false) => "false",
@@ -957,6 +1011,7 @@ pub fn check_new_array(
             notice_list.add_notice(ValueNotice::FalseMadeArray);
             Ok(())
         }
+        Some(ValueView::ClosureItem(_)) => Err(OperationFailure::ClosureContainer),
         _ => Err(OperationFailure::ScalarContainer),
     }
 }
@@ -975,6 +1030,8 @@ pub struct ArgumentSpot {
 }
 
 impl ArgumentSpot {
+    /// The start of a message about it, in one copy for them all.
+    #[inline(never)]
     pub fn write_start(self, message_writer: &mut impl Write) -> core::fmt::Result {
         write!(
             message_writer,
@@ -1003,6 +1060,7 @@ pub fn find_type_name(value_view: ValueView<'_>) -> &'static str {
         ValueView::FloatNumber(_) => "float",
         ValueView::TextBytes(_) => "string",
         ValueView::ArrayItems(_) => "array",
+        ValueView::ClosureItem(_) => "Closure",
     }
 }
 
@@ -1045,6 +1103,9 @@ pub fn compute_arithmetic(
             // A string is worked out byte by byte (`is_text_operation`).
             ValueView::TextBytes(_) => return Err(OperationFailure::UnsupportedBitNot("string")),
             ValueView::ArrayItems(_) => return Err(OperationFailure::UnsupportedBitNot("array")),
+            ValueView::ClosureItem(_) => {
+                return Err(OperationFailure::UnsupportedBitNot("Closure"));
+            }
             ValueView::NullValue => return Err(OperationFailure::UnsupportedBitNot("null")),
             ValueView::BooleanValue(true) => {
                 return Err(OperationFailure::UnsupportedBitNot("true"));
@@ -1205,6 +1266,18 @@ pub fn cast_value(
         ValueView::TextBytes(text_bytes) => parse_numeric_text(text_bytes).find_number(),
         ValueView::ArrayItems(array_view) => {
             NumberValue::IntegerNumber((array_view.count_elements() != 0).into())
+        }
+        ValueView::ClosureItem(_) => {
+            match cast_kind {
+                CastKind::IntegerNumber => {
+                    notice_list.add_notice(ValueNotice::ClosureNumber("int"))
+                }
+                CastKind::FloatNumber => {
+                    notice_list.add_notice(ValueNotice::ClosureNumber("float"))
+                }
+                _ => {}
+            }
+            NumberValue::IntegerNumber(1)
         }
         _ => convert_to_number(value_view).unwrap_or(NumberValue::IntegerNumber(0)),
     };
@@ -1465,43 +1538,50 @@ const MATH_CONSTANT_ITEMS: [(&[u8], u64); 17] = [
     (b"M_SQRT3", 0x3ffb_b67a_e858_4caa),
 ];
 
+/// PHP's own constants that nphp has, but for those of
+/// [`MATH_CONSTANT_ITEMS`]. A table takes a tenth of the code that comparing
+/// with each name in turn does.
+const NUMBER_CONSTANT_ITEMS: &[(&[u8], ValueView<'static>)] = &[
+    (b"PHP_INT_MAX", ValueView::IntegerNumber(i64::MAX)),
+    (b"PHP_INT_MIN", ValueView::IntegerNumber(i64::MIN)),
+    (b"PHP_FLOAT_EPSILON", ValueView::FloatNumber(f64::EPSILON)),
+    (b"PHP_FLOAT_MAX", ValueView::FloatNumber(f64::MAX)),
+    (b"PHP_FLOAT_MIN", ValueView::FloatNumber(f64::MIN_POSITIVE)),
+    (b"PHP_FLOAT_DIG", ValueView::IntegerNumber(15)),
+    (b"NAN", ValueView::FloatNumber(f64::NAN)),
+    (b"INF", ValueView::FloatNumber(f64::INFINITY)),
+    (b"PHP_EOL", ValueView::TextBytes(b"\n")),
+    (b"PHP_ROUND_HALF_UP", ValueView::IntegerNumber(1)),
+    (b"PHP_ROUND_HALF_DOWN", ValueView::IntegerNumber(2)),
+    (b"PHP_ROUND_HALF_EVEN", ValueView::IntegerNumber(3)),
+    (b"PHP_ROUND_HALF_ODD", ValueView::IntegerNumber(4)),
+    (b"MT_RAND_MT19937", ValueView::IntegerNumber(0)),
+    (b"COUNT_NORMAL", ValueView::IntegerNumber(0)),
+    (b"COUNT_RECURSIVE", ValueView::IntegerNumber(1)),
+    (b"EXTR_OVERWRITE", ValueView::IntegerNumber(0)),
+    (b"EXTR_SKIP", ValueView::IntegerNumber(1)),
+    (b"EXTR_PREFIX_SAME", ValueView::IntegerNumber(2)),
+    (b"EXTR_PREFIX_ALL", ValueView::IntegerNumber(3)),
+    (b"EXTR_PREFIX_INVALID", ValueView::IntegerNumber(4)),
+    (b"EXTR_PREFIX_IF_EXISTS", ValueView::IntegerNumber(5)),
+    (b"EXTR_IF_EXISTS", ValueView::IntegerNumber(6)),
+    (b"EXTR_REFS", ValueView::IntegerNumber(256)),
+];
+
 /// One of PHP's own constants of numbers that nphp has (epic 17, story 2;
 /// `M_...` and those of `round` and `mt_srand` with epic 20, story 6), by
 /// its name, which is written as PHP writes it.
 pub fn find_number_constant(constant_name: &[u8]) -> Option<ValueView<'static>> {
-    Some(match constant_name {
-        b"PHP_INT_MAX" => ValueView::IntegerNumber(i64::MAX),
-        b"PHP_INT_MIN" => ValueView::IntegerNumber(i64::MIN),
-        b"PHP_FLOAT_EPSILON" => ValueView::FloatNumber(f64::EPSILON),
-        b"PHP_FLOAT_MAX" => ValueView::FloatNumber(f64::MAX),
-        b"PHP_FLOAT_MIN" => ValueView::FloatNumber(f64::MIN_POSITIVE),
-        b"PHP_FLOAT_DIG" => ValueView::IntegerNumber(15),
-        b"NAN" => ValueView::FloatNumber(f64::NAN),
-        b"INF" => ValueView::FloatNumber(f64::INFINITY),
-        b"PHP_EOL" => ValueView::TextBytes(b"\n"),
-        b"PHP_ROUND_HALF_UP" => ValueView::IntegerNumber(1),
-        b"PHP_ROUND_HALF_DOWN" => ValueView::IntegerNumber(2),
-        b"PHP_ROUND_HALF_EVEN" => ValueView::IntegerNumber(3),
-        b"PHP_ROUND_HALF_ODD" => ValueView::IntegerNumber(4),
-        b"MT_RAND_MT19937" => ValueView::IntegerNumber(0),
-        [b'M', b'_', ..] => {
-            let (_, float_bits) = MATH_CONSTANT_ITEMS
-                .iter()
-                .find(|(math_name, _)| *math_name == constant_name)?;
-            ValueView::FloatNumber(f64::from_bits(*float_bits))
-        }
-        b"COUNT_NORMAL" => ValueView::IntegerNumber(0),
-        b"COUNT_RECURSIVE" => ValueView::IntegerNumber(1),
-        b"EXTR_OVERWRITE" => ValueView::IntegerNumber(0),
-        b"EXTR_SKIP" => ValueView::IntegerNumber(1),
-        b"EXTR_PREFIX_SAME" => ValueView::IntegerNumber(2),
-        b"EXTR_PREFIX_ALL" => ValueView::IntegerNumber(3),
-        b"EXTR_PREFIX_INVALID" => ValueView::IntegerNumber(4),
-        b"EXTR_PREFIX_IF_EXISTS" => ValueView::IntegerNumber(5),
-        b"EXTR_IF_EXISTS" => ValueView::IntegerNumber(6),
-        b"EXTR_REFS" => ValueView::IntegerNumber(256),
-        _ => return None,
-    })
+    if constant_name.starts_with(b"M_") {
+        let (_, float_bits) = MATH_CONSTANT_ITEMS
+            .iter()
+            .find(|(math_name, _)| *math_name == constant_name)?;
+        return Some(ValueView::FloatNumber(f64::from_bits(*float_bits)));
+    }
+    NUMBER_CONSTANT_ITEMS
+        .iter()
+        .find(|(listed_name, _)| *listed_name == constant_name)
+        .map(|(_, constant_value)| *constant_value)
 }
 
 /// `left ** right` on two whole numbers, as PHP works it out
@@ -1721,6 +1801,8 @@ pub enum StepOutcome {
     /// A string that is not a number, `++`: the next string, as
     /// [`increment_text`] makes it.
     IncrementedText,
+    /// A closure, which PHP refuses ([`OperationFailure::ClosureStep`]).
+    RefusedClosure,
     /// An array, which PHP refuses ([`OperationFailure::ArrayStep`]).
     RefusedArray,
 }
@@ -1765,6 +1847,7 @@ pub fn step_value(
             StepOutcome::IncrementedText
         }
         ValueView::ArrayItems(_) => StepOutcome::RefusedArray,
+        ValueView::ClosureItem(_) => StepOutcome::RefusedClosure,
         // PHP makes `null` 1 on `++`; `null--` only warns, and stays null.
         ValueView::NullValue if step_direction == StepDirection::StepUp => {
             StepOutcome::SteppedNumber(NumberValue::IntegerNumber(1))
@@ -1860,7 +1943,9 @@ pub fn convert_to_integer_argument(
             }
             _ => Err(refuse_argument(argument_spot, value_view)),
         },
-        ValueView::ArrayItems(_) => Err(refuse_argument(argument_spot, value_view)),
+        ValueView::ArrayItems(_) | ValueView::ClosureItem(_) => {
+            Err(refuse_argument(argument_spot, value_view))
+        }
     }
 }
 
@@ -1922,6 +2007,7 @@ pub fn convert_to_boolean(value_view: ValueView<'_>) -> bool {
         ValueView::FloatNumber(float_value) => float_value != 0.0,
         ValueView::TextBytes(text_bytes) => !(text_bytes.is_empty() || text_bytes == b"0"),
         ValueView::ArrayItems(array_view) => array_view.count_elements() != 0,
+        ValueView::ClosureItem(_) => true,
     }
 }
 
@@ -1963,7 +2049,9 @@ pub fn compare_text_order(left_bytes: &[u8], right_bytes: &[u8]) -> i8 {
 /// `left < right`, 0 when they are equal (`==`), above 0 otherwise, and
 /// also when a float is NAN (so `<`, `==` and `>` are all false).
 pub fn compare_loosely(left_view: ValueView<'_>, right_view: ValueView<'_>) -> i8 {
-    use ValueView::{ArrayItems, BooleanValue, FloatNumber, IntegerNumber, NullValue, TextBytes};
+    use ValueView::{
+        ArrayItems, BooleanValue, ClosureItem, FloatNumber, IntegerNumber, NullValue, TextBytes,
+    };
     match (left_view, right_view) {
         (IntegerNumber(left_integer), IntegerNumber(right_integer)) => {
             compare_ordered(left_integer, right_integer)
@@ -2004,6 +2092,19 @@ pub fn compare_loosely(left_view: ValueView<'_>, right_view: ValueView<'_>) -> i
         (ArrayItems(left_array), ArrayItems(right_array)) => {
             compare_arrays(left_array, right_array, false)
         }
+        // Two closures have no order; a closure is above an array and a
+        // string, and 1 beside a number.
+        (ClosureItem(left_closure), ClosureItem(right_closure)) => {
+            i8::from(!left_closure.is_equal_closure(right_closure))
+        }
+        (ClosureItem(_), IntegerNumber(_) | FloatNumber(_)) => {
+            compare_loosely(IntegerNumber(1), right_view)
+        }
+        (IntegerNumber(_) | FloatNumber(_), ClosureItem(_)) => {
+            compare_loosely(left_view, IntegerNumber(1))
+        }
+        (ClosureItem(_), _) => 1,
+        (_, ClosureItem(_)) => -1,
         // An array is above anything that is none.
         (ArrayItems(_), _) => 1,
         (_, ArrayItems(_)) => -1,
@@ -2275,7 +2376,7 @@ pub fn convert_to_number(value_view: ValueView<'_>) -> Option<NumberValue> {
             TextNumber::WholeText(number_value) => Some(number_value),
             _ => None,
         },
-        ValueView::ArrayItems(_) => None,
+        ValueView::ArrayItems(_) | ValueView::ClosureItem(_) => None,
     }
 }
 
@@ -2317,6 +2418,10 @@ pub fn format_value<'value>(
         ValueView::ArrayItems(_) => {
             notice_list.add_notice(ValueNotice::ArrayText);
             b"Array"
+        }
+        ValueView::ClosureItem(_) => {
+            notice_list.add_notice(ValueNotice::ClosureText);
+            b""
         }
     }
 }
@@ -2390,7 +2495,7 @@ pub fn read_plain_number(value_view: ValueView) -> Option<NumberValue> {
             TextNumber::WholeText(number_value) => Some(number_value),
             _ => None,
         },
-        ValueView::ArrayItems(_) => None,
+        ValueView::ArrayItems(_) | ValueView::ClosureItem(_) => None,
     }
 }
 
@@ -3027,11 +3132,19 @@ pub fn format_integer(integer_value: i64, integer_buffer: &mut IntegerBuffer) ->
 /// other.
 #[inline(always)]
 pub fn pack_short_number(short_number: u32) -> ([u8; 4], usize) {
-    let mut digit_bytes = [0; 4];
-    write_four_digits(short_number, &mut digit_bytes, 4);
-    let zero_count = find_group_start(short_number, 4);
-    let packed_digits = u32::from_le_bytes(digit_bytes) >> ((8 * zero_count as u32) & 31);
-    (packed_digits.to_le_bytes(), 4 - zero_count)
+    // Two digits in each half, then one in each byte, the first of them the
+    // lowest: as [`pack_long_number`], in half the bits.
+    let hundred_count = (short_number * 5243) >> 19;
+    let half_items = hundred_count | (short_number - 100 * hundred_count) << 16;
+    let ten_items = ((half_items * 103) >> 10) & 0x000F_000F;
+    let digit_items = ten_items | (half_items - 10 * ten_items) << 8;
+    // The zeros before the first digit; the last digit is always shown.
+    let zero_bits = (digit_items | 1 << 24).trailing_zeros() & 24;
+    let shown_digits = digit_items | 0x3030_3030;
+    (
+        (shown_digits >> zero_bits).to_le_bytes(),
+        4 - (zero_bits / 8) as usize,
+    )
 }
 
 /// A number below 100,000,000 in decimal as one number of 8 bytes, its
@@ -3348,6 +3461,77 @@ pub const COMBINED_FRACTION_NOTICE: &str =
 pub const LEAST_PAIR_FUNCTION: i64 = -101;
 pub const GREATEST_PAIR_FUNCTION: i64 = -102;
 const LAST_NUMBER_FUNCTION: i64 = GREATEST_PAIR_FUNCTION;
+/// The most elements an array of PHP's has room for (`HT_MAX_SIZE`).
+pub const MOST_RANGE_COUNT: u64 = 1 << 30;
+/// PHP's functions on arrays (epic 21), from this number down: all are in
+/// `array_functions.rs`.
+pub const FIRST_ARRAY_FUNCTION: i64 = IN_ARRAY_FUNCTION;
+pub const IN_ARRAY_FUNCTION: i64 = -128;
+pub const SEARCH_FUNCTION: i64 = -129;
+pub const HAS_KEY_FUNCTION: i64 = -130;
+/// `key_exists`, the same as `array_key_exists`.
+pub const KEY_EXISTS_FUNCTION: i64 = -131;
+pub const LIST_KEYS_FUNCTION: i64 = -132;
+pub const LIST_VALUES_FUNCTION: i64 = -133;
+pub const FIRST_KEY_FUNCTION: i64 = -134;
+pub const LAST_KEY_FUNCTION: i64 = -135;
+pub const FIRST_VALUE_FUNCTION: i64 = -136;
+pub const LAST_VALUE_FUNCTION: i64 = -137;
+pub const IS_LIST_FUNCTION: i64 = -138;
+pub const COUNT_VALUES_FUNCTION: i64 = -139;
+pub const SUM_FUNCTION: i64 = -140;
+pub const PRODUCT_FUNCTION: i64 = -141;
+pub const COLUMN_FUNCTION: i64 = -142;
+pub const PICK_KEYS_FUNCTION: i64 = -143;
+pub const RANGE_FUNCTION: i64 = -144;
+/// `array_key_exists(key, array)` where the script names the function
+/// itself: PHP has an instruction for it, which words an error in its own
+/// way. No name finds it.
+pub const NAMED_KEY_FUNCTION: i64 = -145;
+/// `in_array` where the script names the function itself, with its values
+/// in order: PHP calls it with an instruction of its own, as an operator.
+/// No name finds it.
+pub const NAMED_SEARCH_FUNCTION: i64 = -146;
+/// The same call when a variable given to it has no value: PHP's stack
+/// traces then don't show the call.
+pub const UNSET_SEARCH_FUNCTION: i64 = -147;
+/// [`NAMED_KEY_FUNCTION`] when the variable given as the key has no value:
+/// PHP warns of that, and not that the key is `null` too.
+pub const UNSET_KEY_FUNCTION: i64 = -148;
+const LAST_NAMED_FUNCTION: i64 = UNSET_KEY_FUNCTION;
+/// The looks (`array_looks.rs`): what the script asks of an array a
+/// function would make is worked out from what the function was given, and
+/// the array is not made. Each gives `null` when it can't tell; the
+/// function is then called. No name finds them. These make the result: a
+/// number that stands for the array.
+pub const PLAN_KEYS_LOOK: i64 = -149;
+pub const PLAN_VALUES_LOOK: i64 = -150;
+pub const PLAN_COUNTS_LOOK: i64 = -151;
+pub const PLAN_MATCHES_LOOK: i64 = -152;
+pub const PLAN_COLUMN_LOOK: i64 = -153;
+pub const PLAN_ROWS_LOOK: i64 = -154;
+pub const PLAN_RANGE_LOOK: i64 = -155;
+pub const PLAN_FLOATS_LOOK: i64 = -156;
+/// These read an element of a result.
+pub const READ_KEYS_LOOK: i64 = -157;
+pub const READ_VALUES_LOOK: i64 = -158;
+pub const READ_COUNTS_LOOK: i64 = -159;
+pub const READ_COLUMN_LOOK: i64 = -160;
+pub const READ_ROWS_LOOK: i64 = -161;
+pub const READ_RANGE_LOOK: i64 = -162;
+pub const READ_FLOATS_LOOK: i64 = -163;
+/// `count` of a result, of one of [`PLAN_RANGE_LOOK`] or
+/// [`PLAN_FLOATS_LOOK`], and `array_sum` of one of [`PLAN_COUNTS_LOOK`].
+pub const COUNT_RESULT_LOOK: i64 = -164;
+pub const COUNT_RANGE_LOOK: i64 = -165;
+pub const SUM_COUNTS_LOOK: i64 = -166;
+/// The result itself, when it is the array.
+pub const KEEP_ARRAY_LOOK: i64 = -167;
+/// `array_key_exists('<text>' . $number, $array)`, from the text, the
+/// number and the array, with no string made; `null` when the number is
+/// none.
+pub const JOINED_KEY_LOOK: i64 = -168;
+const LAST_ARRAY_FUNCTION: i64 = JOINED_KEY_LOOK;
 pub const CURRENT_FUNCTION: i64 = -36;
 /// `pos`, the same as `current`.
 pub const POSITION_FUNCTION: i64 = -37;
@@ -3509,7 +3693,7 @@ pub const EVAL_FUNCTION_BASE: i64 = 1 << 40;
 
 /// The names of nphp's own functions, in lower case, with what a call by
 /// name finds.
-pub const OWN_FUNCTION_ITEMS: [(&str, i64); 86] = [
+pub const OWN_FUNCTION_ITEMS: [(&str, i64); 103] = [
     ("rand", RAND_FUNCTION),
     ("function_exists", EXISTS_FUNCTION),
     ("is_callable", CALLABLE_FUNCTION),
@@ -3596,6 +3780,23 @@ pub const OWN_FUNCTION_ITEMS: [(&str, i64); 86] = [
     ("getrandmax", LARGEST_RAND_FUNCTION),
     ("mt_getrandmax", LARGEST_MERSENNE_FUNCTION),
     ("lcg_value", COMBINED_FRACTION_FUNCTION),
+    ("in_array", IN_ARRAY_FUNCTION),
+    ("array_search", SEARCH_FUNCTION),
+    ("array_key_exists", HAS_KEY_FUNCTION),
+    ("key_exists", KEY_EXISTS_FUNCTION),
+    ("array_keys", LIST_KEYS_FUNCTION),
+    ("array_values", LIST_VALUES_FUNCTION),
+    ("array_key_first", FIRST_KEY_FUNCTION),
+    ("array_key_last", LAST_KEY_FUNCTION),
+    ("array_first", FIRST_VALUE_FUNCTION),
+    ("array_last", LAST_VALUE_FUNCTION),
+    ("array_is_list", IS_LIST_FUNCTION),
+    ("array_count_values", COUNT_VALUES_FUNCTION),
+    ("array_sum", SUM_FUNCTION),
+    ("array_product", PRODUCT_FUNCTION),
+    ("array_column", COLUMN_FUNCTION),
+    ("array_rand", PICK_KEYS_FUNCTION),
+    ("range", RANGE_FUNCTION),
 ];
 
 /// A parameter of one of nphp's own functions, as PHP names it.
@@ -3991,6 +4192,74 @@ pub fn list_own_parameters(function_number: i64) -> &'static [OwnParameter] {
                 )]
             }
         }
+        IN_ARRAY_FUNCTION | SEARCH_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("needle", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("haystack", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("strict", OwnDefault::FalseValue),
+                ]
+            }
+        }
+        HAS_KEY_FUNCTION | KEY_EXISTS_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("key", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                ]
+            }
+        }
+        LIST_KEYS_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("filter_value", OwnDefault::UnknownValue),
+                    OwnParameter::create_parameter("strict", OwnDefault::FalseValue),
+                ]
+            }
+        }
+        LIST_VALUES_FUNCTION
+        | FIRST_KEY_FUNCTION
+        | LAST_KEY_FUNCTION
+        | FIRST_VALUE_FUNCTION
+        | LAST_VALUE_FUNCTION
+        | IS_LIST_FUNCTION
+        | COUNT_VALUES_FUNCTION
+        | SUM_FUNCTION
+        | PRODUCT_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "array",
+                    OwnDefault::MustPass,
+                )]
+            }
+        }
+        COLUMN_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("column_key", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("index_key", OwnDefault::NullValue),
+                ]
+            }
+        }
+        PICK_KEYS_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("num", OwnDefault::IntegerNumber(1)),
+                ]
+            }
+        }
+        RANGE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("start", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("end", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("step", OwnDefault::IntegerNumber(1)),
+                ]
+            }
+        }
         _ => &[],
     }
 }
@@ -4069,7 +4338,10 @@ static OWN_NAME_TEXT: [u8; join_own_names().0] = {
     }
     name_text
 };
-static OWN_NAME_STARTS: [u16; 129] = join_own_names().2;
+static OWN_NAME_STARTS: [u16; OWN_START_COUNT] = join_own_names().2;
+/// One start for each number down to the last one with a name, for 0, and
+/// for where the last name ends.
+const OWN_START_COUNT: usize = (2 - LAST_NAMED_FUNCTION) as usize;
 
 /// Whether a function is one of `number_functions.rs`, which checks how
 /// many values it gets itself: they are all after the first one, and
@@ -4080,6 +4352,34 @@ pub fn is_number_function(function_number: i64, argument_count: u32) -> bool {
         || (function_number == RAND_FUNCTION && argument_count != 2)
 }
 
+/// Whether a function is one of `array_functions.rs`, which checks how
+/// many values it gets itself.
+#[inline]
+pub fn is_array_function(function_number: i64) -> bool {
+    (LAST_ARRAY_FUNCTION..=FIRST_ARRAY_FUNCTION).contains(&function_number)
+}
+
+/// Whether a function on arrays is one of the looks (`array_looks.rs`).
+#[inline(always)]
+pub const fn is_array_look(function_number: i64) -> bool {
+    matches!(function_number, LAST_ARRAY_FUNCTION..=PLAN_KEYS_LOOK)
+}
+
+/// Whether a function on arrays gives a new array, which may take the block
+/// of the one its value takes the place of.
+#[inline(always)]
+pub const fn gives_new_array(function_number: i64) -> bool {
+    matches!(
+        function_number,
+        LIST_KEYS_FUNCTION
+            | LIST_VALUES_FUNCTION
+            | COUNT_VALUES_FUNCTION
+            | COLUMN_FUNCTION
+            | PICK_KEYS_FUNCTION
+            | RANGE_FUNCTION
+    )
+}
+
 /// The number of a function the script names itself where it calls it
 /// with `argument_count` values.
 #[inline]
@@ -4087,6 +4387,8 @@ pub fn find_named_number(function_number: i64, argument_count: u32) -> i64 {
     match (function_number, argument_count) {
         (LEAST_FUNCTION, 2) => LEAST_PAIR_FUNCTION,
         (GREATEST_FUNCTION, 2) => GREATEST_PAIR_FUNCTION,
+        (HAS_KEY_FUNCTION, 2) => NAMED_KEY_FUNCTION,
+        (IN_ARRAY_FUNCTION, 2 | 3) => NAMED_SEARCH_FUNCTION,
         _ => function_number,
     }
 }
@@ -4098,27 +4400,39 @@ pub fn find_named_number(function_number: i64, argument_count: u32) -> i64 {
 pub fn reads_values_late(function_number: i64) -> bool {
     matches!(
         function_number,
-        LEAST_PAIR_FUNCTION | GREATEST_PAIR_FUNCTION
+        LEAST_PAIR_FUNCTION | GREATEST_PAIR_FUNCTION | NAMED_KEY_FUNCTION | NAMED_SEARCH_FUNCTION
     )
 }
 
-/// Whether a name in lower case is a number function's.
-pub fn is_number_name(lower_name: &str) -> bool {
+/// Whether PHP's stack traces show no call for a function's error or
+/// warning: what runs it is an instruction of the code that calls it.
+#[inline]
+pub fn is_unshown_call(function_number: i64) -> bool {
+    matches!(
+        function_number,
+        NAMED_KEY_FUNCTION | UNSET_KEY_FUNCTION | UNSET_SEARCH_FUNCTION
+    )
+}
+
+/// Whether a name in lower case is that of a function that checks how many
+/// values it gets itself: one on numbers or on arrays.
+pub fn is_checked_name(lower_name: &str) -> bool {
     lower_name == "rand"
         || OWN_FUNCTION_ITEMS.iter().any(|&(own_name, own_number)| {
-            own_name == lower_name && is_number_function(own_number, 0)
+            own_name == lower_name
+                && (is_number_function(own_number, 0) || is_array_function(own_number))
         })
 }
 
 /// What [`OWN_NAME_TEXT`] and [`OWN_NAME_STARTS`] are made from: the text's
 /// length, the text and the starts. A number with no function has an empty
 /// name.
-const fn join_own_names() -> (usize, [u8; 2048], [u16; 129]) {
+const fn join_own_names() -> (usize, [u8; 2048], [u16; OWN_START_COUNT]) {
     let mut joined_bytes = [0; 2048];
-    let mut name_starts = [0; 129];
+    let mut name_starts = [0; OWN_START_COUNT];
     let mut text_length = 0;
     let mut name_index = 0;
-    while name_index < 128 {
+    while name_index < OWN_START_COUNT - 1 {
         name_starts[name_index] = text_length as u16;
         let own_name = find_listed_name(-(name_index as i64));
         let mut byte_index = 0;
@@ -4129,7 +4443,7 @@ const fn join_own_names() -> (usize, [u8; 2048], [u16; 129]) {
         }
         name_index += 1;
     }
-    name_starts[128] = text_length as u16;
+    name_starts[OWN_START_COUNT - 1] = text_length as u16;
     (text_length, joined_bytes, name_starts)
 }
 
@@ -4138,6 +4452,8 @@ const fn find_listed_name(function_number: i64) -> &'static str {
     match function_number {
         LEAST_PAIR_FUNCTION => return "min",
         GREATEST_PAIR_FUNCTION => return "max",
+        NAMED_KEY_FUNCTION | UNSET_KEY_FUNCTION => return "array_key_exists",
+        NAMED_SEARCH_FUNCTION | UNSET_SEARCH_FUNCTION => return "in_array",
         _ => {}
     }
     // From the last one on: the last name listed for a number is its own.
@@ -4145,7 +4461,7 @@ const fn find_listed_name(function_number: i64) -> &'static str {
     while item_index > 0 {
         item_index -= 1;
         let (own_name, own_number) = OWN_FUNCTION_ITEMS[item_index];
-        assert!(own_number < 0 && own_number > -128);
+        assert!(own_number < 0 && own_number > -(OWN_START_COUNT as i64) + 1);
         if own_number == function_number {
             return own_name;
         }
@@ -4582,6 +4898,9 @@ pub enum FunctionFailure<'name> {
     /// A value of the right type that a number function refuses: what it
     /// must be.
     RefusedValue(ArgumentSpot, &'static str),
+    /// One of a function on arrays alone.
+    #[cfg(not(nphp_lacks_arrays))]
+    ArrayCall(ArrayCallFailure),
     /// `intdiv(PHP_INT_MIN, -1)`.
     WholeOverflow,
     /// `base_convert` of a number too large for a float: the new base.
@@ -4599,6 +4918,58 @@ pub enum FunctionFailure<'name> {
     ExtraNames(&'static str),
     /// An operation on the value failed.
     OperationFailed(OperationFailure),
+}
+
+/// Why a call of one of PHP's functions on arrays fails, but for what other
+/// functions' calls fail for too. The pieces of a compiled program that
+/// have none of these functions are built without it.
+#[cfg(not(nphp_lacks_arrays))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ArrayCallFailure {
+    /// `range($start, $end, 0)`: a value that can't be what is said.
+    ForbiddenValue(ArgumentSpot, &'static str),
+    /// A key of `array_key_exists` that is an array.
+    InvalidKeyType(ArgumentSpot),
+    /// `range` of more numbers than an array of PHP's has room for: the
+    /// two ends, the greater one first, and the step.
+    LongRange(i64, i64, u64),
+    LongFloatRange(f64, f64, f64),
+}
+
+#[cfg(not(nphp_lacks_arrays))]
+impl ArrayCallFailure {
+    fn write_text(self, message_writer: &mut impl Write) -> core::fmt::Result {
+        match self {
+            ArrayCallFailure::ForbiddenValue(argument_spot, rule_text) => {
+                argument_spot.write_start(message_writer)?;
+                write!(message_writer, " cannot {rule_text}")
+            }
+            ArrayCallFailure::InvalidKeyType(argument_spot) => {
+                argument_spot.write_start(message_writer)?;
+                message_writer.write_str(" must be a valid array offset type")
+            }
+            ArrayCallFailure::LongRange(high_number, low_number, step_number) => {
+                let number_count = high_number.wrapping_sub(low_number) as u64 / step_number;
+                write!(
+                    message_writer,
+                    "The supplied range exceeds the maximum array size by {} elements: \
+                     start={low_number}, end={high_number}, step={step_number}. \
+                     Calculated size: {number_count}. Maximum size: {MOST_RANGE_COUNT}.",
+                    number_count - (MOST_RANGE_COUNT - 1),
+                )
+            }
+            ArrayCallFailure::LongFloatRange(high_float, low_float, step_float) => {
+                let number_count = (high_float - low_float) / step_float + 1.0;
+                write!(
+                    message_writer,
+                    "The supplied range exceeds the maximum array size by {:.1} elements: \
+                     start={low_float:.1}, end={high_float:.1}, step={step_float:.1}. \
+                     Max size: {MOST_RANGE_COUNT}",
+                    number_count - MOST_RANGE_COUNT as f64,
+                )
+            }
+        }
+    }
 }
 
 impl FunctionFailure<'_> {
@@ -4619,6 +4990,12 @@ impl FunctionFailure<'_> {
             | FunctionFailure::ArrayCallback(..)
             | FunctionFailure::MissingCallback(..)
             | FunctionFailure::MissingClass(..) => Some(ThrownClass::TypeError),
+            #[cfg(not(nphp_lacks_arrays))]
+            FunctionFailure::ArrayCall(ArrayCallFailure::InvalidKeyType(_)) => {
+                Some(ThrownClass::TypeError)
+            }
+            #[cfg(not(nphp_lacks_arrays))]
+            FunctionFailure::ArrayCall(_) => Some(ThrownClass::ValueError),
             FunctionFailure::WrongType(..) => Some(ThrownClass::TypeError),
             FunctionFailure::RefusedValue(..) | FunctionFailure::InfiniteBase(_) => {
                 Some(ThrownClass::ValueError)
@@ -4655,8 +5032,23 @@ impl FunctionFailure<'_> {
         }
     }
 
+    /// Whether PHP ends the script with a fatal error it doesn't throw.
+    pub fn is_fatal(self) -> bool {
+        matches!(self, FunctionFailure::OperationFailed(operation_failure) if operation_failure.is_fatal())
+    }
+
     /// The message, as PHP gives it (nphp's own words for its limits).
+    #[inline(always)]
     pub fn write_message(self, message_writer: &mut impl Write) -> core::fmt::Result {
+        #[cfg(nphp_shares_writers)]
+        let message_writer: &mut dyn Write = message_writer;
+        self.write_text(message_writer)
+    }
+
+    /// [`Self::write_message`]: the piece for `eval`, which writes to a
+    /// string too, has one copy for all it is written to.
+    fn write_text(self, mut message_writer: &mut (impl Write + ?Sized)) -> core::fmt::Result {
+        let message_writer = &mut message_writer;
         match self {
             FunctionFailure::NotCallable(value_type) => {
                 write!(message_writer, "Value of type {value_type} is not callable")
@@ -4839,6 +5231,8 @@ impl FunctionFailure<'_> {
                 argument_spot.write_start(message_writer)?;
                 write!(message_writer, " must {rule_text}")
             }
+            #[cfg(not(nphp_lacks_arrays))]
+            FunctionFailure::ArrayCall(call_failure) => call_failure.write_text(message_writer),
             FunctionFailure::WholeOverflow => {
                 message_writer.write_str("Division of PHP_INT_MIN by -1 is not an integer")
             }
@@ -5073,6 +5467,23 @@ pub fn match_upper_bytes(text_number: u64) -> u64 {
         & (BYTE_ONES << 7)
 }
 
+/// The number a call of a closure has, which says where its block is: no
+/// function's own number is as large.
+pub fn number_closure(closure_view: ClosureView<'_>) -> i64 {
+    CLOSURE_NUMBER_BASE | closure_view.find_address() as i64
+}
+
+/// The block of the closure a number of [`number_closure`] is; `None` for
+/// any other function's.
+#[inline(always)]
+pub fn find_closure_address(function_number: i64) -> Option<u64> {
+    (function_number >= CLOSURE_NUMBER_BASE)
+        .then_some((function_number & !CLOSURE_NUMBER_BASE) as u64)
+}
+
+/// Past every address: Linux gives a process those below 2^47.
+pub const CLOSURE_NUMBER_BASE: i64 = 1 << 60;
+
 /// What a value names, when a function is looked for by it: the
 /// function's number (its index, or one of nphp's own), `None` when
 /// `function_exists` or `is_callable` find nothing, or why the call
@@ -5087,6 +5498,14 @@ pub fn find_named_function<'name>(
 ) -> Result<Option<i64>, FunctionFailure<'name>> {
     let name_bytes = match (name_view, find_kind) {
         (ValueView::TextBytes(name_bytes), _) => name_bytes,
+        (ValueView::ClosureItem(closure_view), _) if find_kind != FindKind::ExistsCheck => {
+            return Ok(Some(number_closure(closure_view)));
+        }
+        (ValueView::ArrayItems(callback_view), _) if names_closure_method(callback_view) => {
+            return Err(FunctionFailure::MissingForm(
+                "a closure's method as a function ([$closure, 'method'])",
+            ));
+        }
         // `is_callable` finds no method either: nphp has no classes yet.
         (ValueView::ArrayItems(callback_view), _) if find_kind != FindKind::CallableCheck => {
             return Err(fail_array_callback(callback_view, find_kind));
@@ -5174,6 +5593,19 @@ pub fn find_named_function<'name>(
         }
         (Some(function_number), _) => Ok(Some(function_number)),
     }
+}
+
+/// Whether an array names a method of a closure: `[$closure, '__invoke']`.
+#[cold]
+fn names_closure_method(callback_view: ArrayView<'_>) -> bool {
+    let find_member = |key_number| {
+        callback_view
+            .find_item(ArrayKey::WholeNumber(key_number))
+            .map(|item_value| item_value.view_value())
+    };
+    callback_view.count_elements() == 2
+        && matches!(find_member(0), Some(ValueView::ClosureItem(_)))
+        && matches!(find_member(1), Some(ValueView::TextBytes(_)))
 }
 
 /// Why an array can't be called: `['Name', 'method']` names a class, which
@@ -5267,7 +5699,7 @@ pub fn convert_exit_argument<'text>(
         Some(ValueView::IntegerNumber(integer_value)) => integer_value,
         Some(ValueView::BooleanValue(boolean_value)) => i64::from(boolean_value),
         // Refused before ([`refuse_own_argument`]).
-        Some(ValueView::ArrayItems(_)) => 0,
+        Some(ValueView::ArrayItems(_) | ValueView::ClosureItem(_)) => 0,
     };
     ExitRequest::GiveStatus(status_number as u8)
 }
@@ -5329,14 +5761,14 @@ fn find_own_parameter(
 pub fn refuse_own_argument<'value>(
     function_number: i64,
     argument_count: usize,
-    find_argument: impl Fn(usize) -> ValueView<'value>,
+    find_argument: &dyn Fn(usize) -> ValueView<'value>,
     is_strict: bool,
     notice_list: &NoticeList,
 ) -> Result<(), OperationFailure> {
     let refused_index = (0..argument_count).find(|&argument_index| {
         find_own_parameter(function_number, argument_index).is_some_and(|(_, type_name)| {
             match find_argument(argument_index) {
-                ValueView::ArrayItems(_) => true,
+                ValueView::ArrayItems(_) | ValueView::ClosureItem(_) => true,
                 argument_view => is_strict && !is_type_named(type_name, argument_view),
             }
         })
@@ -5383,6 +5815,8 @@ fn is_type_named(type_name: &str, value_view: ValueView<'_>) -> bool {
         ValueView::FloatNumber(_) => b'f',
         ValueView::TextBytes(_) => b's',
         ValueView::ArrayItems(_) => b'a',
+        // None of them takes one.
+        ValueView::ClosureItem(_) => b'C',
     };
     let mut starts_name = true;
     type_name.bytes().any(|name_byte| {
@@ -5721,7 +6155,7 @@ pub fn check_argument_position(
         refuse_own_argument(
             READ_ARGUMENT_FUNCTION,
             1,
-            |_| position_view,
+            &|_| position_view,
             is_strict,
             notice_list,
         )
@@ -5955,7 +6389,17 @@ impl NameFailure<'_> {
     }
 
     /// The message, as PHP gives it (nphp's own words for its limits).
+    #[inline(always)]
     pub fn write_message(self, message_writer: &mut impl Write) -> core::fmt::Result {
+        #[cfg(nphp_shares_writers)]
+        let message_writer: &mut dyn Write = message_writer;
+        self.write_text(message_writer)
+    }
+
+    /// [`Self::write_message`]: the piece for `eval`, which writes to a
+    /// string too, has one copy for all it is written to.
+    fn write_text(self, mut message_writer: &mut (impl Write + ?Sized)) -> core::fmt::Result {
+        let message_writer = &mut message_writer;
         match self {
             NameFailure::UnsetName(name_bytes) => {
                 message_writer.write_str("Undefined variable $")?;
@@ -6033,6 +6477,15 @@ fn write_shown_name(name_bytes: &[u8], message_writer: &mut impl Write) -> core:
         message_writer.write_str("...")?;
     }
     Ok(())
+}
+
+/// The start of the names of the variables that hold a closure's `static`
+/// ones, which no list of variables shows.
+pub const CLOSURE_STATIC_MARK: &str = "\0static ";
+
+/// Whether a list of a scope's variables has this one.
+pub fn is_listed_name(name_bytes: &[u8]) -> bool {
+    !name_bytes.starts_with(CLOSURE_STATIC_MARK.as_bytes())
 }
 
 #[cfg(test)]
@@ -6132,6 +6585,8 @@ mod value_rules_tests {
             let own_name = match function_number {
                 LEAST_PAIR_FUNCTION => Some("min"),
                 GREATEST_PAIR_FUNCTION => Some("max"),
+                NAMED_KEY_FUNCTION | UNSET_KEY_FUNCTION => Some("array_key_exists"),
+                NAMED_SEARCH_FUNCTION | UNSET_SEARCH_FUNCTION => Some("in_array"),
                 _ => listed_name,
             };
             assert_eq!(

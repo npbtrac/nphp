@@ -250,7 +250,8 @@ echo $number_count, "\n";
 // that is not, the first one, an empty array, a value that is a string or
 // a float, a total too large for a whole number, the array itself as the
 // loop's value, and the variables after the loop.
-$stop_number = rand(1, 1000);
+// (A number no other value here is, or two runs could print different things.)
+$stop_number = rand(20, 1000);
 $whole_lists = [
     ['first' => $stop_number, 'second' => 2, 7 => 1],
     ['first' => 1, 'second' => 2, 'third' => 3],

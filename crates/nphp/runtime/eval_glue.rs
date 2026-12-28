@@ -26,7 +26,13 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::fmt::Write;
 
+use crate::closure_blocks::ClosureView;
+use crate::closure_calls::{FoundSharing, SHARING_QUESTION};
+use crate::shared_arguments::write_sharing_bytes;
+use crate::value_rules::{find_closure_address, number_closure};
 use crate::array_blocks::{ArrayFailure, ArrayValue};
+use crate::array_items::ItemValue;
+use crate::reference_blocks::{ReferenceValue, SpreadSharing};
 use crate::error_handlers::{HandlerEntry, create_handler_state, find_handler_state};
 use crate::function_names::{
     find_function_record, find_table_function, find_table_place, visit_table_functions,
@@ -37,9 +43,11 @@ use crate::included_files::{
 use crate::named_arguments::check_required_arguments;
 use crate::scope_rules::add_listed_text;
 use crate::native_layout::{
-    ARRAY_TAG, DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_LIST_ADDRESS, EVAL_PARAMETER_ADDRESS, EVAL_PLACE_ADDRESS, EVAL_SPOT_ADDRESS, EVAL_STATE_ADDRESS, FALSE_TAG, FLOAT_TAG, GLOBAL_USE_ADDRESS, INTEGER_TAG, NULL_TAG, RETURN_CELL_ADDRESS, TEXT_TAG, UNSET_TAG,
+    ARRAY_TAG, CLOSURE_TAG, DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_CLOSURE_ADDRESS, EVAL_FIND_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_LIST_ADDRESS, EVAL_PARAMETER_ADDRESS, EVAL_PLACE_ADDRESS, EVAL_SPOT_ADDRESS, EVAL_STATE_ADDRESS, FALSE_TAG, FLOAT_TAG, GLOBAL_USE_ADDRESS, INTEGER_TAG, LINKS_GLOBALS_USE, MAKES_REFERENCES_USE, NULL_TAG, REACHES_GLOBALS_USE, REFERENCE_TAG, RETURN_CELL_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
 use crate::number_cells::{NumberPair, call_number};
+use crate::array_cells::call_with_cells;
+use crate::array_functions::ArrayCall;
 use crate::number_functions::NumberCall;
 use crate::php_messages::{ReportHead, ThrownClass, shorten_first_frame, write_fatal_report, write_lossy_path};
 use crate::random_source::{measure_range, pick_seeded};
@@ -47,8 +55,8 @@ use crate::scope_names::{ScopeNames, sort_by_order};
 use crate::script_error::ScriptError;
 use crate::script_program::IncludeKind;
 use crate::script_interpreter::{
-    CodeSource, ErrorHandler, EvalHost, EvalPlace, FatalReport, InstructionFailure,
-    NamedPairs, NamedValues, copy_path_text,
+    CodeSource, ErrorHandler, HandlerValue, EvalHost, EvalPlace, FatalReport, InstructionFailure,
+    MadePairs, NamedPairs, NamedValues, copy_path_text,
     RunStop, ShutdownCall,
     FewArguments, SharedWorld, ThrownError, TraceFrame, call_eval_function, find_eval_parameter,
     describe_function_failure, run_eval_in,
@@ -61,7 +69,7 @@ use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
     BEGUN_REPORT_KIND, FATAL_KIND, FEW_ARGUMENTS_KIND, OWN_LIMIT_KIND, STOP_PLACE_MARK, ValueCell, find_heap_state,
     keep_message, take_pending_messages,
-    read_tag, release_value, view_cell, write_exit_call, write_failure, write_message,
+    read_tag, release_value, view_cell, write_exit_call, write_failure, write_message, find_held_cell,
 };
 use crate::value_rules::{
     check_special_name, EVAL_FUNCTION_BASE, FunctionFailure, MAX_CONSTANTS, OWN_FUNCTION_ITEMS, OperationFailure,
@@ -114,13 +122,17 @@ pub struct EvalSite {
 /// the program's heap (its address at [`EVAL_STATE_ADDRESS`]).
 struct EvalState {
     shared_world: Rc<RefCell<SharedWorld>>,
-    /// The names of the functions code from `eval` declared that the
-    /// compiled code found, by the number it got for them.
-    found_name_items: RefCell<Vec<Box<[u8]>>>,
+    /// [`EvalState::find_sharing_address`] of each function code from
+    /// `eval` declared that the compiled code asked about, by its number.
+    sharing_addresses: RefCell<Vec<Option<usize>>>,
+    /// The variables of a scope that has none, for calls.
+    empty_slots: Rc<[u32]>,
     /// The error handlers taken away while they run, the latest last.
     taken_handler_items: RefCell<Vec<HandlerEntry>>,
     /// How many interpreters this piece started, for their seeds.
     seed_count: Cell<u64>,
+    /// How many variables keep the values of `static` ones.
+    static_count: Cell<u64>,
     /// The `eval` (or include with a worked-out path) the compiled code
     /// runs now, and its kind, for [`report_memory_failure`]; null when
     /// none.
@@ -159,7 +171,7 @@ impl CompiledHost {
     fn create_bare() -> CompiledHost {
         CompiledHost {
             frame_base: core::ptr::null_mut(),
-            slot_items: Rc::from([]),
+            slot_items: Rc::clone(&find_eval_state().empty_slots),
             name_table: core::ptr::null(),
             store_cell: core::ptr::null_mut(),
         }
@@ -244,7 +256,7 @@ impl CompiledHost {
     fn write_left_names(
         &self,
         left_values: Option<&NamedValues>,
-        made_values: &[(Box<[u8]>, ScriptValue)],
+        made_values: &[(Rc<[u8]>, ScriptValue)],
     ) -> Result<(), InstructionFailure> {
         for (variable_name, left_value) in left_values.into_iter().flatten() {
             self.write_variable(variable_name, left_value)?;
@@ -291,7 +303,7 @@ impl CompiledHost {
 #[derive(Default)]
 pub(crate) struct IncludedStore {
     /// Each with the number of the file among those included.
-    other_paths: alloc::collections::BTreeMap<String, u32>,
+    other_paths: crate::script_program::NameMap<String, u32>,
 }
 
 impl IncludedStore {
@@ -456,6 +468,40 @@ impl EvalHost for CompiledHost {
         })
     }
 
+    fn has_references(&mut self, _variable_count: usize) -> bool {
+        // Safety: a cell of the frame, which runs the code now.
+        let is_shared = |variable_slot: &u32| unsafe {
+            read_tag(self.frame_base.add(*variable_slot as usize)) == REFERENCE_TAG
+        };
+        if self.slot_items.iter().any(is_shared) {
+            return true;
+        }
+        let mut is_found = false;
+        if !self.store_cell.is_null() {
+            // Safety: the hidden cell is unset or points at the scope's
+            // hash table.
+            unsafe {
+                visit_ordered_cells(self.store_cell, |_, variable_cell| {
+                    is_found |= read_tag(variable_cell) == REFERENCE_TAG;
+                });
+            }
+        }
+        is_found
+    }
+
+    fn share_global_value(&mut self, variable_name: &[u8]) -> Result<ScriptValue, InstructionFailure> {
+        let Some(global_host) = find_global_host() else {
+            return Ok(ScriptValue::NullValue);
+        };
+        let mut variable_cell = global_host.find_variable(variable_name);
+        if variable_cell.is_null() || read_tag(variable_cell) == UNSET_TAG {
+            global_host.write_variable(variable_name, &ScriptValue::NullValue)?;
+            variable_cell = global_host.find_variable(variable_name);
+        }
+        // Safety: the variable's cell, which has a value.
+        unsafe { share_cell_value(variable_cell) }
+    }
+
     fn take_named_values(&mut self) -> Result<NamedValues, InstructionFailure> {
         let mut named_values = NamedValues::default();
         if self.store_cell.is_null() {
@@ -470,7 +516,7 @@ impl EvalHost for CompiledHost {
                 if read_tag(variable_cell) == UNSET_TAG || read_result.is_err() {
                     return;
                 }
-                read_result = take_cell_value(variable_cell).map(|variable_value| {
+                read_result = take_named_cell(variable_name, variable_cell).map(|variable_value| {
                     named_values.insert(variable_name.into(), variable_value);
                 });
             });
@@ -495,7 +541,7 @@ impl EvalHost for CompiledHost {
         unsafe {
             match find_stored_cell(self.store_cell, variable_name) {
                 Some(variable_cell) if read_tag(variable_cell) != UNSET_TAG => {
-                    take_cell_value(variable_cell).map(Some)
+                    take_named_cell(variable_name, variable_cell).map(Some)
                 }
                 _ => Ok(None),
             }
@@ -517,7 +563,7 @@ impl EvalHost for CompiledHost {
     fn give_script_names(
         &mut self,
         left_values: Option<NamedValues>,
-        made_values: NamedPairs,
+        made_values: MadePairs,
     ) -> Result<(), InstructionFailure> {
         self.write_left_names(left_values.as_ref(), &made_values)
     }
@@ -557,14 +603,22 @@ impl EvalHost for CompiledHost {
         let is_unset = matches!(new_value, ScriptValue::NoValue);
         check_special_name(variable_name, !is_unset)
             .map_err(crate::script_interpreter::describe_name_failure)?;
-        match find_global_host() {
-            Some(global_host)
-                if !is_unset || !global_host.find_variable(variable_name).is_null() =>
-            {
-                global_host.write_variable(variable_name, &new_value)
-            }
-            _ => Ok(()),
+        let Some(global_host) = find_global_host() else {
+            return Ok(());
+        };
+        let variable_cell = global_host.find_variable(variable_name);
+        if variable_cell.is_null() && is_unset {
+            return Ok(());
         }
+        if !variable_cell.is_null()
+            && read_tag(variable_cell) == REFERENCE_TAG
+            && !is_unset
+            && !new_value.is_reference()
+        {
+            // Safety: the variable's cell, whose reference has a value.
+            return unsafe { write_cell_value(find_held_cell(variable_cell), &new_value) };
+        }
+        global_host.write_variable(variable_name, &new_value)
     }
 
     fn list_global_values(
@@ -580,7 +634,7 @@ impl EvalHost for CompiledHost {
         let is_listed = unsafe {
             visit_scope_variables(frame_base, name_table, |variable_name, variable_cell| {
                 if read_result.is_ok() {
-                    read_result = read_cell_value(variable_cell).map(|variable_value| {
+                    read_result = read_variable_value(variable_cell).map(|variable_value| {
                         global_items.push((variable_name.into(), variable_value));
                     });
                 }
@@ -642,6 +696,32 @@ impl EvalHost for CompiledHost {
         Some((create_site_path(part_bytes), declared_line))
     }
 
+    fn describe_host_function(&mut self, lower_name: &[u8]) -> Option<Box<[u8]>> {
+        let function_number = find_script_function(lower_name)?;
+        // Safety: the table is the program's, and the number was found in
+        // it.
+        let function_record =
+            unsafe { find_function_record(find_links().function_table, function_number)? };
+        let gives_reference = function_record.gives_reference;
+        if function_record.is_extension()
+            || !(gives_reference
+                || function_record.shares_rest
+                || function_record.list_shared_parameters().any(|(_, _, is_shared)| is_shared))
+        {
+            return None;
+        }
+        let mut parameter_items = function_record
+            .list_shared_parameters()
+            .map(|(_, parameter_name, is_shared)| (parameter_name, is_shared));
+        let mut sharing_bytes = write_sharing_bytes(
+            function_record.function_name,
+            &mut parameter_items,
+            (function_record.shares_rest, SpreadSharing::ELEMENT_WAY),
+        )?;
+        SpreadSharing::mark_result(&mut sharing_bytes, gives_reference);
+        Some(sharing_bytes.into())
+    }
+
     fn call_host_function(
         &mut self,
         lower_name: &[u8],
@@ -661,7 +741,7 @@ impl EvalHost for CompiledHost {
             }
             // Safety: a local cell with no value.
             if let Err(instruction_failure) =
-                unsafe { write_cell_value(&raw mut argument_cell, argument_value) }
+                unsafe { write_left_value(&raw mut argument_cell, argument_value) }
             {
                 release_cells(&mut argument_cells);
                 return Err(instruction_failure);
@@ -728,7 +808,7 @@ impl EvalHost for CompiledHost {
         let return_cell = RETURN_CELL_ADDRESS as *mut ValueCell;
         // Safety: the return cell is the program's; an unset one reads as
         // null.
-        let given_value = unsafe { read_cell_value(return_cell) };
+        let given_value = unsafe { read_variable_value(return_cell) };
         // Safety: as above; its value is let go of once, then it is unset.
         unsafe {
             release_value(return_cell);
@@ -759,16 +839,21 @@ pub fn is_extension_function(lower_name: &[u8]) -> bool {
 
 /// The record of a place in code from `eval`, as nphp writes one for the
 /// program's own (`runtime/stop_reports.rs`): the line, the length of the
-/// path, 8 bytes for no copied call, the path.
+/// path, 8 bytes for no copied call, where the path is. The path comes
+/// after them.
 fn create_spot_record(call_path: &str, call_line: u32) -> Vec<u64> {
-    let mut record_words = Vec::with_capacity(2 + call_path.len().div_ceil(8));
+    const PATH_WORD: usize = crate::native_layout::PLACE_PATH_OFFSET / 8;
+    let mut record_words = Vec::with_capacity(PATH_WORD + 1 + call_path.len().div_ceil(8));
     record_words.push(u64::from(call_line) | (call_path.len() as u64) << 32);
+    record_words.push(0);
     record_words.push(0);
     for path_part in call_path.as_bytes().chunks(8) {
         let mut word_bytes = [0; 8];
         word_bytes[..path_part.len()].copy_from_slice(path_part);
         record_words.push(u64::from_le_bytes(word_bytes));
     }
+    // The words stay where they are, whoever holds the list.
+    record_words[PATH_WORD] = record_words[PATH_WORD + 1..].as_ptr() as u64;
     record_words
 }
 
@@ -932,6 +1017,31 @@ pub unsafe extern "C" fn nphp_call_eval_number(
     unsafe { call_number(number_call, argument_cells) }
 }
 
+/// As `nphp_call_array_list` for the functions on arrays, in such a
+/// program.
+///
+/// # Safety
+/// `argument_count` cells with values, of the program's memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_call_eval_array(
+    argument_cells: *const ValueCell,
+    argument_count: u64,
+    function_number: i64,
+) -> NumberPair {
+    let array_call = ArrayCall {
+        function_number,
+        argument_count: argument_count as u32,
+        // Safety: the field is in the program's memory.
+        is_strict: unsafe { *(CALL_RULE_ADDRESS as *const u64) } == CallRule::StrictCode as u64,
+    };
+    // Safety: a function reads only the values it got.
+    unsafe {
+        call_with_cells(array_call, &|argument_index| {
+            view_cell(argument_cells.add(argument_index as usize))
+        })
+    }
+}
+
 /// As `nphp_pick_seeded`, in such a program: `rand(first_number,
 /// second_number)` after code from `eval` gave a seed.
 #[unsafe(no_mangle)]
@@ -954,10 +1064,12 @@ pub unsafe extern "C" fn nphp_find_eval_function(name_start: *const u8, name_len
         unsafe { core::slice::from_raw_parts(name_start, name_length as usize) }.to_ascii_lowercase();
     // Only compiled code asks, which runs while no interpreter holds the
     // shared world (they let go of it before calling the program).
-    if !eval_state.shared_world.borrow().has_eval_function(&lower_name) {
-        return -1;
-    }
-    find_eval_index(lower_name)
+    // The number is the function's place among those `eval` declared.
+    eval_state
+        .shared_world
+        .borrow()
+        .find_eval_number(&lower_name)
+        .map_or(-1, i64::from)
 }
 
 /// Where the function code from `eval` declared of this name (any case)
@@ -990,18 +1102,32 @@ pub unsafe extern "C" fn nphp_find_eval_place(
     }
 }
 
-/// The number the compiled code calls a function code from `eval`
-/// declared by (its name in lower case), from 0.
-fn find_eval_index(lower_name: Vec<u8>) -> i64 {
-    let mut found_name_items = find_eval_state().found_name_items.borrow_mut();
-    let found_index = found_name_items
-        .iter()
-        .position(|found_name| **found_name == *lower_name)
-        .unwrap_or_else(|| {
-            found_name_items.push(lower_name.into_boxed_slice());
-            found_name_items.len() - 1
-        });
-    found_index as i64
+/// For a closure with a program's mark (`is_naming` 0): the number of its
+/// function, as a call by name finds it. For the function code from
+/// `eval` declared that has a number (`is_naming` 1): the mark closures
+/// of it have; or ([`SHARING_QUESTION`]) the address of where the bytes are
+/// that say what it takes and gives by reference, 0 when it does neither.
+#[unsafe(no_mangle)]
+pub extern "C" fn nphp_settle_eval_closure(given_number: u64, is_naming: u64) -> i64 {
+    let eval_state = find_eval_state();
+    if is_naming == SHARING_QUESTION {
+        return eval_state.find_sharing_address(given_number as usize) as i64;
+    }
+    if is_naming != 0 {
+        let mut shared_world = eval_state.shared_world.borrow_mut();
+        let function_name = shared_world.find_eval_name(given_number as usize);
+        return i64::from(shared_world.mark_closure_name(&function_name));
+    }
+    let (closure_name, eval_place) = {
+        let shared_world = eval_state.shared_world.borrow();
+        let closure_name = shared_world
+            .find_closure_name(given_number as u32)
+            .expect("a mark is one of the list")
+            .to_vec();
+        let eval_place = shared_world.find_eval_number(&closure_name);
+        (closure_name, eval_place)
+    };
+    find_handler_number(&closure_name, eval_place).expect("a function that was found stays")
 }
 
 /// Calls the function code from `eval` declared that
@@ -1019,9 +1145,9 @@ pub unsafe extern "C" fn nphp_call_eval_function(
     given_cell: *mut ValueCell,
 ) -> u64 {
     let eval_state = find_eval_state();
-    // The compiled code has only numbers [`find_eval_index`] gave, and
-    // the list only grows.
-    let lower_name = eval_state.found_name_items.borrow()[eval_number as usize].clone();
+    // The compiled code kept it just before its call.
+    // Safety: the field is in the program's memory.
+    let call_rule = CallRule::find_rule(unsafe { *(CALL_RULE_ADDRESS as *const u64) });
     let mut argument_values = Vec::with_capacity(argument_count as usize);
     for argument_index in 0..argument_count as usize {
         // Safety: the caller passes `argument_count` cells.
@@ -1032,22 +1158,27 @@ pub unsafe extern "C" fn nphp_call_eval_function(
             continue;
         }
         // Safety: as above.
-        match unsafe { read_cell_value(argument_cell) } {
+        match unsafe { read_variable_value(argument_cell.cast_mut()) } {
             Ok(argument_value) => argument_values.push(argument_value),
             Err(instruction_failure) => return handle_failure(instruction_failure),
         }
+    }
+    // Such a call gives values, and no step asked for them.
+    if call_rule == CallRule::InternalCall && eval_state.find_sharing_address(eval_number as usize) != 0 {
+        let refusal_text = String::from(crate::reference_blocks::find_unbuilt_text(true));
+        return handle_failure(InstructionFailure::DescribedFailure(refusal_text));
     }
     let call_result = call_eval_function(
         &mut CompiledHost::create_bare(),
         &eval_state.shared_world,
         eval_state.pick_seed(),
-        (&lower_name, argument_values),
-        // The compiled code kept it just before its call.
-        // Safety: the field is in the program's memory.
-        CallRule::find_rule(unsafe { *(CALL_RULE_ADDRESS as *const u64) }),
+        // The compiled code has only numbers [`nphp_find_eval_function`] gave, and
+        // the list only grows.
+        (eval_number as u32, argument_values),
+        call_rule,
     );
     // Safety: `given_cell` is the caller's unset cell.
-    match call_result.and_then(|given_value| unsafe { write_cell_value(given_cell, &given_value) }) {
+    match call_result.and_then(|given_value| unsafe { write_left_value(given_cell, &given_value) }) {
         Ok(()) => 0,
         Err(instruction_failure) => handle_failure(instruction_failure),
     }
@@ -1068,16 +1199,39 @@ pub unsafe extern "C" fn nphp_find_eval_parameter(
     let eval_state = find_eval_state();
     // Safety: as this function's contract.
     let parameter_name = unsafe { core::slice::from_raw_parts(name_bytes, name_length as usize) };
-    let found_name_items = eval_state.found_name_items.borrow();
+    let function_name = eval_state.shared_world.borrow().find_eval_name(eval_number as usize);
     find_eval_parameter(
         &eval_state.shared_world,
-        &found_name_items[eval_number as usize],
+        &function_name,
         parameter_name,
     )
     .map_or(-1, |parameter_index| parameter_index as i64)
 }
 
 impl EvalState {
+    /// For [`nphp_settle_eval_closure`]: worked out once for each function.
+    fn find_sharing_address(&self, eval_number: usize) -> usize {
+        let mut sharing_addresses = self.sharing_addresses.borrow_mut();
+        if sharing_addresses.len() <= eval_number {
+            sharing_addresses.resize(eval_number + 1, None);
+        }
+        *sharing_addresses[eval_number].get_or_insert_with(|| {
+            let shared_world = self.shared_world.borrow();
+            let sharing_bytes = shared_world.describe_eval_function(&shared_world.find_eval_name(eval_number));
+            match sharing_bytes {
+                Some(sharing_bytes) => {
+                    let sharing_bytes = Box::leak(sharing_bytes);
+                    let found_sharing = Box::new(FoundSharing {
+                        sharing_length: sharing_bytes.len() as u64,
+                        sharing_bytes: sharing_bytes.as_mut_ptr(),
+                    });
+                    Box::into_raw(found_sharing).addr()
+                }
+                None => 0,
+            }
+        })
+    }
+
     /// A seed for a new interpreter's `rand()`: the program's state for
     /// it, mixed with how many came before.
     fn pick_seed(&self) -> u64 {
@@ -1111,8 +1265,18 @@ pub(crate) fn read_error_handler() -> Option<ErrorHandler> {
     if !current_handler.is_handler() {
         return None;
     }
+    let handler_value = match find_closure_address(current_handler.function_number) {
+        // Safety: the handler keeps its closure.
+        Some(closure_address) => ScriptValue::ClosureItem(
+            unsafe { ClosureView::from_address(closure_address) }.share_closure(),
+        ),
+        None => ScriptValue::TextString(crate::script_value::TextValue::create_joined(
+            current_handler.view_name(),
+            b"",
+        )?),
+    };
     Some(ErrorHandler {
-        handler_name: crate::script_value::TextValue::create_joined(current_handler.view_name(), b"")?,
+        handler_value: HandlerValue::find_handler(&handler_value)?,
         level_mask: current_handler.level_mask,
         // Found again by its name: no program has this key.
         function_number: 0,
@@ -1121,22 +1285,27 @@ pub(crate) fn read_error_handler() -> Option<ErrorHandler> {
 }
 
 /// `set_error_handler` for the program ([`SharedWorld::push_error_handler`]);
-/// `is_eval_function` when code from `eval` declared the handler. `None`
+/// `eval_place` when code from `eval` declared the handler. `None`
 /// when there is no memory to set the old one aside.
 pub(crate) fn push_error_handler(
     error_handler: Option<ErrorHandler>,
-    is_eval_function: bool,
+    eval_place: Option<u32>,
 ) -> Option<Option<ErrorHandler>> {
     let old_handler = read_error_handler();
     let new_entry = error_handler
         .and_then(|error_handler| {
-            let function_number =
-                find_handler_number(error_handler.handler_name.find_bytes(), is_eval_function)?;
-            HandlerEntry::create_entry(
-                function_number,
-                error_handler.level_mask,
-                error_handler.handler_name.find_bytes(),
-            )
+            let level_mask = error_handler.level_mask;
+            let handler_value = error_handler.handler_value.give_value();
+            let handler_name = match &handler_value {
+                ScriptValue::ClosureItem(closure_value) => {
+                    let function_number = number_closure(closure_value.find_view());
+                    return Some(HandlerEntry::create_closure(function_number, level_mask));
+                }
+                ScriptValue::TextString(handler_name) => handler_name.find_bytes(),
+                _ => return None,
+            };
+            let function_number = find_handler_number(handler_name, eval_place)?;
+            HandlerEntry::create_entry(function_number, level_mask, handler_name)
         })
         .unwrap_or(HandlerEntry::create_empty());
     let is_pushed = match create_handler_state() {
@@ -1177,10 +1346,17 @@ pub(crate) fn restore_error_handler() {
 
 /// `register_shutdown_function(...)` for the program: false when there
 /// is no memory for it.
-pub(crate) fn add_shutdown_call(shutdown_call: ShutdownCall, is_eval_function: bool) -> bool {
-    let Some(function_number) =
-        find_handler_number(&shutdown_call.function_name, is_eval_function)
-    else {
+pub(crate) fn add_shutdown_call(shutdown_call: ShutdownCall, eval_place: Option<u32>) -> bool {
+    let function_number = match &shutdown_call.function_value {
+        ScriptValue::ClosureItem(closure_value) => {
+            Some(number_closure(closure_value.find_view()))
+        }
+        ScriptValue::TextString(function_name) => {
+            find_handler_number(function_name.find_bytes(), eval_place)
+        }
+        _ => None,
+    };
+    let Some(function_number) = function_number else {
         return true;
     };
     let mut argument_cells = Vec::with_capacity(shutdown_call.argument_values.len());
@@ -1207,17 +1383,17 @@ pub(crate) fn add_shutdown_call(shutdown_call: ShutdownCall, is_eval_function: b
 
 /// The number the program's code calls the function of this name by (as
 /// a call by name finds it): the script's own first, then one code from
-/// `eval` declared (`is_eval_function`), then nphp's. It doesn't ask
+/// `eval` declared (`eval_place`, its place among them), then nphp's. It doesn't ask
 /// [`nphp_find_eval_function`]: the interpreter that asks holds the
 /// shared world.
-fn find_handler_number(function_name: &[u8], is_eval_function: bool) -> Option<i64> {
+fn find_handler_number(function_name: &[u8], eval_place: Option<u32>) -> Option<i64> {
     let bare_name = function_name.strip_prefix(b"\\").unwrap_or(function_name);
     let lower_name = bare_name.to_ascii_lowercase();
     if let Some(function_number) = find_script_function(&lower_name) {
         return Some(function_number);
     }
-    if is_eval_function {
-        return Some(EVAL_FUNCTION_BASE + find_eval_index(lower_name));
+    if let Some(eval_place) = eval_place {
+        return Some(EVAL_FUNCTION_BASE + i64::from(eval_place));
     }
     OWN_FUNCTION_ITEMS
         .iter()
@@ -1256,6 +1432,12 @@ pub unsafe extern "C" fn nphp_list_eval_texts(text_list: *mut ArrayValue, list_k
 
 /// This piece's state, made the first time; the piece for names can
 /// find the functions code from `eval` declares from then on.
+/// The number of the next variable that keeps a `static` one's value.
+pub fn take_static_number() -> u64 {
+    let static_count = &find_eval_state().static_count;
+    static_count.replace(static_count.get() + 1)
+}
+
 fn find_eval_state() -> &'static EvalState {
     let state_field = EVAL_STATE_ADDRESS as *mut *const EvalState;
     // Safety: the program keeps 8 bytes at this address for the state,
@@ -1270,11 +1452,14 @@ fn find_eval_state() -> &'static EvalState {
                 shared_world: Rc::new(RefCell::new(SharedWorld::create_world(
                     constant_store,
                     IncludedStore::default(),
-                    *(GLOBAL_USE_ADDRESS as *const u64) != 0,
+                    [REACHES_GLOBALS_USE, LINKS_GLOBALS_USE, MAKES_REFERENCES_USE]
+                        .map(|use_bit| *(GLOBAL_USE_ADDRESS as *const u64) & use_bit != 0),
                 ))),
-                found_name_items: RefCell::new(Vec::new()),
+                empty_slots: Rc::from([]),
+                sharing_addresses: RefCell::new(Vec::new()),
                 taken_handler_items: RefCell::new(Vec::new()),
                 seed_count: Cell::new(0),
+                static_count: Cell::new(0),
                 running_site: Cell::new(core::ptr::null()),
                 running_kind: Cell::new(0),
                 table_name_items: RefCell::new(Vec::new()),
@@ -1287,6 +1472,7 @@ fn find_eval_state() -> &'static EvalState {
             *(EVAL_PARAMETER_ADDRESS as *mut u64) = nphp_find_eval_parameter as crate::named_arguments::EvalParameterRoutine as usize as u64;
             *(EVAL_CALL_ADDRESS as *mut u64) = nphp_call_eval_function as crate::function_names::EvalCallRoutine as usize as u64;
             *(EVAL_LIST_ADDRESS as *mut u64) = nphp_list_eval_texts as EvalListRoutine as usize as u64;
+            *(EVAL_CLOSURE_ADDRESS as *mut u64) = nphp_settle_eval_closure as crate::closure_calls::EvalClosureRoutine as usize as u64;
             *(EVAL_PLACE_ADDRESS as *mut u64) = nphp_find_eval_place as crate::function_names::EvalPlaceRoutine as usize as u64;
         }
         &**state_field
@@ -1296,6 +1482,10 @@ fn find_eval_state() -> &'static EvalState {
 /// The number of the script's function of this name, when it can be
 /// called now.
 fn find_script_function(lower_name: &[u8]) -> Option<i64> {
+    // One a closure of the script calls.
+    if let Some(function_number) = crate::script_interpreter::read_number_name(lower_name) {
+        return Some(function_number);
+    }
     let program_links = find_links();
     // Safety: the table and the switches are the program's.
     unsafe {
@@ -1682,7 +1872,47 @@ unsafe fn read_cell_value(value_cell: *const ValueCell) -> Result<ScriptValue, I
         ),
         // The program's own block in both.
         ValueView::ArrayItems(array_view) => ScriptValue::ArrayItems(array_view.share_array()),
+        ValueView::ClosureItem(closure_view) => ScriptValue::ClosureItem(closure_view.share_closure()),
     })
+}
+
+/// The value of a variable, or its reference.
+///
+/// # Safety
+/// As [`read_cell_value`].
+unsafe fn read_variable_value(value_cell: *mut ValueCell) -> Result<ScriptValue, InstructionFailure> {
+    // Safety: the caller's promise.
+    unsafe {
+        if read_tag(value_cell) == REFERENCE_TAG {
+            return share_cell_value(value_cell);
+        }
+        read_cell_value(value_cell)
+    }
+}
+
+/// The reference of a variable, which is made when it has none.
+///
+/// # Safety
+/// As [`read_cell_value`].
+unsafe fn share_cell_value(value_cell: *mut ValueCell) -> Result<ScriptValue, InstructionFailure> {
+    // Safety: the caller's promise; the value goes to its reference, whose
+    // use stays the cell's.
+    unsafe {
+        if read_tag(value_cell) != REFERENCE_TAG {
+            let held_value = ItemValue::take_cell(crate::value_cells::read_cell_words(value_cell));
+            *value_cell = create_unset_cell();
+            let shared_value = ReferenceValue::create_reference(held_value).ok_or_else(|| {
+                InstructionFailure::OperationFailed(crate::script_memory::find_text_failure())
+            })?;
+            *value_cell = ValueCell {
+                cell_payload: shared_value.into_address(),
+                cell_tag: u64::from(REFERENCE_TAG),
+            };
+        }
+        let shared_value =
+            core::mem::ManuallyDrop::new(ReferenceValue::from_address((*value_cell).cell_payload));
+        Ok(ScriptValue::SharedValue(ReferenceValue::clone(&shared_value)))
+    }
 }
 
 /// The value of a variable, for code that gives it back when it ends: an
@@ -1692,14 +1922,41 @@ unsafe fn read_cell_value(value_cell: *const ValueCell) -> Result<ScriptValue, I
 /// As [`read_cell_value`].
 #[inline(always)]
 unsafe fn take_cell_value(value_cell: *mut ValueCell) -> Result<ScriptValue, InstructionFailure> {
-    // Safety: the caller's promise; the array's use goes with it.
+    // Safety: the caller's promise; the array's use goes with it, and a
+    // reference's.
     unsafe {
+        if read_tag(value_cell) == REFERENCE_TAG {
+            let taken_reference = ReferenceValue::from_address((*value_cell).cell_payload);
+            *value_cell = create_unset_cell();
+            return Ok(ScriptValue::SharedValue(taken_reference));
+        }
         if read_tag(value_cell) == ARRAY_TAG {
             let taken_array = ArrayValue::from_address((*value_cell).cell_payload);
             *value_cell = create_unset_cell();
             return Ok(ScriptValue::ArrayItems(taken_array));
         }
         read_cell_value(value_cell)
+    }
+}
+
+/// [`take_cell_value`] of a variable made by name. One that no script can
+/// name (of a `static` variable) is gone from the scope then: the code may
+/// end without giving it back.
+///
+/// # Safety
+/// As [`take_cell_value`]'s.
+unsafe fn take_named_cell(
+    variable_name: &[u8],
+    variable_cell: *mut ValueCell,
+) -> Result<ScriptValue, InstructionFailure> {
+    // Safety: the caller's promise; the value is let go of once.
+    unsafe {
+        let taken_value = take_cell_value(variable_cell)?;
+        if !crate::value_rules::is_listed_name(variable_name) {
+            release_value(variable_cell);
+            *variable_cell = create_unset_cell();
+        }
+        Ok(taken_value)
     }
 }
 
@@ -1737,6 +1994,7 @@ unsafe fn write_cell_value(
             (text_block as u64, TEXT_TAG)
         }
         ScriptValue::ArrayItems(array_value) => (array_value.clone().into_address(), ARRAY_TAG),
+        ScriptValue::ClosureItem(closure_value) => (closure_value.clone().into_address(), CLOSURE_TAG),
         ScriptValue::SharedValue(shared_value) => {
             // Safety: both are cells, and the reference's has a value.
             unsafe { crate::value_cells::copy_cell(target_cell, shared_value.find_value().find_cell()) };
@@ -1771,8 +2029,21 @@ unsafe fn write_left_value(
         }
         return Ok(());
     }
+    if let ScriptValue::SharedValue(shared_value) = script_value {
+        let new_cell = ValueCell {
+            cell_payload: shared_value.clone().into_address(),
+            cell_tag: u64::from(REFERENCE_TAG),
+        };
+        // Safety: the caller passes a cell; its value is let go of once.
+        unsafe {
+            release_value(target_cell);
+            *target_cell = new_cell;
+        }
+        return Ok(());
+    }
     // A string the code didn't change is there already.
     if let ScriptValue::TextString(text_value) = script_value
+        && read_tag(target_cell) == TEXT_TAG
         // Safety: the caller passes a cell.
         && let ValueView::TextBytes(text_bytes) = unsafe { view_cell(target_cell) }
         && text_bytes == text_value.find_bytes()

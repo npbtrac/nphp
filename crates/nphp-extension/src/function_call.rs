@@ -186,8 +186,10 @@ impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState> {
             ArgumentValue::BooleanValue(boolean_value) => GivenValue::BooleanValue(boolean_value),
             ArgumentValue::IntegerNumber(integer_value) => GivenValue::IntegerNumber(integer_value),
             ArgumentValue::FloatNumber(float_value) => GivenValue::FloatNumber(float_value),
-            ArgumentValue::TextBytes(_) | ArgumentValue::ArrayItems(_) => {
-                // Safety: a string or an array of the call that runs.
+            ArgumentValue::TextBytes(_)
+            | ArgumentValue::ArrayItems(_)
+            | ArgumentValue::ClosureItem => {
+                // Safety: a string, an array or a closure of the call that runs.
                 GivenValue::HeldValue(unsafe {
                     OwnedValue::from_raw(engine_side::nphp_host_share_argument(
                         self.call_host,

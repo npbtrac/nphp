@@ -6,10 +6,11 @@
 use crate::array_blocks::{ArrayValue, ArrayView};
 use crate::array_items::ItemValue;
 use crate::native_layout::{
-    ARRAY_TAG, FALSE_TAG, FLOAT_TAG, HEAP_STATE_ADDRESS, INTEGER_TAG, MESSAGE_ADDRESS, MESSAGE_SIZE, REFERENCE_TAG,
+    ARRAY_TAG, CLOSURE_TAG, FALSE_TAG, FLOAT_TAG, HEAP_STATE_ADDRESS, INTEGER_TAG, MESSAGE_ADDRESS, MESSAGE_SIZE, REFERENCE_TAG,
     PENDING_ADDRESS, PENDING_SIZE, TEXT_TAG, TRUE_TAG,
 };
 use crate::php_messages::{NoticeList, ThrownClass, write_call_frame};
+use crate::closure_blocks::{ClosureValue, ClosureView};
 use crate::reference_blocks::ReferenceValue;
 use crate::text_heap::{self, HeapState, TextBlock};
 use crate::value_rules::{OperationFailure, ValueView, is_same_bytes};
@@ -107,6 +108,9 @@ pub unsafe fn view_cell<'cell>(value_cell: *const ValueCell) -> ValueView<'cell>
         // Safety: only a cell tagged as an array holds one's block, live as
         // long as the cell keeps it.
         ARRAY_TAG => unsafe { ValueView::ArrayItems(ArrayView::from_address(cell_payload)) },
+        // Safety: only a cell tagged as a closure holds one's block, live
+        // as long as the cell keeps it.
+        CLOSURE_TAG => unsafe { ValueView::ClosureItem(ClosureView::from_address(cell_payload)) },
         // Safety: what a reference holds is a cell with a value, and none
         // holds another.
         REFERENCE_TAG => unsafe { view_cell(find_held_cell(value_cell.cast_mut())) },
@@ -143,8 +147,9 @@ pub unsafe fn view_text_pair<'cell>(
 }
 
 /// Whether two strings' blocks hold the same bytes. Up to eight bytes
-/// are compared in one read that ends where the string ends: what it
-/// reads before the string is its block's own header, shifted away.
+/// are compared in one read of the first eight, which every string's block
+/// has: those after the string are shifted away. A read of bytes before
+/// the string would wait where its length was just written.
 ///
 /// # Safety
 /// Both strings are views of [`view_text_pair`].
@@ -160,12 +165,10 @@ pub unsafe fn is_same_view(left_bytes: &[u8], right_bytes: &[u8]) -> bool {
     if text_length > 8 {
         return is_same_bytes(left_bytes, right_bytes);
     }
-    // Safety: a block's header, more than eight bytes, is just before its
-    // bytes, so the eight bytes that end with the string are the block's.
-    let read_end = |text_bytes: &[u8]| unsafe {
-        text_bytes.as_ptr().add(text_length).sub(8).cast::<u64>().read_unaligned()
-    };
-    (read_end(left_bytes) ^ read_end(right_bytes)) >> (64 - 8 * text_length) == 0
+    // Safety: a block is a whole number of times eight bytes, and one
+    // written in the script has eight after its header at least.
+    let read_start = |text_bytes: &[u8]| unsafe { text_bytes.as_ptr().cast::<u64>().read_unaligned() };
+    (read_start(left_bytes) ^ read_start(right_bytes)) << (64 - 8 * text_length) == 0
 }
 
 /// Lets go of a cell's value: a string or an array may be freed.
@@ -191,6 +194,9 @@ pub unsafe fn release_value(value_cell: *mut ValueCell) {
     } else if read_tag(value_cell) == REFERENCE_TAG {
         // Safety: the tag says the payload is a reference's live block.
         unsafe { release_reference(value_cell) };
+    } else if read_tag(value_cell) == CLOSURE_TAG {
+        // Safety: the tag says the payload is a closure's live block.
+        unsafe { release_closure(value_cell) };
     }
 }
 
@@ -213,6 +219,17 @@ unsafe fn release_array(value_cell: *mut ValueCell) {
 unsafe fn release_reference(value_cell: *mut ValueCell) {
     // Safety: the cell's use of the block is let go of.
     unsafe { drop(ReferenceValue::from_address((*value_cell).cell_payload)) };
+}
+
+/// [`release_array`] of a closure.
+///
+/// # Safety
+/// As [`release_value`]; the cell holds a closure.
+#[cold]
+#[inline(never)]
+unsafe fn release_closure(value_cell: *mut ValueCell) {
+    // Safety: the cell's use of the block is let go of.
+    unsafe { drop(ClosureValue::from_address((*value_cell).cell_payload)) };
 }
 
 /// One use more of the reference in a cell: apart, as [`release_array`].
@@ -286,6 +303,9 @@ pub unsafe fn copy_cell(target_cell: *mut ValueCell, source_cell: *const ValueCe
             core::mem::forget(array_view.share_array());
         } else if read_tag(source_cell) == REFERENCE_TAG {
             retain_reference(source_cell);
+        } else if read_tag(source_cell) == CLOSURE_TAG {
+            let closure_view = ClosureView::from_address((*source_cell).cell_payload);
+            core::mem::forget(closure_view.share_closure());
         }
         let source_words = read_cell_words(source_cell);
         release_value(target_cell);
@@ -349,7 +369,9 @@ impl MessageWriter {
     }
 
     /// Writes bytes that may not be text; fails when the heap has no
-    /// memory for them (what was written stays).
+    /// memory for them (what was written stays). One copy: a function that
+    /// writes one of many messages calls it for each of their parts.
+    #[inline(never)]
     pub fn write_bytes(&mut self, written_bytes: &[u8]) -> core::fmt::Result {
         let needed_length = self.written_length + written_bytes.len();
         let capacity_size = if self.spill_block.is_null() {
@@ -425,6 +447,7 @@ impl MessageWriter {
 }
 
 impl core::fmt::Write for MessageWriter {
+    #[inline(always)]
     fn write_str(&mut self, written_text: &str) -> core::fmt::Result {
         self.write_bytes(written_text.as_bytes())
     }
@@ -434,7 +457,29 @@ impl core::fmt::Write for MessageWriter {
 /// address of its bytes at MESSAGE_ADDRESS, then, when they fit, the
 /// bytes after it; else a block of the heap, which stays. Gives its
 /// length.
+#[inline(always)]
 pub fn write_message(write_text: impl FnOnce(&mut MessageWriter) -> core::fmt::Result) -> u64 {
+    write_message_once(&mut run_once(write_text))
+}
+
+/// A writer of a message as code that isn't copied for each one takes it:
+/// it writes the first time it is called.
+#[inline(always)]
+fn run_once(
+    write_text: impl FnOnce(&mut MessageWriter) -> core::fmt::Result,
+) -> impl FnMut(&mut MessageWriter) -> core::fmt::Result {
+    let mut write_text = Some(write_text);
+    move |message_writer| match write_text.take() {
+        Some(write_text) => write_text(message_writer),
+        None => Ok(()),
+    }
+}
+
+/// [`write_message`], in one copy for all the messages.
+#[inline(never)]
+fn write_message_once(
+    write_text: &mut dyn FnMut(&mut MessageWriter) -> core::fmt::Result,
+) -> u64 {
     let mut message_writer = MessageWriter::create_writer(
         (MESSAGE_ADDRESS + 8) as *mut u8,
         MESSAGE_SIZE as usize - 8,
@@ -451,6 +496,7 @@ pub fn write_message(write_text: impl FnOnce(&mut MessageWriter) -> core::fmt::R
 /// Writes a failure's message ([`write_message`]), after the byte of its
 /// kind ([`FATAL_KIND`], [`OWN_LIMIT_KIND`], or the class PHP throws);
 /// gives its length.
+#[inline(always)]
 pub fn write_stop(
     stop_kind: u8,
     write_text: impl FnOnce(&mut MessageWriter) -> core::fmt::Result,
@@ -476,20 +522,35 @@ pub fn write_exit_call(exit_status: Option<u8>, exit_text: &[u8]) -> u64 {
 }
 
 /// As [`append_call_frame`], with the values' views.
+#[inline(always)]
 pub fn append_frame_views<'value>(
     message_length: u64,
     function_name: &str,
-    argument_views: impl Iterator<Item = ValueView<'value>>,
+    mut argument_views: impl Iterator<Item = ValueView<'value>>,
 ) -> u64 {
-    append_frame_text(message_length, |frame_writer| {
-        write_call_frame(function_name.as_bytes(), argument_views, frame_writer)
+    append_listed_views(message_length, function_name, &mut argument_views)
+}
+
+/// [`append_frame_views`], in one copy for all the callers.
+#[cold]
+#[inline(never)]
+fn append_listed_views<'value>(
+    message_length: u64,
+    function_name: &str,
+    argument_views: &mut dyn Iterator<Item = ValueView<'value>>,
+) -> u64 {
+    append_frame_text(message_length, &mut |frame_writer| {
+        write_call_frame(function_name.as_bytes(), &mut *argument_views, frame_writer)
     })
 }
 
-/// As [`append_call_frame`], with a frame `write_frame` writes.
+/// As [`append_call_frame`], with a frame `write_frame` writes. One copy
+/// for all the callers: it is only written when the script stops.
+#[cold]
+#[inline(never)]
 pub fn append_frame_text(
     message_length: u64,
-    write_frame: impl FnOnce(&mut MessageWriter) -> core::fmt::Result,
+    write_frame: &mut dyn FnMut(&mut MessageWriter) -> core::fmt::Result,
 ) -> u64 {
     // Safety: `message_length` is what write_message gave for the message
     // whose address it left at MESSAGE_ADDRESS.
@@ -528,9 +589,19 @@ pub fn append_frame_text(
 /// block at PENDING_ADDRESS (8 bytes of used length, then entries, each
 /// on 8 bytes: the level, the message's length, and the message), which
 /// grows as needed.
+#[inline(always)]
 pub fn keep_message(
     error_level: i64,
     write_text: impl FnOnce(&mut MessageWriter) -> core::fmt::Result,
+) {
+    keep_message_once(error_level, &mut run_once(write_text));
+}
+
+/// [`keep_message`], in one copy for all the messages.
+#[inline(never)]
+fn keep_message_once(
+    error_level: i64,
+    write_text: &mut dyn FnMut(&mut MessageWriter) -> core::fmt::Result,
 ) {
     // Written by the writer before it is read: not cleared first.
     let mut fixed_bytes = [core::mem::MaybeUninit::<u8>::uninit(); 256];
@@ -647,7 +718,20 @@ pub fn find_stop_kind(thrown_class: Option<ThrownClass>) -> u8 {
     }
 }
 
-/// Writes a failure's message at MESSAGE_ADDRESS; gives its length.
+/// The kind byte of a failure of one of PHP's functions.
+#[allow(dead_code)]
+pub fn find_call_kind(function_failure: crate::value_rules::FunctionFailure<'_>) -> u8 {
+    if function_failure.is_fatal() {
+        FATAL_KIND
+    } else {
+        find_stop_kind(function_failure.find_thrown_class())
+    }
+}
+
+/// Writes a failure's message at MESSAGE_ADDRESS; gives its length. One
+/// copy for all the callers: it is only written when something fails.
+#[cold]
+#[inline(never)]
 pub fn write_failure(operation_failure: OperationFailure) -> u64 {
     let stop_kind = if operation_failure.is_fatal() {
         FATAL_KIND
