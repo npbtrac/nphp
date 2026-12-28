@@ -1,4 +1,4 @@
-Missing in nphp: 593 functions, 173 classes, 547 constants, 11 settings
+Missing in nphp: 574 functions, 173 classes, 540 constants, 11 settings
 Core:
   function class_alias: 23 files, first vendor/laravel/framework/src/Illuminate/Foundation/AliasLoader.php:74
   function class_exists: 230 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:249
@@ -105,42 +105,23 @@ standard:
   function addslashes: 3 files, first vendor/laravel/framework/src/Illuminate/Database/Schema/Grammars/MySqlGrammar.php:1313
   function array_all: 14 files, first vendor/laravel/framework/src/Illuminate/Auth/Access/Gate.php:129
   function array_any: 28 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:636
-  function array_change_key_case: 6 files, first vendor/laravel/framework/src/Illuminate/Database/Query/Builder.php:3836
-  function array_chunk: 8 files, first vendor/laravel/framework/src/Illuminate/Cache/DatabaseStore.php:299
-  function array_combine: 30 files, first vendor/laravel/framework/src/Illuminate/Cache/MemcachedStore.php:90
   function array_diff: 51 files, first vendor/guzzlehttp/guzzle/src/Cookie/SetCookie.php:164
   function array_diff_assoc: 1 file, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:327
   function array_diff_key: 33 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:350
   function array_diff_uassoc: 1 file, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:339
   function array_diff_ukey: 2 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:362
-  function array_fill: 14 files, first vendor/guzzlehttp/psr7/src/Rfc3986.php:336
-  function array_fill_keys: 11 files, first vendor/laravel/framework/src/Illuminate/Cache/DatabaseStore.php:88
   function array_filter: 254 files, first config/app.php:103
   function array_find_key: 2 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:338
-  function array_flip: 41 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:788
   function array_intersect: 20 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:691
   function array_intersect_assoc: 1 file, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:714
   function array_intersect_key: 23 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:788
   function array_intersect_uassoc: 1 file, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:726
   function array_intersect_ukey: 1 file, first vendor/symfony/process/Process.php:1812
   function array_map: 334 files, first vendor/brick/math/src/BigInteger.php:388
-  function array_merge: 360 files, first vendor/dflydev/dot-access-data/src/Util.php:49
-  function array_merge_recursive: 12 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:930
-  function array_pad: 18 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:1958
-  function array_pop: 126 files, first vendor/dflydev/dot-access-data/src/Data.php:53
-  function array_push: 20 files, first vendor/guzzlehttp/guzzle/src/Handler/HeaderProcessor.php:304
   function array_reduce: 27 files, first vendor/laravel/framework/src/Illuminate/Foundation/Cloud/Events.php:129
-  function array_replace: 24 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:332
-  function array_replace_recursive: 381 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:1056
-  function array_reverse: 50 files, first vendor/dragonmantank/cron-expression/src/Cron/CronExpression.php:524
-  function array_shift: 79 files, first vendor/guzzlehttp/guzzle/src/AuthMiddleware.php:488
-  function array_slice: 110 files, first vendor/guzzlehttp/guzzle/src/Handler/HeaderProcessor.php:362
-  function array_splice: 32 files, first vendor/guzzlehttp/guzzle/src/HandlerStack.php:265
   function array_udiff: 4 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:316
   function array_udiff_assoc: 1 file, first vendor/symfony/routing/Generator/UrlGenerator.php:332
   function array_uintersect: 2 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:703
-  function array_unique: 114 files, first vendor/laravel/framework/src/Illuminate/Broadcasting/Broadcasters/MercureBroadcaster.php:97
-  function array_unshift: 53 files, first vendor/doctrine/inflector/src/GenericLanguageInflectorFactory.php:44
   function array_walk: 6 files, first vendor/laravel/framework/src/Illuminate/Cache/TagSet.php:39
   function array_walk_recursive: 9 files, first vendor/laravel/framework/src/Illuminate/Routing/RouteUrlGenerator.php:291
   function arsort: 4 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:1608
@@ -434,7 +415,6 @@ standard:
   class __PHP_Incomplete_Class: 8 files, first vendor/laravel/framework/src/Illuminate/Cache/Repository.php:948
   constant ARRAY_FILTER_USE_BOTH: 6 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:1302
   constant ARRAY_FILTER_USE_KEY: 13 files, first vendor/laravel/framework/src/Illuminate/Auth/DatabaseUserProvider.php:99
-  constant CASE_LOWER: 2 files, first vendor/symfony/http-foundation/AcceptHeader.php:313
   constant DIRECTORY_SEPARATOR: 89 files, first vendor/laravel/framework/src/Illuminate/Console/CacheCommandMutex.php:109
   constant DNS_A: 2 files, first vendor/egulias/email-validator/src/Validation/DNSCheckValidation.php:148
   constant DNS_AAAA: 3 files, first vendor/egulias/email-validator/src/Validation/DNSCheckValidation.php:158
@@ -503,12 +483,6 @@ standard:
   constant SEEK_CUR: 4 files, first vendor/guzzlehttp/psr7/src/CachingStream.php:74
   constant SEEK_END: 5 files, first vendor/guzzlehttp/psr7/src/CachingStream.php:76
   constant SEEK_SET: 20 files, first vendor/guzzlehttp/guzzle/src/Handler/ChunkedBodyStream.php:150
-  constant SORT_FLAG_CASE: 5 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:1688
-  constant SORT_LOCALE_STRING: 1 file, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:1665
-  constant SORT_NATURAL: 6 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:1689
-  constant SORT_NUMERIC: 3 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:1696
-  constant SORT_REGULAR: 8 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:1188
-  constant SORT_STRING: 6 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamTlsSessionCache.php:580
   constant STREAM_CLIENT_CONNECT: 2 files, first vendor/laravel/framework/src/Illuminate/Foundation/Cloud/Events.php:163
   constant STREAM_CLIENT_PERSISTENT: 1 file, first vendor/laravel/framework/src/Illuminate/Foundation/Cloud/Events.php:163
   constant STREAM_CRYPTO_METHOD_TLS_CLIENT: 1 file, first vendor/symfony/mailer/Transport/Smtp/Stream/SocketStream.php:149
