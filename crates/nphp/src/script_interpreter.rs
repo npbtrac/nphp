@@ -1000,6 +1000,8 @@ fn prepare_bytecode(
     let constant_values = share_constant_keys(constant_values);
     let direct_call_items = find_direct_calls(&script_program, &bytecode_program);
     let mut whole_cast_places = Vec::new();
+    #[cfg(not(nphp_runtime))]
+    let mut lone_test_places = Vec::new();
     let run_block_items = bytecode_program
         .block_items
         .iter()
@@ -1070,6 +1072,14 @@ fn prepare_bytecode(
                     &bytecode_program.constant_items,
                     &joined_range,
                 );
+                #[cfg(not(nphp_runtime))]
+                list_lone_tests(
+                    &mut lone_test_places,
+                    block_index,
+                    &bytecode_program,
+                    variable_count,
+                    &joined_range,
+                );
                 list_whole_casts(
                     &mut whole_cast_places,
                     block_index,
@@ -1113,6 +1123,8 @@ fn prepare_bytecode(
         number_program_list: NumberProgramList::create_list(
             run_block_items.len(),
             whole_cast_places.into_boxed_slice(),
+            #[cfg(not(nphp_runtime))]
+            lone_test_places.into_boxed_slice(),
         ),
         run_block_items,
         direct_call_items,
@@ -24554,6 +24566,44 @@ fn list_whole_casts(
             whole_cast_places.push(whole_place);
         }
     }
+}
+
+/// Adds the tests of a type (`is_int($value)`) that only the jump right
+/// after them reads, by block and step: the loop of numbers may go past
+/// several of one value at once ([`NumberStep::JumpType`]).
+#[cfg(not(nphp_runtime))]
+fn list_lone_tests(
+    lone_test_places: &mut Vec<(u32, u32)>,
+    block_index: usize,
+    bytecode_program: &BytecodeProgram,
+    variable_count: u32,
+    joined_range: &Range<usize>,
+) {
+    let code_block = &bytecode_program.block_items[block_index];
+    let is_test = |step_index: usize| {
+        matches!(
+            code_block.instruction_items[step_index..],
+            [
+                CodeInstruction::CastValue { cast_kind, .. },
+                CodeInstruction::JumpIfValue { .. },
+                ..
+            ] if cast_kind.is_type_test()
+        )
+    };
+    if !joined_range.clone().any(is_test) {
+        return;
+    }
+    let once_read_items = find_once_read_texts(
+        code_block,
+        &bytecode_program.inline_site_items,
+        variable_count,
+    );
+    lone_test_places.extend(
+        joined_range
+            .clone()
+            .filter(|&step_index| once_read_items[step_index] && is_test(step_index))
+            .map(|step_index| (block_index as u32, step_index as u32)),
+    );
 }
 
 /// A string joined and then only compared with a constant string

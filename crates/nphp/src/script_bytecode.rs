@@ -14282,6 +14282,12 @@ impl BlockCompiler {
                     **name_value,
                     ScriptExpression::SharedName { .. } | ScriptExpression::LinkedName { .. }
                 ) => {}
+            // `settype($name, 'int');`: that it gives `true` isn't used.
+            ScriptExpression::CastValue {
+                cast_kind: CastKind::AnyTest,
+                inner_value,
+                ..
+            } => self.compile_effect(inner_value),
             // What the call gives isn't used.
             ScriptExpression::CallFunction { .. } | ScriptExpression::CallByName { .. } => {
                 let unused_slot = self.allocate_temporary();
@@ -15671,7 +15677,7 @@ impl BlockCompiler {
         inner_value: &ScriptExpression,
         target_slot: u32,
     ) {
-        let compiled_value = self.compile_value(inner_value);
+        let compiled_value = self.compile_value(self.skip_null_check(inner_value));
         let mut source_operand = compiled_value.value_operand;
         if let Some(script_constant) = self.find_constant(source_operand)
             && let Some(cast_constant) = cast_constant(cast_kind, &script_constant)
@@ -15694,6 +15700,24 @@ impl BlockCompiler {
             },
             create_place(line_number, [compiled_value.read_line, 0]),
         );
+    }
+
+    /// `$name` for `$name ?? null` where the variable surely has a value.
+    fn skip_null_check<'value>(
+        &self,
+        script_expression: &'value ScriptExpression,
+    ) -> &'value ScriptExpression {
+        if let ScriptExpression::FallbackValue {
+            checked_value,
+            other_value,
+        } = script_expression
+            && let ScriptExpression::VariableRead { variable_slot, .. } = **checked_value
+            && let ScriptExpression::ConstantValue(ScriptConstant::NullValue) = **other_value
+            && self.surely_set_slots.contains(&(variable_slot as u32))
+        {
+            return checked_value;
+        }
+        script_expression
     }
 
     /// What `isset` and `empty` check: as [`Self::compile_quiet`], with
@@ -19604,8 +19628,8 @@ pub fn find_whole_cast(
     })
 }
 
-/// The joins, casts to a string and reads of an element into a temporary
-/// slot (from
+/// The joins, casts to a string, tests of a type and reads of an element
+/// into a temporary slot (from
 /// `temporary_start`) whose value one instruction reads, by index: one
 /// pass from the end, which counts the reads of each slot up to the
 /// instruction that writes it next. An instruction whose writes aren't
@@ -19628,7 +19652,7 @@ pub fn find_once_read_texts(
                 .map_or(0, core::mem::take);
             once_read_items[instruction_index] = written_slot >= temporary_start
                 && read_count == 1
-                && matches!(
+                && (matches!(
                     code_instruction,
                     CodeInstruction::JoinParts { .. }
                         | CodeInstruction::JoinValues { .. }
@@ -19637,7 +19661,8 @@ pub fn find_once_read_texts(
                             cast_kind: CastKind::TextBytes,
                             ..
                         }
-                );
+                ) || matches!(code_instruction, CodeInstruction::CastValue { cast_kind, .. }
+                    if cast_kind.is_type_test()));
         }
         for value_operand in list_operands(code_instruction).into_iter().flatten() {
             if let ValueOperand::SlotValue(slot_index) = value_operand {

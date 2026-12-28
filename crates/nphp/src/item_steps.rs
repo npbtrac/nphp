@@ -1597,6 +1597,31 @@ pub(super) fn read_written_item(
     false
 }
 
+/// The name of `$source`'s type in a list written in the program, by its
+/// [`CastKind::TypeNumber`]; `false`, with nothing done, for a variable
+/// with no value.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+pub(super) fn name_slot_type(
+    slot_cells: &mut [ScriptValue],
+    names_value: Option<&ScriptValue>,
+    [target_slot, source_slot]: [u16; 2],
+) -> bool {
+    let type_number = match slot_cells.get(usize::from(source_slot)) {
+        None | Some(ScriptValue::NoValue) => return false,
+        Some(named_value) => named_value.view_value().find_type_number(),
+    };
+    if let Some(ScriptValue::ArrayItems(names_array)) = names_value
+        && let Some(name_items) = names_array.find_view().read_list_items()
+        && let Some(ScriptValue::TextString(type_name)) = name_items.get(type_number as usize)
+        && let Some(target_cell) = slot_cells.get_mut(usize::from(target_slot))
+    {
+        super::number_steps::replace_value(target_cell, ScriptValue::TextString(type_name.clone()));
+        return true;
+    }
+    false
+}
+
 /// `target = $container[$key]`, as [`read_known_item`]. A whole number or a
 /// string of a list, read at a whole number, takes no call: such a read
 /// has nothing to keep aside, and its slots come in registers.

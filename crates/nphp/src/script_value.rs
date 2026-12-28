@@ -68,8 +68,14 @@ impl ScriptValue {
     /// The bit of its type in a set of them ([`type_bits`]).
     #[inline(always)]
     pub fn find_type_bit(&self) -> u16 {
+        1 << self.find_type_index()
+    }
+
+    /// The number of its type.
+    #[inline(always)]
+    pub fn find_type_index(&self) -> usize {
         // The numbers of the types: this is a load of the first byte.
-        1 << match self {
+        match self {
             ScriptValue::NoValue => 0,
             ScriptValue::NullValue => 1,
             ScriptValue::BooleanValue(_) => 2,

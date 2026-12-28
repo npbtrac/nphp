@@ -890,6 +890,14 @@ enum NumberStep {
         target_slot: u16,
         source_slot: u16,
     },
+    /// The number of a value's type, then its name in a list written in the
+    /// program: `gettype($source)`. On after both.
+    #[cfg(not(nphp_runtime))]
+    NameType {
+        target_slot: u16,
+        source_slot: u16,
+        constant_index: u32,
+    },
     /// [`NumberStep::TestType`] and the jump on what it gives, which is the
     /// next step: to `true_index` or `false_index`.
     JumpType {
@@ -899,6 +907,10 @@ enum NumberStep {
         source_slot: u16,
         true_index: u32,
         false_index: u32,
+        /// How many steps further on to go for a value of each type, by the
+        /// type's number, past other tests of the same value; 0 where the
+        /// test must be made ([`join_type_tests`]).
+        type_offsets: [u8; TOLD_TYPE_COUNT],
     },
     /// `unset($name)`.
     UnsetSlot {
@@ -1444,6 +1456,10 @@ pub(super) struct NumberProgramList {
     block_count: usize,
     /// In the order of their blocks, then of their steps.
     whole_cast_places: Box<[WholeCastPlace]>,
+    /// The tests of a type that only the jump after them reads, by block
+    /// and step, in that order.
+    #[cfg(not(nphp_runtime))]
+    lone_test_places: Box<[(u32, u32)]>,
     program_items: OnceCell<Box<[OnceCell<NumberProgram>]>>,
 }
 
@@ -1484,10 +1500,13 @@ impl NumberProgramList {
     pub(super) fn create_list(
         block_count: usize,
         whole_cast_places: Box<[WholeCastPlace]>,
+        #[cfg(not(nphp_runtime))] lone_test_places: Box<[(u32, u32)]>,
     ) -> NumberProgramList {
         NumberProgramList {
             block_count,
             whole_cast_places,
+            #[cfg(not(nphp_runtime))]
+            lone_test_places,
             program_items: OnceCell::new(),
         }
     }
@@ -1548,11 +1567,17 @@ impl NumberProgramList {
                 }
             }
             #[cfg(not(nphp_runtime))]
-            let (step_loop, number_steps) = choose_loop(
+            let (step_loop, mut number_steps) = choose_loop(
                 number_steps,
                 &step_items[first_index as usize..],
                 constant_values,
             );
+            #[cfg(not(nphp_runtime))]
+            join_type_tests(&mut number_steps, |step_index| {
+                self.lone_test_places
+                    .binary_search(&(block_index as u32, first_index + step_index as u32))
+                    .is_ok()
+            });
             // Code from `eval` in a compiled program has the wide loop alone.
             #[cfg(nphp_runtime)]
             let number_steps = join_number_steps(number_steps, constant_values);
@@ -3984,6 +4009,7 @@ fn is_wide_step(number_step: &NumberStep) -> bool {
     | NumberStep::WriteShared { .. }
     | NumberStep::RefillTable { .. }
     | NumberStep::AddPlace { .. }
+    | NumberStep::NameType { .. }
     | NumberStep::ReadConstantByte { .. } = number_step
     {
         return true;
@@ -4072,6 +4098,75 @@ fn join_number_steps(
         }
     }
     number_steps
+}
+
+/// How many of the types' numbers [`NumberStep::JumpType`] has a place for:
+/// all but a closure's, the highest.
+const TOLD_TYPE_COUNT: usize = 8;
+
+/// Tests of a type that nothing but their jump reads, one after the other on
+/// one value (`if (is_int($value)) ... elseif (is_string($value))`), are one
+/// look at its type: each goes for every type right to where the last of them
+/// would.
+#[cfg(not(nphp_runtime))]
+fn join_type_tests(number_steps: &mut [NumberStep], is_lone_test: impl Fn(usize) -> bool) {
+    use crate::script_value::type_bits::{MISSING_BIT, SHARED_BIT, TEXT_BIT};
+    // Where a value of a type goes from a test, when its type says it.
+    let find_next = |number_step: &NumberStep, type_index: usize| match *number_step {
+        NumberStep::JumpType {
+            accepted_types,
+            source_slot,
+            true_index,
+            false_index,
+            ..
+        } => {
+            let type_bit = 1 << type_index;
+            let is_told = type_bit & (MISSING_BIT | SHARED_BIT) == 0
+                && (type_bit != TEXT_BIT || accepted_types & READS_TEXT_BIT == 0);
+            is_told.then_some((
+                source_slot,
+                match accepted_types & type_bit != 0 {
+                    true => true_index as usize,
+                    false => false_index as usize,
+                },
+            ))
+        }
+        _ => None,
+    };
+    for step_index in 0..number_steps.len() {
+        if !matches!(number_steps[step_index], NumberStep::JumpType { .. })
+            || !is_lone_test(step_index)
+        {
+            continue;
+        }
+        let type_offsets = core::array::from_fn(|type_index| {
+            let Some((tested_slot, mut next_index)) =
+                find_next(&number_steps[step_index], type_index)
+            else {
+                return 0;
+            };
+            while is_lone_test(next_index)
+                && let Some((source_slot, further_index)) = number_steps
+                    .get(next_index)
+                    .and_then(|number_step| find_next(number_step, type_index))
+                && source_slot == tested_slot
+                && further_index > next_index
+            {
+                next_index = further_index;
+            }
+            next_index
+                .checked_sub(step_index)
+                .and_then(|step_count| u8::try_from(step_count).ok())
+                .unwrap_or(0)
+        });
+        if let NumberStep::JumpType {
+            type_offsets: told_offsets,
+            ..
+        } = &mut number_steps[step_index]
+        {
+            *told_offsets = type_offsets;
+        }
+    }
 }
 
 /// The [`NumberStep::ChooseThenAdd`] that starts at a step.
@@ -4952,6 +5047,24 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
         }
     };
     Some(match number_steps[step_index] {
+        // Nothing else reads the number.
+        #[cfg(not(nphp_runtime))]
+        NumberStep::CastSlot {
+            cast_kind: CastKind::TypeNumber,
+            target_slot: type_slot,
+            source_slot,
+        } => match number_steps.get(next_index) {
+            Some(&NumberStep::ReadConstantByte {
+                target_slot,
+                key_slot,
+                constant_index,
+            }) if key_slot == type_slot => NumberStep::NameType {
+                target_slot,
+                source_slot,
+                constant_index,
+            },
+            _ => return None,
+        },
         #[cfg(not(nphp_runtime))]
         NumberStep::CompareInto {
             true_mask,
@@ -5800,6 +5913,7 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
                         source_slot,
                         true_index,
                         false_index,
+                        type_offsets: [0; TOLD_TYPE_COUNT],
                     },
                     _ => NumberStep::TestType {
                         cast_kind,
@@ -6452,6 +6566,8 @@ fn starts_with_numbers(
             NumberStep::AddChain { slot_count, .. } => step_index + slot_count as usize - 1,
             #[cfg(not(nphp_runtime))]
             NumberStep::ReadConstantByte { .. } => step_index + 1,
+            #[cfg(not(nphp_runtime))]
+            NumberStep::NameType { .. } => step_index + 2,
             #[cfg(not(nphp_runtime))]
             NumberStep::RefillTable { add_count, .. } => step_index + usize::from(add_count) + 2,
             NumberStep::RunItem
@@ -9487,6 +9603,22 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
                 }
             }
             #[cfg(not(nphp_runtime))]
+            NumberStep::NameType {
+                target_slot,
+                source_slot,
+                constant_index,
+            } if IS_WIDE => {
+                if !super::item_steps::name_slot_type(
+                    slot_cells,
+                    aside_source.constant_values.get(constant_index as usize),
+                    [target_slot, source_slot],
+                ) {
+                    // Its warning is the first step's.
+                    break 'step_loop;
+                }
+                step_index += 1;
+            }
+            #[cfg(not(nphp_runtime))]
             NumberStep::CompareNumberThenCount {
                 true_mask,
                 target_slot,
@@ -11279,7 +11411,22 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
                 source_slot,
                 true_index,
                 false_index,
+                type_offsets,
             } if IS_WIDE => {
+                #[cfg(not(nphp_runtime))]
+                {
+                    let type_offset = slot_cells
+                        .get(usize::from(source_slot))
+                        .and_then(|source_value| type_offsets.get(source_value.find_type_index()))
+                        .copied()
+                        .unwrap_or(0);
+                    if type_offset != 0 {
+                        step_index += usize::from(type_offset);
+                        go_on!();
+                    }
+                }
+                #[cfg(nphp_runtime)]
+                let _ = type_offsets;
                 let is_accepted = match slot_cells
                     .get(usize::from(source_slot))
                     .and_then(|source_value| test_accepted_type(source_value, accepted_types))

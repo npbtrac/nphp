@@ -1438,8 +1438,8 @@ impl TextNumber {
 /// a sign, digits with a `.` and an exponent, white space. A whole number
 /// that doesn't fit 64 bits is a float.
 pub fn parse_numeric_text(text_bytes: &[u8]) -> TextNumber {
-    if let Some(integer_value) = read_digit_text(text_bytes) {
-        return TextNumber::WholeText(NumberValue::IntegerNumber(integer_value));
+    if let Some(number_value) = read_short_number(text_bytes) {
+        return TextNumber::WholeText(number_value);
     }
     let is_space = |text_byte: u8| matches!(text_byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C);
     let mut byte_offset = 0;
@@ -1495,6 +1495,45 @@ pub fn parse_numeric_text(text_bytes: &[u8]) -> TextNumber {
     } else {
         TextNumber::LeadingNumber(number_value)
     }
+}
+
+/// The powers of ten [`read_short_number`] divides by.
+static SHORT_POWERS: [f64; 16] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+];
+
+/// The number of a string of digits only, or of up to 15 digits with a `.`
+/// before, between or after them: most of the numbers in strings. Both the
+/// digits as a whole number and the power of ten are floats with nothing
+/// rounded, so their quotient is the float nearest to the number.
+#[inline(always)]
+fn read_short_number(text_bytes: &[u8]) -> Option<NumberValue> {
+    if text_bytes.is_empty() || text_bytes.len() > 18 {
+        return None;
+    }
+    let mut whole_digits: i64 = 0;
+    let mut point_index = None;
+    for (byte_index, &text_byte) in text_bytes.iter().enumerate() {
+        let digit_value = text_byte.wrapping_sub(b'0');
+        if digit_value > 9 {
+            if text_byte != b'.' || point_index.is_some() {
+                return None;
+            }
+            point_index = Some(byte_index);
+            continue;
+        }
+        whole_digits = whole_digits * 10 + i64::from(digit_value);
+    }
+    let Some(point_index) = point_index else {
+        return Some(NumberValue::IntegerNumber(whole_digits));
+    };
+    let fraction_count = text_bytes.len() - point_index - 1;
+    // A `.` alone is no number.
+    if !(2..=16).contains(&text_bytes.len()) {
+        return None;
+    }
+    let power_value = SHORT_POWERS.get(fraction_count)?;
+    Some(NumberValue::FloatNumber(whole_digits as f64 / power_value))
 }
 
 /// The whole number of a string of digits only, too few to pass 64 bits:
@@ -6716,6 +6755,63 @@ mod value_rules_tests {
         assert_ne!(hash_name_bytes(b"a"), hash_name_bytes(b"a\0"));
         assert_ne!(hash_name_bytes(b""), hash_name_bytes(b"\0"));
         assert_eq!(seen_hashes.len(), 21 + (1..=20).sum::<usize>());
+    }
+
+    /// Short numbers in strings are read as the longer ones are.
+    #[test]
+    fn reads_short_numbers() {
+        for number_text in [
+            "0",
+            "007",
+            "5.",
+            ".5",
+            "0.1",
+            "00.10",
+            "123456.789",
+            "0.00000000000001",
+            "99999999999999.9",
+            "999999999999999.",
+            ".999999999999999",
+            "9007199254.74099",
+            "123456789012345678",
+            "1234567890123.4567",
+        ] {
+            let short_number = read_short_number(number_text.as_bytes());
+            let expected_number = match number_text.contains('.') {
+                false => NumberValue::IntegerNumber(number_text.parse().unwrap()),
+                true => NumberValue::FloatNumber(number_text.parse().unwrap()),
+            };
+            if number_text.len() <= 16 || !number_text.contains('.') {
+                assert_eq!(short_number, Some(expected_number), "{number_text}");
+            }
+            assert_eq!(
+                parse_numeric_text(number_text.as_bytes()),
+                TextNumber::WholeText(expected_number),
+                "{number_text}"
+            );
+        }
+        let mut whole_digits: u64 = 7;
+        for _ in 0..100_000 {
+            whole_digits = whole_digits.wrapping_mul(6_364_136_223_846_793_005) + 1;
+            let mut number_text =
+                (whole_digits % 10u64.pow(whole_digits as u32 % 15 + 1)).to_string();
+            let point_index = whole_digits as usize / 7 % (number_text.len() + 1);
+            number_text.insert(point_index, '.');
+            assert_eq!(
+                read_short_number(number_text.as_bytes()),
+                Some(NumberValue::FloatNumber(number_text.parse().unwrap())),
+                "{number_text}"
+            );
+        }
+        for other_text in [
+            "", ".", "1.2.3", "1e5", " 1", "-1", "+1", "1 ", "a", "/", ":",
+        ] {
+            assert_eq!(
+                read_short_number(other_text.as_bytes()),
+                None,
+                "{other_text}"
+            );
+        }
     }
 
     /// Names that differ only in their last byte take different places of
