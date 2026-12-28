@@ -1584,7 +1584,7 @@ pub(super) fn check_number_item(
 pub(super) fn read_written_item(
     slot_cells: &mut [ScriptValue],
     container_value: Option<&ScriptValue>,
-    [target_slot, key_slot]: [u16; 2],
+    [target_slot, key_slot]: [StepSlot; 2],
 ) -> bool {
     if let Some(ScriptValue::ArrayItems(array_value)) = container_value
         && let Some(&ScriptValue::IntegerNumber(key_number)) = slot_cells.get(usize::from(key_slot))
@@ -1608,7 +1608,7 @@ pub(super) fn read_written_item(
 pub(super) fn name_slot_type(
     slot_cells: &mut [ScriptValue],
     names_value: Option<&ScriptValue>,
-    [target_slot, source_slot]: [u16; 2],
+    [target_slot, source_slot]: [StepSlot; 2],
 ) -> bool {
     let type_number = match slot_cells.get(usize::from(source_slot)) {
         None | Some(ScriptValue::NoValue) => return false,
