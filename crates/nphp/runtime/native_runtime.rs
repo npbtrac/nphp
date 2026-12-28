@@ -1089,7 +1089,9 @@ impl PathCells {
     }
 
     /// The value of an item, with PHP's warning when it is a variable that
-    /// has none.
+    /// has none. Called, not copied into its callers: every compiled program
+    /// has this code.
+    #[inline(never)]
     fn view_item<'cell>(&self, item_index: usize) -> Option<value_rules::ValueView<'cell>> {
         let (value_cell, name_bytes) = self.find_item(item_index)?;
         if value_cells::read_tag(value_cell) == UNSET_TAG {
