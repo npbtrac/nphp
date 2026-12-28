@@ -361,7 +361,8 @@ that it can't be one.
 An array holds a reference as it holds any value. A copy of the array
 shares it, so a write through one array is seen in the other: PHP's
 behaviour. A reference used by one place only is taken apart where the
-array is copied, also as PHP does.
+array is copied, also as PHP does; not when its value is that very array,
+which goes on holding itself.
 
 A bit of the array's form says that it may hold references. The quick
 ways to an element compare the form first, so an array with none pays
@@ -369,7 +370,10 @@ nothing for it.
 
 A `foreach` by reference keeps a record of 40 bytes while it runs
 (`walk_records.rs`): the array, the place it goes to next and the last
-element it made a reference. Where an array's elements are moved (a key
+element it made a reference. A copy made of that array while the loop runs
+adds 32 bytes to the record: where the loop goes on when its variable has
+that copy at the next turn, as PHP keeps it. They are given back when the
+loop ends. Where an array's elements are moved (a key
 taken out, more room), the records of the loops over it are told. The
 loop moves its one reference on from element to element when nothing else
 has it: a loop over a million elements makes one block, not a million.

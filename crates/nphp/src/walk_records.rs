@@ -4,7 +4,9 @@
 //! the array's elements where they are moved (PHP's `HashTableIterator`).
 //!
 //! A record is 40 bytes, kept while its loop runs; the last one started
-//! is found first. Both modes compile this file.
+//! is found first. Copies made of the array meanwhile are kept beside it,
+//! 32 bytes each, as the variable may have any of them at the next turn
+//! (PHP's `next_copy`). Both modes compile this file.
 
 use crate::array_blocks::ArrayFailure;
 use crate::array_items::{
@@ -17,11 +19,19 @@ use crate::reference_blocks::ReferenceValue;
 pub struct WalkRecord {
     /// The loop that started before it; null for none.
     outer_record: *mut WalkRecord,
-    /// The array it walked last, by its address, which nothing is read
-    /// at: the array may be gone.
+    /// The array it walked last, then the copies made of it since: the
+    /// variable may have any of them at the next turn.
+    own_place: WalkPlace,
+}
+
+/// Where a loop goes on when its variable has the array at `array_address`.
+#[repr(C)]
+struct WalkPlace {
+    /// The same loop's in another array; null for none.
+    next_copy: *mut WalkPlace,
+    /// Nothing is read there: the array may be gone. 0 before the first
+    /// turn.
     array_address: u64,
-    /// The copy made of that array since; 0 for none.
-    copy_address: u64,
     /// Where the loop looks for its next element.
     next_place: usize,
     /// Where its last element was.
@@ -29,6 +39,9 @@ pub struct WalkRecord {
 }
 
 const RECORD_SIZE: usize = size_of::<WalkRecord>();
+const COPY_SIZE: usize = size_of::<WalkPlace>();
+/// The address of an array that is gone: that of no array.
+const GONE_ADDRESS: u64 = 1;
 const NO_PLACE: usize = usize::MAX;
 
 /// Why a loop has no next turn.
@@ -50,10 +63,12 @@ pub fn start_walk() -> Option<u64> {
     unsafe {
         walk_record.write(WalkRecord {
             outer_record: read_walk_record(),
-            array_address: 0,
-            copy_address: 0,
-            next_place: 0,
-            last_place: NO_PLACE,
+            own_place: WalkPlace {
+                next_copy: core::ptr::null_mut(),
+                array_address: 0,
+                next_place: 0,
+                last_place: NO_PLACE,
+            },
         });
     }
     write_walk_record(walk_record);
@@ -62,7 +77,7 @@ pub fn start_walk() -> Option<u64> {
 
 /// The next turn of a loop whose variable `value_item` and last element
 /// are the only uses of their reference, when nothing happened to the array
-/// since: the reference goes on to the next element, and its value to the
+/// since and no copy of it was made: the reference goes on to the next element, and its value to the
 /// last one. The next element's place; `None`, with nothing done, for
 /// [`find_next`].
 ///
@@ -75,13 +90,13 @@ pub unsafe fn turn_quickly(
     value_item: &ItemValue,
 ) -> Option<usize> {
     // Safety: the caller's promise.
-    let walk_record = unsafe { &mut *(record_address as *mut WalkRecord) };
+    let own_place = unsafe { &mut (*(record_address as *mut WalkRecord)).own_place };
     let walked_array = held_value.find_array_mut()?;
     let array_view = walked_array.find_view();
-    let (last_place, next_place) = (walk_record.last_place, walk_record.next_place);
+    let (last_place, next_place) = (own_place.last_place, own_place.next_place);
     let place_count = array_view.count_places();
-    if array_view.find_address() != walk_record.array_address
-        || walk_record.copy_address != 0
+    if array_view.find_address() != own_place.array_address
+        || !own_place.next_copy.is_null()
         || !walked_array.is_unshared()
         || !walked_array.is_walked()
         || last_place >= place_count
@@ -111,8 +126,8 @@ pub unsafe fn turn_quickly(
         last_item.write(loop_value.find_value_mut().replace(next_item.read()));
         next_item.write(reference_item);
     }
-    walk_record.last_place = next_place;
-    walk_record.next_place = next_place + 1;
+    own_place.last_place = next_place;
+    own_place.next_place = next_place + 1;
     Some(next_place)
 }
 
@@ -141,14 +156,17 @@ pub unsafe fn end_plain_walk(
     place_index: usize,
 ) -> Option<ReferenceValue> {
     // Safety: the caller's promise.
-    let walk_record = unsafe { &mut *(record_address as *mut WalkRecord) };
+    let own_place = unsafe { &mut (*(record_address as *mut WalkRecord)).own_place };
     let walked_array = held_value.find_array_mut()?;
     let shared_value = walked_array.share_place(place_index)?;
+    let array_address = walked_array.find_view().find_address();
+    if !walked_array.is_walked() {
+        forget_array(array_address);
+    }
     walked_array.mark_walked(true);
-    walk_record.array_address = walked_array.find_view().find_address();
-    walk_record.copy_address = 0;
-    walk_record.next_place = place_index + 1;
-    walk_record.last_place = place_index;
+    own_place.array_address = array_address;
+    own_place.next_place = place_index + 1;
+    own_place.last_place = place_index;
     Some(shared_value)
 }
 
@@ -167,42 +185,44 @@ pub unsafe fn find_next(
     let Some(walked_array) = held_value.find_array_mut() else {
         return Err(WalkEnd::OtherValue);
     };
-    let is_first = walk_record.array_address == 0;
+    let is_first = walk_record.own_place.array_address == 0;
     let old_address = walked_array.find_view().find_address();
     // An array the loop was in stays the same one, as in PHP: a copy the
     // loop's code made of it gets what the loop changes, until either is
     // written.
-    let is_known = (old_address == walk_record.array_address
-        || (walk_record.copy_address != 0 && old_address == walk_record.copy_address))
-        && walked_array.is_walked();
+    let is_known = walked_array.is_walked()
+        && (old_address == walk_record.own_place.array_address
+            || walk_record.take_copy(old_address));
     if !is_known {
         // Another array than the one of the last turn: PHP goes on where
         // that one's own pointer is.
-        walk_record.next_place = if is_first {
+        walk_record.forget_copies();
+        walk_record.own_place.array_address = GONE_ADDRESS;
+        walked_array.make_own().map_err(WalkEnd::ArrayFailed)?;
+        if is_first {
+            walked_array.settle_references();
+        }
+        let array_view = walked_array.find_view();
+        if !walked_array.is_walked() {
+            forget_array(array_view.find_address());
+        }
+        walk_record.own_place.next_place = if is_first {
             0
         } else {
-            walked_array.find_view().find_pointer_place()
+            array_view.find_pointer_place()
         };
-        walk_record.last_place = NO_PLACE;
-        walk_record.array_address = old_address;
+        walk_record.own_place.last_place = NO_PLACE;
+        walk_record.own_place.array_address = array_view.find_address();
     }
-    if !is_known {
-        walked_array.make_own().map_err(WalkEnd::ArrayFailed)?;
-    }
-    if is_first {
-        walked_array.settle_references();
-    }
-    walk_record.array_address = walked_array.find_view().find_address();
-    walk_record.copy_address = 0;
     let Some(place_index) = walked_array
         .find_view()
-        .find_next_place(walk_record.next_place)
+        .find_next_place(walk_record.own_place.next_place)
     else {
         walked_array.mark_walked(has_other_walk(walk_record));
         return Err(WalkEnd::LastElement);
     };
     walked_array.mark_walked(true);
-    walk_record.next_place = place_index + 1;
+    walk_record.own_place.next_place = place_index + 1;
     let shared_value = walked_array
         .share_walked_place(place_index)
         .ok_or(WalkEnd::ArrayFailed(ArrayFailure::MemoryShortage))?;
@@ -212,25 +232,17 @@ pub unsafe fn find_next(
 /// Whether another loop is in the array `walk_record`'s was in.
 #[cold]
 fn has_other_walk(walk_record: &WalkRecord) -> bool {
-    let array_address = walk_record.array_address;
-    let own_record: *const WalkRecord = walk_record;
-    let mut next_record: *const WalkRecord = read_walk_record();
+    let mut next_record = read_walk_record();
     while !next_record.is_null() {
         // Safety: the records kept are live, and none is changed here.
-        let (
-            WalkRecord {
-                array_address: other_address,
-                copy_address,
-                ..
-            },
-            outer_record,
-        ) = unsafe { (&*next_record, (*next_record).outer_record) };
-        if next_record != own_record
-            && (*other_address == array_address || *copy_address == array_address)
-        {
-            return true;
+        unsafe {
+            if !core::ptr::eq(next_record, walk_record)
+                && !find_place(next_record, walk_record.own_place.array_address).is_null()
+            {
+                return true;
+            }
+            next_record = (*next_record).outer_record;
         }
-        next_record = outer_record;
     }
     false
 }
@@ -242,12 +254,12 @@ fn has_other_walk(walk_record: &WalkRecord) -> bool {
 /// As [`find_next`].
 pub unsafe fn settle_last(record_address: u64, held_value: &mut ItemValue, place_index: usize) {
     // Safety: as in [`find_next`].
-    let walk_record = unsafe { &mut *(record_address as *mut WalkRecord) };
-    let last_place = core::mem::replace(&mut walk_record.last_place, place_index);
+    let own_place = unsafe { &mut (*(record_address as *mut WalkRecord)).own_place };
+    let last_place = core::mem::replace(&mut own_place.last_place, place_index);
     if last_place != NO_PLACE
         && last_place != place_index
         && let Some(walked_array) = held_value.find_array_mut()
-        && walked_array.find_view().find_address() == walk_record.array_address
+        && walked_array.find_view().find_address() == own_place.array_address
     {
         walked_array.settle_place(last_place);
     }
@@ -264,6 +276,7 @@ pub unsafe fn end_walk(record_address: u64) {
     let ended_record = record_address as *mut WalkRecord;
     // Safety: the records kept are live, each freed once.
     unsafe {
+        (*ended_record).forget_copies();
         let outer_record = (*ended_record).outer_record;
         let mut inner_record = read_walk_record();
         if inner_record == ended_record {
@@ -303,26 +316,116 @@ pub fn move_walk_records(
     (old_address, new_address, is_copy): (u64, u64, bool),
     find_new_place: &dyn Fn(usize) -> usize,
 ) {
+    if new_address != old_address {
+        forget_array(new_address);
+    }
     let mut next_record = read_walk_record();
     while !next_record.is_null() {
-        // Safety: the records kept are live, and nothing else uses one
-        // while an array is moved.
-        let walk_record = unsafe { &mut *next_record };
-        next_record = walk_record.outer_record;
-        if walk_record.array_address != old_address && walk_record.copy_address != old_address {
-            continue;
+        // Safety: the records kept and their places are live, and nothing
+        // else uses one while an array is moved.
+        unsafe {
+            let mut walk_place = find_place(next_record, old_address);
+            if !walk_place.is_null() {
+                let new_next = find_new_place((*walk_place).next_place);
+                let new_last = match (*walk_place).last_place {
+                    NO_PLACE => NO_PLACE,
+                    old_last => find_new_place(old_last),
+                };
+                if is_copy {
+                    walk_place = add_copy(next_record);
+                }
+                if !walk_place.is_null() {
+                    (*walk_place).array_address = new_address;
+                    (*walk_place).next_place = new_next;
+                    (*walk_place).last_place = new_last;
+                }
+            }
+            next_record = (*next_record).outer_record;
         }
-        if is_copy {
-            walk_record.array_address = old_address;
-            walk_record.copy_address = new_address;
-        } else if walk_record.array_address == old_address {
-            walk_record.array_address = new_address;
-        } else {
-            walk_record.copy_address = new_address;
+    }
+}
+
+/// A loop's place in the array at `array_address`; null when it is not in it.
+///
+/// # Safety
+/// The record is live, as those kept are, with the copies it has.
+#[inline(never)]
+unsafe fn find_place(walk_record: *mut WalkRecord, array_address: u64) -> *mut WalkPlace {
+    // Safety: the caller's promise.
+    unsafe {
+        let mut walk_place = &raw mut (*walk_record).own_place;
+        while !walk_place.is_null() && (*walk_place).array_address != array_address {
+            walk_place = (*walk_place).next_copy;
         }
-        walk_record.next_place = find_new_place(walk_record.next_place);
-        if walk_record.last_place != NO_PLACE {
-            walk_record.last_place = find_new_place(walk_record.last_place);
+        walk_place
+    }
+}
+
+/// A place for one more copy: that of an array that is gone, or a new one.
+/// Null past a memory limit: the script's next array stops it.
+///
+/// # Safety
+/// As [`find_place`].
+unsafe fn add_copy(walk_record: *mut WalkRecord) -> *mut WalkPlace {
+    // Safety: the caller's promise; new memory is written whole by the
+    // caller, but for its link, written here.
+    unsafe {
+        let gone_place = find_place(walk_record, GONE_ADDRESS);
+        if !gone_place.is_null() {
+            return gone_place;
+        }
+        let new_place = allocate_bytes(COPY_SIZE) as *mut WalkPlace;
+        if !new_place.is_null() {
+            (*new_place).next_copy = (*walk_record).own_place.next_copy;
+            (*walk_record).own_place.next_copy = new_place;
+        }
+        new_place
+    }
+}
+
+/// Before the array at `array_address` is walked, which no loop was in: one
+/// that was there before it is gone, and no loop finds it again.
+fn forget_array(array_address: u64) {
+    let mut next_record = read_walk_record();
+    while !next_record.is_null() {
+        // Safety: as in [`move_walk_records`].
+        unsafe {
+            let walk_place = find_place(next_record, array_address);
+            if !walk_place.is_null() {
+                (*walk_place).array_address = GONE_ADDRESS;
+            }
+            next_record = (*next_record).outer_record;
+        }
+    }
+}
+
+impl WalkRecord {
+    /// Whether the variable has a copy now: the loop goes on in it, and the
+    /// other arrays are none of its own any more.
+    fn take_copy(&mut self, array_address: u64) -> bool {
+        // Safety: the record is live, and its places only its own.
+        unsafe {
+            let walk_place = find_place(self, array_address);
+            if walk_place.is_null() {
+                return false;
+            }
+            self.own_place.array_address = array_address;
+            self.own_place.next_place = (*walk_place).next_place;
+            self.own_place.last_place = (*walk_place).last_place;
+        }
+        self.forget_copies();
+        true
+    }
+
+    #[inline(never)]
+    fn forget_copies(&mut self) {
+        while !self.own_place.next_copy.is_null() {
+            let ended_copy = self.own_place.next_copy;
+            // Safety: the copies kept are live, each freed once.
+            unsafe {
+                self.own_place.next_copy = (*ended_copy).next_copy;
+                release_bytes(ended_copy as *mut u8, COPY_SIZE);
+            }
         }
     }
 }
