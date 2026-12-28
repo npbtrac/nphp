@@ -82,9 +82,9 @@ impl<'text> SpreadSharing<'text> {
 
 #[cfg(not(nphp_runtime))]
 std::thread_local! {
-    /// How many references this thread's scripts made, and how many a
-    /// variable got that something else had: the interpreter looks for a
-    /// new one among a loop's variables only when there are more.
+    /// How many references this thread's scripts made, and how many uses
+    /// more they got: the interpreter looks for a new one among a loop's
+    /// variables only when there are more.
     static LINK_COUNT: core::cell::Cell<i64> = const { core::cell::Cell::new(0) };
 }
 
@@ -100,6 +100,11 @@ pub fn note_link() {
     LINK_COUNT.with(|link_count| link_count.set(link_count.get().wrapping_add(1)));
 }
 
+/// Nothing in a compiled program keeps where links are.
+#[cfg(nphp_runtime)]
+#[inline(always)]
+pub fn note_link() {}
+
 const REFERENCE_SIZE: usize = size_of::<ReferenceBlock>();
 const _: () = assert!(REFERENCE_SIZE == 24);
 // Compiled code counts a reference's uses there.
@@ -113,7 +118,6 @@ impl ReferenceValue {
     /// A reference used once, with a value; `None` past a memory limit.
     pub fn create_reference(held_value: ItemValue) -> Option<ReferenceValue> {
         let block_address = NonNull::new(allocate_bytes(REFERENCE_SIZE) as *mut ReferenceBlock)?;
-        #[cfg(not(nphp_runtime))]
         note_link();
         // Safety: the block was just given, for this.
         unsafe {
@@ -141,7 +145,7 @@ impl ReferenceValue {
     }
 
     /// One use more of it, counted where this is written: for the steps
-    /// that share little else.
+    /// that share little else. No loop is told of it ([`count_links`]).
     #[cfg_attr(nphp_runtime, allow(dead_code))]
     #[inline(always)]
     pub fn share_quickly(&self) -> ReferenceValue {
@@ -283,6 +287,14 @@ impl ItemValue {
         unsafe { &mut *held_address }
     }
 
+    /// Gives the variable, or its reference, a value: `None` never, here.
+    #[cfg(not(nphp_runtime))]
+    #[inline(always)]
+    pub fn write_through(&mut self, new_value: ItemValue) -> Option<()> {
+        self.see_through_mut().write_over(new_value);
+        Some(())
+    }
+
     /// The element as a copy of its array has it: a reference only one
     /// place uses is a value like any other (PHP's `zend_array_dup`).
     #[inline(always)]
@@ -356,6 +368,8 @@ impl Drop for ReferenceValue {
 #[cold]
 #[inline(never)]
 unsafe extern "C" fn count_use(block_address: NonNull<ReferenceBlock>) {
+    // The variable that gets it may be one a loop took for a plain one.
+    note_link();
     // Safety: the caller's promise. The count can't pass its limit: that
     // takes more places than a script's memory has room for.
     unsafe { (*block_address.as_ptr()).use_count += 1 };

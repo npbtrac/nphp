@@ -814,7 +814,7 @@ pub(super) fn join_shared_changes(
             variable_slot: shared_slot,
             frame_index,
             is_quiet: false,
-            is_taken: false,
+            ..
         }) = run_instruction_items[read_index]
         else {
             continue;

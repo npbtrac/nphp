@@ -87,34 +87,82 @@ fn hide_test_folder(run_answer: RunAnswer, folder_text: &str) -> RunAnswer {
     }
 }
 
-/// `&` beside code nphp can't see yet is refused before the script runs: it
-/// would change the wrong value.
+/// References beside code that arrives while the script runs, and in it.
+/// More of it is checked against PHP in
+/// `comparison/same_output/eval_references.php`.
 #[test]
-fn refuse_beside_arriving_code() {
-    for (test_name, script_line) in [
-        ("name-eval", "$n = 'a'; $c = &$$n; eval('');"),
+fn share_with_arriving_code() {
+    for (test_name, script_line, output_text) in [
+        (
+            "name-eval",
+            "$n = 'a'; $c = &$$n; eval('$c = 2;'); echo $a, $b, $c;",
+            "222",
+        ),
         (
             "global-eval",
-            "function f() { $n = 'a'; global $$n; eval(''); } f();",
+            "function f() { $n = 'a'; global $$n; eval('$a = 2;'); } f(); echo $a, $b;",
+            "22",
         ),
-        ("eval", "eval('$a = 2;');"),
-        ("eval-function", "function f() { eval('$x = 2;'); } f();"),
-        ("path", "$p = 'none.php'; include $p;"),
+        ("eval", "eval('$a = 2;'); echo $a, $b;", "22"),
+        (
+            "eval-function",
+            "function f() { $x = 1; $y = &$x; eval('$y = 2; $z = &$x;'); $z++; echo $x, $y; } f();",
+            "33",
+        ),
+        ("path", "$p = 'part.php'; include $p; echo $a, $b;", "33"),
+        (
+            "eval-unset",
+            "eval('unset($b);'); $a = 5; echo $a, isset($b) ? 1 : 0;",
+            "50",
+        ),
+        (
+            "eval-walk",
+            "$l = [1, 2]; eval('foreach ($l as &$v) { $v *= 2; }'); $v = 9; echo $l[0], $l[1];",
+            "29",
+        ),
     ] {
-        let script_text = format!("<?php echo 'ran';\n$a = 1; $b = &$a; {script_line}\n");
+        let script_text = format!("<?php $a = 1; $b = &$a; {script_line}\n");
+        let run_answer = run_both_modes(
+            test_name,
+            &[
+                ("main.php", &script_text),
+                ("part.php", "<?php $b++; $c = &$a; $c++;"),
+            ],
+        );
+        assert_eq!(
+            run_answer.output_text, output_text,
+            "{test_name}: {run_answer:?}"
+        );
+        assert_eq!(run_answer.exit_code, Some(0), "{test_name}");
+    }
+}
+
+/// A function with `&` is not there yet beside such code, nor in it.
+#[test]
+fn refuse_beside_arriving_code() {
+    let refusal_text = "nphp: not supported: a function with \"&\" beside eval, or a file whose name is worked out in ";
+    for (test_name, script_line, output_text, place_text) in [
+        (
+            "beside-eval",
+            "function f(&$a) { $a = 1; } eval('$b = 1;');",
+            "",
+            "main.php on line 1\n",
+        ),
+        (
+            "in-eval",
+            "eval('function f(&$a) { $a = 1; }');",
+            "ran",
+            "main.php(1) : eval()'d code on line 1\n",
+        ),
+    ] {
+        let script_text = format!("<?php echo 'ran'; {script_line}\n");
         let run_answer = run_both_modes(test_name, &[("main.php", &script_text)]);
         assert_eq!(run_answer.exit_code, Some(FAILURE_EXIT_CODE), "{test_name}");
-        assert_eq!(run_answer.output_text, "", "{test_name}");
-        let is_named = ["a reference", "\"&\", global or static beside"]
-            .iter()
-            .any(|refusal_text| {
-                run_answer
-                    .error_text
-                    .starts_with(&format!("nphp: not supported: {refusal_text}"))
-            });
-        assert!(
-            is_named && run_answer.error_text.ends_with(" in main.php on line 2\n"),
-            "{test_name}: {run_answer:?}"
+        assert_eq!(run_answer.output_text, output_text, "{test_name}");
+        assert_eq!(
+            run_answer.error_text,
+            format!("{refusal_text}{place_text}"),
+            "{test_name}"
         );
     }
 }

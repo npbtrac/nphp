@@ -505,24 +505,34 @@ echo eval('RETURN $v+$v;');",
     );
 }
 
-/// The closures that code from `eval` leaves in values of its own (epic 19)
-/// are given back when it ends, as strings and arrays are.
+/// The references and the closures that code from `eval` leaves in values of
+/// its own (epic 19) are given back when it ends, as strings and arrays are.
 #[test]
-fn hold_no_closures_for_eval() {
-    check_answer(
-        "left-closures",
-        "<?php
-function run_code($turn_count) {
-    for ($i = 0; $i < $turn_count; $i++) {
-        eval('(fn($x) => $x + $i)(1); $f = fn() => 1; $f();');
-    }
-}
+fn hold_no_references_for_eval() {
+    for (check_name, code_text) in [
+        ("left-references", "static $s = [1]; $s[] = 2;"),
+        (
+            "left-closures",
+            "(fn($x) => $x + $i)(1); $f = fn() => 1; $f();",
+        ),
+    ] {
+        check_answer(
+            check_name,
+            &format!(
+                "<?php
+function run_code($turn_count) {{
+    for ($i = 0; $i < $turn_count; $i++) {{
+        eval('{code_text}');
+    }}
+}}
 run_code(1000);
 $first_memory = memory_get_usage();
 run_code(20000);
-echo memory_get_usage() - $first_memory < 65536;",
-        (0, "1", ""),
-    );
+echo memory_get_usage() - $first_memory < 65536;"
+            ),
+            (0, "1", ""),
+        );
+    }
 }
 
 /// Code of 60 MiB, as the ticket asks. Each mode gives the result, or

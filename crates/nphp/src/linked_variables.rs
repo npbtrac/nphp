@@ -21,11 +21,11 @@ use crate::program_walk::{
     TreePart, visit_expression_parts, visit_statement_parts, visit_target_parts,
 };
 use crate::script_program::{
-    AssignTarget, CombineOperator, FunctionBody, LinkedPlace, ScriptConstant, ScriptExpression,
-    ScriptProgram, ScriptStatement, StaticStart,
+    AssignTarget, CombineOperator, FunctionBody, LinkedPlace, ScriptExpression, ScriptProgram,
+    ScriptStatement, StaticStart,
 };
+use crate::script_reader::is_written_value;
 use crate::shared_variables::{SharedSlotMap, change_variable_uses, list_shared_variables};
-use crate::value_rules::ArithmeticOperator;
 
 /// How a scope uses its variables, in the order the code is written.
 struct UseCounter<'counted> {
@@ -232,11 +232,13 @@ pub fn link_variables(script_program: &mut ScriptProgram) {
         global_slot_items,
         linked_global_slots,
         static_start_items,
+        uses_eval,
         ..
     } = script_program;
+    // Code that arrives may take any of the script's variables away.
     let is_unset_outside = |linked_place: LinkedPlace| match linked_place {
         LinkedPlace::GlobalVariable(global_index) => {
-            unset_scope.is_reached_outside(global_slot_items[global_index] as usize)
+            *uses_eval || unset_scope.is_reached_outside(global_slot_items[global_index] as usize)
         }
         LinkedPlace::StaticVariable(_) => false,
     };
@@ -545,42 +547,5 @@ impl LinkSettler<'_> {
                     && linked_variable.initial_value.is_none()
                     && matches!(linked_variable.linked_place, LinkedPlace::StaticVariable(_)))
         });
-    }
-}
-
-/// Whether the value is written in the script, and working it out does
-/// nothing else: it is the same whenever that happens.
-pub fn is_written_value(script_expression: &ScriptExpression) -> bool {
-    match script_expression {
-        ScriptExpression::ConstantValue(_) => true,
-        // `-1`.
-        ScriptExpression::ArithmeticValue {
-            arithmetic_operator: ArithmeticOperator::MultiplyOperator,
-            left_value,
-            right_value,
-            ..
-        } => [left_value, right_value].iter().all(|side_value| {
-            matches!(
-                ***side_value,
-                ScriptExpression::ConstantValue(
-                    ScriptConstant::IntegerNumber(_) | ScriptConstant::FloatNumber(_)
-                )
-            )
-        }),
-        ScriptExpression::ArrayLiteral { element_items, .. } => {
-            element_items.iter().all(|array_element| {
-                !array_element.is_spread
-                    && array_element.key_value.as_ref().is_none_or(|key_value| {
-                        matches!(
-                            key_value,
-                            ScriptExpression::ConstantValue(
-                                ScriptConstant::IntegerNumber(_) | ScriptConstant::TextBytes(_)
-                            )
-                        )
-                    })
-                    && is_written_value(&array_element.element_value)
-            })
-        }
-        _ => false,
     }
 }

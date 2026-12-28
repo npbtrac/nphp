@@ -407,9 +407,9 @@ fn refuse_what_is_not_on_the_list() {
             "a reference (\"&\") to an element of what a call gives",
         ),
         (
-            "named-reference",
-            "<?php $a = 'b'; $c = &$$a; eval('$b = 1;');",
-            "\"&\", global or static beside eval, or a file whose name is worked out",
+            "eval-reference",
+            "<?php function f(&$a) {} eval('$b = 1;');",
+            "a function with \"&\" beside eval, or a file whose name is worked out",
         ),
         ("new", "<?php $a = new Foo();", "the keyword \"new\""),
         ("class", "<?php class A {}", "the keyword \"class\""),

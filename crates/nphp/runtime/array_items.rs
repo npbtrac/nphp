@@ -243,6 +243,18 @@ impl ItemValue {
         (read_tag(&self.0) == INTEGER_TAG).then_some(self.0.cell_payload as i64)
     }
 
+    /// Puts another whole number over one; `false`, with nothing done, for
+    /// any other value.
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub fn replace_integer(&mut self, new_number: i64) -> bool {
+        let is_integer = read_tag(&self.0) == INTEGER_TAG;
+        if is_integer {
+            self.0.cell_payload = new_number as u64;
+        }
+        is_integer
+    }
+
     pub fn view_array(&self) -> Option<ArrayView<'_>> {
         match self.view_value() {
             ValueView::ArrayItems(array_view) => Some(array_view),

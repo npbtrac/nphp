@@ -269,11 +269,18 @@ const _: () = assert!(HASH_SEED_FIELD + 16 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE
 pub const STRICT_SCOPE_USE: u64 = 0x100;
 /// The script's own scope (epic 18, story 6): the address of its first
 /// variable and of its table of names, 0 in a program that finds none of
-/// its variables by name; then whether a function of the program can reach
-/// them through `$GLOBALS`, or run code that arrives, which can (not 0).
+/// its variables by name; then what the runtime's piece for `eval` has to
+/// know of the program ([`REACHES_GLOBALS_USE`] and the two after it).
 pub const GLOBAL_BASE_FIELD: u32 = CALL_RULE_FIELD + 8;
 pub const GLOBAL_TABLE_FIELD: u32 = CALL_RULE_FIELD + 16;
 pub const GLOBAL_USE_FIELD: u32 = CALL_RULE_FIELD + 24;
+/// A function of the program can reach the script's variables through
+/// `$GLOBALS`, or run code that arrives, which can.
+pub const REACHES_GLOBALS_USE: u64 = 1;
+/// One may give one of those a reference (`ScriptProgram::links_globals`).
+pub const LINKS_GLOBALS_USE: u64 = 2;
+/// The program makes references at all.
+pub const MAKES_REFERENCES_USE: u64 = 4;
 pub const GLOBAL_BASE_ADDRESS: u64 = DATA_ADDRESS + GLOBAL_BASE_FIELD as u64;
 pub const GLOBAL_TABLE_ADDRESS: u64 = DATA_ADDRESS + GLOBAL_TABLE_FIELD as u64;
 pub const GLOBAL_USE_ADDRESS: u64 = DATA_ADDRESS + GLOBAL_USE_FIELD as u64;
@@ -482,6 +489,9 @@ pub const GIVEN_COUNT_SLOT: u32 = u32::MAX - 1;
 pub const STRICT_PLACE_FLAG: u32 = 1 << 31;
 pub const INTERNAL_PLACE_FLAG: u32 = 1 << 30;
 pub const PLACE_LENGTH_MASK: u32 = INTERNAL_PLACE_FLAG - 1;
+
+/// Where a place's record has the address of its file's path.
+pub const PLACE_PATH_OFFSET: usize = 16;
 
 /// The use count of a string that is never freed: one written in the
 /// script, kept in the program's constant data.

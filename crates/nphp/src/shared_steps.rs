@@ -5,6 +5,7 @@
 #[cfg(not(nphp_runtime))]
 use super::quick_shared::turn_plain_walk;
 use super::{ScriptInterpreter, *};
+use crate::script_bytecode::find_added_slot;
 
 impl ScriptInterpreter<'_> {
     /// One of these steps, as [`Self::run_general_step`] runs the others.
@@ -24,7 +25,7 @@ impl ScriptInterpreter<'_> {
             } => self.read_shared(
                 target_slot,
                 (variable_slot, frame_index),
-                (is_quiet, is_taken),
+                (is_quiet, is_taken.then_some(*instruction_index)),
             ),
             CodeInstruction::WriteShared {
                 variable_slot,
@@ -43,7 +44,6 @@ impl ScriptInterpreter<'_> {
                 self.slot_cells[target_slot as usize] = shared_value;
                 Ok(())
             }
-            #[cfg(not(nphp_runtime))]
             CodeInstruction::LinkByName {
                 linked_slot,
                 name_operand,
@@ -150,27 +150,34 @@ impl ScriptInterpreter<'_> {
     }
 
     /// `$name` of a variable used with `&`: the value of its reference,
-    /// when it has one.
+    /// when it has one. An array is taken from it when `taken_for`, the
+    /// index of the step that changes it, is there and can't refuse it.
     #[inline(never)]
     pub(super) fn read_shared(
         &mut self,
         target_slot: u32,
         (variable_slot, frame_index): (u32, u32),
-        (is_quiet, is_taken): (bool, bool),
+        (is_quiet, taken_for): (bool, Option<usize>),
     ) -> Result<(), InstructionFailure> {
+        // `$list += 5` stops the script, and what runs at its end still
+        // finds the list.
+        let is_taken = taken_for.is_some_and(|change_index| {
+            let code_block = &self.bytecode_program.block_items[self.running_block];
+            match code_block.instruction_items.get(change_index) {
+                Some(&change_step) => find_added_slot(change_step).is_none_or(|added_slot| {
+                    added_slot != NO_RESULT_SLOT
+                        && matches!(
+                            self.slot_cells[added_slot as usize],
+                            ScriptValue::ArrayItems(_)
+                        )
+                }),
+                None => false,
+            }
+        });
         let variable_cell = &mut self.slot_cells[variable_slot as usize];
         let found_value = match variable_cell {
-            ScriptValue::SharedValue(shared_value) => {
-                let held_value = shared_value.find_value();
-                if is_taken && held_value.view_array().is_some() {
-                    let empty_array = ItemValue::create_array(ArrayValue::create_empty());
-                    take_item(shared_value.swap_value(empty_array))
-                } else {
-                    read_item(held_value)
-                }
-                .ok_or_else(create_text_failure)?
-            }
-            _ => match copy_or_take(variable_cell, is_taken) {
+            ScriptValue::SharedValue(shared_value) => copy_or_take_shared(shared_value, is_taken)?,
+            _ => match copy_or_take(variable_cell, is_taken)? {
                 Some(found_value) => found_value,
                 None => {
                     if !is_quiet {
@@ -435,6 +442,21 @@ pub(super) fn turn_shared_loop(
     unsafe { crate::walk_records::turn_quickly(record_number as u64, walked_item, value_item) }
 }
 
+/// `copy_or_take` of a reference's value.
+pub(super) fn copy_or_take_shared(
+    shared_value: &ReferenceValue,
+    is_taken: bool,
+) -> Result<ScriptValue, InstructionFailure> {
+    let held_value = shared_value.find_value();
+    if is_taken && held_value.view_array().is_some() {
+        let empty_array = ItemValue::create_array(ArrayValue::create_empty());
+        take_item(shared_value.swap_value(empty_array))
+    } else {
+        read_item(held_value)
+    }
+    .ok_or_else(create_text_failure)
+}
+
 /// The reference of a variable, which is made when it has none: `null`
 /// is in that of one with no value.
 pub(super) fn share_cell(source_cell: &mut ScriptValue) -> Result<ScriptValue, InstructionFailure> {
@@ -482,5 +504,42 @@ fn view_walked(walked_cell: &ScriptValue) -> ValueView<'_> {
     match walked_cell {
         ScriptValue::SharedValue(shared_value) => shared_value.view_value(),
         walked_value => view_argument(walked_value),
+    }
+}
+
+/// The whole number of a variable that may have a reference, in it or its
+/// own (`quick_shared.rs` has interpreter mode's).
+#[cfg(nphp_runtime)]
+#[inline(always)]
+pub(super) fn read_shared_number(slot_cells: &[ScriptValue], shared_slot: u32) -> Option<i64> {
+    match slot_cells.get(shared_slot as usize)? {
+        ScriptValue::SharedValue(shared_value) => shared_value.find_value().view_integer(),
+        ScriptValue::IntegerNumber(own_number) => Some(*own_number),
+        _ => None,
+    }
+}
+
+/// Puts a slot's whole number over the one such a variable has; `false`,
+/// with nothing done, for any other values.
+#[cfg(nphp_runtime)]
+#[inline(always)]
+pub(super) fn write_shared_number(
+    slot_cells: &mut [ScriptValue],
+    shared_slot: u32,
+    source_slot: u32,
+) -> bool {
+    let Some(&ScriptValue::IntegerNumber(new_number)) = slot_cells.get(source_slot as usize) else {
+        return false;
+    };
+    match slot_cells.get_mut(shared_slot as usize) {
+        Some(ScriptValue::SharedValue(shared_value)) => {
+            // Safety: nothing else looks at the reference's value meanwhile.
+            unsafe { &mut *shared_value.find_value_mut() }.replace_integer(new_number)
+        }
+        Some(ScriptValue::IntegerNumber(own_number)) => {
+            *own_number = new_number;
+            true
+        }
+        _ => false,
     }
 }

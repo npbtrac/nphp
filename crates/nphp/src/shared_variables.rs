@@ -205,9 +205,10 @@ impl SharedSlotMap {
         Some(&mut self.scope_items[scope_index].1)
     }
 
-    /// Any of the scope's variables may be one.
-    #[cfg(not(nphp_runtime))]
-    fn share_every(&mut self, scope_key: Option<u32>, name_count: usize) {
+    /// Any of the scope's variables may be one. Code that arrives while the
+    /// script runs (`is_arriving_code`) looks for one in each use; a loop
+    /// of the script's is there twice (`plain_loops.rs`).
+    fn share_every(&mut self, scope_key: Option<u32>, name_count: usize, is_arriving_code: bool) {
         let scope_index = match self.find_place(scope_key) {
             Ok(scope_index) => scope_index,
             Err(scope_index) => {
@@ -219,10 +220,13 @@ impl SharedSlotMap {
         let shared_scope = &mut self.scope_items[scope_index].1;
         let mut every_slot = VariableSet::default();
         every_slot.insert_items(0..name_count);
-        shared_scope.sure_slots = Some(core::mem::replace(
-            &mut shared_scope.shared_slots,
-            every_slot,
-        ));
+        let named_slots = core::mem::replace(&mut shared_scope.shared_slots, every_slot);
+        #[cfg(not(nphp_runtime))]
+        if !is_arriving_code {
+            shared_scope.sure_slots = Some(named_slots);
+        }
+        #[cfg(nphp_runtime)]
+        let _ = (named_slots, is_arriving_code);
     }
 
     /// Each scope with its function.
@@ -436,6 +440,7 @@ pub fn list_shared_variables(script_program: &mut ScriptProgram) -> SharedSlotMa
         linked_global_slots,
         sharing_scopes,
         variable_names,
+        is_arriving_code,
         ..
     } = script_program;
     let mut shared_slot_map = SharedSlotMap::create_empty();
@@ -511,7 +516,6 @@ pub fn list_shared_variables(script_program: &mut ScriptProgram) -> SharedSlotMa
                 }));
         }
     }
-    #[cfg(not(nphp_runtime))]
     for &scope_key in &*sharing_scopes {
         let scope_names = match scope_key {
             None => Some(&*variable_names),
@@ -521,7 +525,7 @@ pub fn list_shared_variables(script_program: &mut ScriptProgram) -> SharedSlotMa
                 .map(|function_body| &function_body.variable_names),
         };
         if let Some(scope_names) = scope_names {
-            shared_slot_map.share_every(scope_key, scope_names.count_names());
+            shared_slot_map.share_every(scope_key, scope_names.count_names(), *is_arriving_code);
         }
     }
     shared_slot_map

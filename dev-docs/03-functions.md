@@ -254,13 +254,12 @@ copy.
 
 Refused, with a message that names it:
 
-- `&` in a script with `eval`, or with an `include` whose name is worked
-  out, and in the code of those, but for a function that code declares:
-  it may use `&` with its own variables, their elements and names, in
-  `foreach` and closures too, not for its parameters or what it gives. In
-  interpreter mode, which looks at a
-  file again when its `include` runs, a script with `&`, `global` or
-  `static` stops when a file changed since it was read;
+- a function with `&` parameters, or that gives a reference, in a script
+  with `eval` or with an `include` whose name is worked out, and in the
+  code of those;
+- in interpreter mode, which looks at a file again when its `include`
+  runs, a file that changed since it was read, in a script with `&`,
+  `global` or `static`;
 - `EXTR_REFS`;
 - an element of what a call gives (`f(g()[0])`) for a parameter by
   reference; `[&$name] = f()`;
@@ -311,9 +310,48 @@ What is left to differ from PHP:
 
 - `$$name = $value` with `$name = 'value'` and no `$value` gives the
   warning `Undefined variable $value` once more than PHP;
+- `$$name = $value` where `$value` can be a reference, and neither has a
+  value: the two warnings come in the other order;
 - an operand PHP reads again after a warning: in `$a . $missing . $a`,
   a handler that changes `$a`, itself a reference, changes the first
   `$a` too in PHP, not in nphp.
+- in a scope where any variable may be a reference (below, and where a
+  linked name is worked out), some warnings of variables with no value come
+  in another order or place: `$list[$missing][] = $other` warns of both
+  before it looks at `$list`, `[$missing => 1]` gives the deprecation of a
+  `null` key too, and a side of an operation over several lines warns on its
+  own line, not on the operation's. `$list .= ${"list"}` of an array warns
+  once there, where PHP warns for each side.
+
+#### Beside `eval` and files whose names are worked out
+
+The code of `eval`, and of a file whose name is worked out, may use `&`,
+`global` and `static`, and so may the script around it. It runs in the
+scope that runs it, so it can give any variable there a reference, and
+functions it declares or calls can do that to the script's own:
+
+- **The scope that runs such code** treats all its variables as ones that
+  may be references, as the scope of an unknown name does (above). Its
+  loops have the same two forms: one looks for a reference only once, after
+  each `eval`, and works out the text of the next one before that runs, with
+  plain variables (`plain_loops.rs`). It looks only when there are more
+  links than before (`count_links`): a new reference, one more use of one,
+  or an `eval` that leaves one in a variable of the scope. The other
+  functions of the script stay as they are.
+- **A function or a handler of errors that comes with such code** may link
+  the script's own variables too, so the script's loops look after each
+  call of a function that isn't the script's (`eval_linked_again.php`).
+- **The code itself** is read with a look for a reference at each
+  variable only when one of the scope's is one at that moment, or a
+  function may link the script's own (`run_eval_in`). Otherwise it has
+  the short way it had before, and a program that never uses `&` runs its
+  `eval` as fast as it did. Kept code remembers which of the two it is.
+- **`global $name` in the script's functions** reads the variable where it
+  is each time, as `eval` may give the name another reference meanwhile.
+- **`static`** in the code itself starts anew each time the code runs, as
+  in PHP, and stays while a function that code calls runs, though the
+  script has its variables back meanwhile (`eval_static_values.php`); in a function it declares, the value lives as long as the
+  function.
 
 ### `global` and `static` variables
 
@@ -357,10 +395,9 @@ before.
 script's own of the same name, which are made when they aren't there
 ([names](#variables-found-by-their-names)).
 
-Refused, with a message that names it: `static
-$GLOBALS`; and both in the code of `eval` and of a file whose name is
-worked out. `global` is refused anywhere in a script that has one of
-those, `static` only in the function that runs them.
+Both work beside `eval` and in its code
+([how](#beside-eval-and-files-whose-names-are-worked-out)). Refused, with
+a message that names it: `static $GLOBALS`.
 
 ### Closures, arrow functions and functions as values
 

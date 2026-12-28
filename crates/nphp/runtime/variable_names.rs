@@ -1657,12 +1657,19 @@ unsafe fn create_store(entry_capacity: u64) -> *mut NameStore {
         return core::ptr::null_mut();
     }
     // Safety: the block has room for the header and `entry_capacity`
-    // entries, all zeroed (free) here.
+    // entries, each made free here: nothing reads the rest of a free one
+    // (a table is made for each call that makes variables by name).
     unsafe {
         let name_store = text_heap::find_text_bytes(store_block) as *mut NameStore;
-        core::ptr::write_bytes(name_store as *mut u8, 0, store_size as usize);
-        (*name_store).entry_capacity = entry_capacity;
-        (*name_store).store_block = store_block as u64;
+        *name_store = NameStore {
+            entry_capacity,
+            used_count: 0,
+            store_block: store_block as u64,
+            header_padding: 0,
+        };
+        for entry_index in 0..entry_capacity {
+            (*find_entry(name_store, entry_index)).name_block = 0;
+        }
         name_store
     }
 }

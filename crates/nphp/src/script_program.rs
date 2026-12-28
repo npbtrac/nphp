@@ -554,6 +554,10 @@ pub struct ScriptProgram {
     /// given to a variable whose name is worked out there: by function,
     /// `None` for the script's own (`shared_names.rs`).
     pub sharing_scopes: Vec<Option<u32>>,
+    /// Whether a function may give one of the script's own variables a
+    /// reference (`global`, `&$GLOBALS['name']`), or run code that arrives,
+    /// which may.
+    pub links_globals: bool,
     /// Whether functions find the script's own variables by worked-out
     /// names only in `global $$name`, and all those names are known.
     pub links_known_names: bool,
@@ -571,6 +575,73 @@ pub struct ScriptProgram {
     /// Whether it is code that arrives while the script runs: its own
     /// scope is that of whatever runs it.
     pub is_arriving_code: bool,
+}
+
+impl ScriptProgram {
+    /// Whether code that arrives while the script runs is the same as
+    /// `other_program`. Never for one that declares a function: a second
+    /// declaration of it stops the script, so no two texts share it.
+    pub(crate) fn is_same_plain_code(&self, other_program: &ScriptProgram) -> bool {
+        let ScriptProgram {
+            file_items,
+            variable_names,
+            function_items,
+            finds_variables_by_name,
+            unset_scope,
+            uses_eval,
+            gives_new_elements,
+            shared_slot_items,
+            global_slot_items,
+            keeps_files,
+            makes_closures,
+            links_variables,
+            linked_global_slots,
+            shares_names,
+            sharing_scopes,
+            links_globals,
+            links_known_names,
+            static_count,
+            static_start_items,
+            uses_globals,
+            changes_named_items,
+            is_arriving_code,
+        } = self;
+        *file_items == other_program.file_items
+            && *variable_names == other_program.variable_names
+            && *finds_variables_by_name == other_program.finds_variables_by_name
+            && *unset_scope == other_program.unset_scope
+            && *uses_eval == other_program.uses_eval
+            && *gives_new_elements == other_program.gives_new_elements
+            && *shared_slot_items == other_program.shared_slot_items
+            && *global_slot_items == other_program.global_slot_items
+            && *keeps_files == other_program.keeps_files
+            && *makes_closures == other_program.makes_closures
+            && *links_variables == other_program.links_variables
+            && *linked_global_slots == other_program.linked_global_slots
+            && *shares_names == other_program.shares_names
+            && *sharing_scopes == other_program.sharing_scopes
+            && *links_globals == other_program.links_globals
+            && *links_known_names == other_program.links_known_names
+            && *static_count == other_program.static_count
+            && *static_start_items == other_program.static_start_items
+            && *uses_globals == other_program.uses_globals
+            && *changes_named_items == other_program.changes_named_items
+            && *is_arriving_code == other_program.is_arriving_code
+            && function_items.len() == other_program.function_items.len()
+            && function_items
+                .iter()
+                .zip(&other_program.function_items)
+                .all(|(left_function, right_function)| {
+                    left_function.function_body.is_none()
+                        && right_function.function_body.is_none()
+                        && left_function.function_name == right_function.function_name
+                        && left_function.first_name == right_function.first_name
+                        && left_function.is_called == right_function.is_called
+                        && left_function.is_spread_called == right_function.is_spread_called
+                        && left_function.call_index == right_function.call_index
+                        && left_function.is_contested == right_function.is_contested
+                })
+    }
 }
 
 /// A function a call or a declaration names.
@@ -761,7 +832,7 @@ impl FunctionBody {
         self.variable_names
             .list_own_names()
             .take(self.parameter_items.len())
-            .map(|(_, parameter_name)| parameter_name)
+            .map(|(_, parameter_name)| &**parameter_name)
     }
 }
 
@@ -981,48 +1052,38 @@ impl IncludeKind {
     }
 }
 
-/// A few different values in order: in a program that carries the piece for
-/// `eval`, a tenth of the code of the library's set.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SmallSet<Item>(Vec<Item>);
-
-impl<Item: Ord> SmallSet<Item> {
-    pub const fn new() -> SmallSet<Item> {
-        SmallSet(Vec::new())
-    }
-
-    pub fn contains<Looked: Ord + ?Sized>(&self, looked_item: &Looked) -> bool
-    where
-        Item: core::borrow::Borrow<Looked>,
-    {
-        self.0
-            .binary_search_by(|held_item| held_item.borrow().cmp(looked_item))
-            .is_ok()
-    }
-
-    /// `false` when it is there already.
-    pub fn insert(&mut self, new_item: Item) -> bool {
-        match self.0.binary_search(&new_item) {
-            Ok(_) => false,
-            Err(item_place) => {
-                self.0.insert(item_place, new_item);
-                true
-            }
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub fn iter(&self) -> core::slice::Iter<'_, Item> {
-        self.0.iter()
-    }
+/// Some of a scope's variables, by slot: a bit for each, 64 to a word, up
+/// to the last one here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SlotSet {
+    word_items: Vec<u64>,
 }
 
-impl<Item: Ord> Default for SmallSet<Item> {
-    fn default() -> SmallSet<Item> {
-        SmallSet::new()
+impl SlotSet {
+    /// Adds a slot; `false` when it was here.
+    pub fn add_slot(&mut self, variable_slot: usize) -> bool {
+        let word_index = variable_slot / 64;
+        let slot_bit = 1 << (variable_slot % 64);
+        if word_index >= self.word_items.len() {
+            self.word_items.resize(word_index + 1, 0);
+        }
+        let is_new = self.word_items[word_index] & slot_bit == 0;
+        self.word_items[word_index] |= slot_bit;
+        is_new
+    }
+
+    pub fn has_slot(&self, variable_slot: usize) -> bool {
+        self.word_items
+            .get(variable_slot / 64)
+            .is_some_and(|slot_word| slot_word >> (variable_slot % 64) & 1 != 0)
+    }
+
+    /// Takes the slots here out of `slot_words`, which has a bit for each
+    /// slot too.
+    pub fn clear_slots(&self, slot_words: &mut [u64]) {
+        for (left_word, slot_word) in slot_words.iter_mut().zip(&self.word_items) {
+            *left_word &= !slot_word;
+        }
     }
 }
 
@@ -1034,13 +1095,13 @@ pub struct UnsetScope {
     /// code that arrives while the script runs.
     pub reaches_any_variable: bool,
     /// The slots of those `unset` names, in order.
-    pub slot_items: SmallSet<usize>,
+    pub slot_items: SlotSet,
     /// Whether the scope has labels, which `goto` reaches from places
     /// where fewer variables have a value.
     pub has_labels: bool,
     /// The variables of the script's own scope `unset($GLOBALS['name'])`
     /// names, in any scope: no place in the code surely has them set.
-    pub outside_slots: SmallSet<usize>,
+    pub outside_slots: SlotSet,
     /// Whether `unset($GLOBALS[<value>])` can name any of them.
     pub reaches_outside: bool,
     /// Whether the scope changes an array or a string where it is: writes
@@ -1053,7 +1114,7 @@ pub struct UnsetScope {
 impl UnsetScope {
     /// Whether the code of a function can take the variable's value away.
     pub fn is_reached_outside(&self, variable_slot: usize) -> bool {
-        self.reaches_outside || self.outside_slots.contains(&variable_slot)
+        self.reaches_outside || self.outside_slots.has_slot(variable_slot)
     }
 
     /// Whether what calls hold must go when they end: also when code that
@@ -1064,7 +1125,7 @@ impl UnsetScope {
 
     /// Whether any variable can lose its value.
     pub fn may_unset_any(&self) -> bool {
-        self.reaches_any_variable || !self.slot_items.is_empty()
+        self.reaches_any_variable || !self.slot_items.word_items.is_empty()
     }
 
     /// Whether a variable that had a value may have none for sure further
@@ -1075,7 +1136,7 @@ impl UnsetScope {
 
     /// Whether the variable in `variable_slot` can lose its value.
     pub fn may_unset(&self, variable_slot: usize) -> bool {
-        self.reaches_any_variable || self.slot_items.contains(&variable_slot)
+        self.reaches_any_variable || self.slot_items.has_slot(variable_slot)
     }
 }
 

@@ -773,21 +773,16 @@ fn refuse_like_interpreter_mode() {
         "nphp: not supported: the keyword \"new\" in main.php on line 3\n"
     );
     assert!(!test_folder.join("main").exists());
-    // References to what a call gives and to variables found by their
-    // names, objects, classes, constants and the forms the list leaves
-    // out.
+    // References to what a call gives, functions with "&" beside `eval`,
+    // objects, classes, constants and the forms the list leaves out.
     for (script_text, refusal_text) in [
         (
             "<?php function f() { return [1]; } [&$a, $b] = f();",
             "a reference (\"&\") to an element of what a call gives",
         ),
         (
-            "<?php $a = 'b'; $c = &$$a; eval('$b = 1;');",
-            "\"&\", global or static beside eval, or a file whose name is worked out",
-        ),
-        (
-            "<?php $a = &$b; eval('$a = 1;');",
-            "\"&\", global or static beside eval, or a file whose name is worked out",
+            "<?php function f(&$a) {} eval('$b = 1;');",
+            "a function with \"&\" beside eval, or a file whose name is worked out",
         ),
         ("<?php $a = new Foo();", "the keyword \"new\""),
         ("<?php class A {}", "the keyword \"class\""),
