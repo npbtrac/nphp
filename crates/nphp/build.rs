@@ -178,8 +178,13 @@ fn build_runtime_piece(
     // Blocks in the order with the fewest jumps taken: programs are smaller
     // and a little faster with it.
     library_command.args(["-C", "llvm-args=-enable-ext-tsp-block-placement"]);
-    if piece_name == "names_runtime" {
-        library_command.arg("-Cllvm-args=-inline-threshold=50");
+    let copied_size = match piece_name {
+        "eval_runtime" => Some(100),
+        "names_runtime" => Some(50),
+        _ => None,
+    };
+    if let Some(copied_size) = copied_size {
+        library_command.arg(format!("-Cllvm-args=-inline-threshold={copied_size}"));
     }
     if matches!(piece_name, "eval_runtime" | "names_runtime") {
         library_command.args(SMALL_PIECE_FLAGS);
@@ -271,7 +276,8 @@ fn watch_source_files(source_list_path: &Path, output_folder: &Path) {
 
 /// The modules and functions of the piece for `eval` that read and compile
 /// code, as the names in the compiled code have them.
-const READING_NAMES: [&str; 14] = [
+const READING_NAMES: [&str; 24] = [
+    "eval_runtime12source_words",
     "eval_runtime12source_lexer",
     "eval_runtime12direct_lexer",
     "eval_runtime13script_reader",
@@ -282,10 +288,21 @@ const READING_NAMES: [&str; 14] = [
     // Of the interpreter, what makes the steps of the code before it runs.
     "16create_run_block",
     "16prepare_bytecode",
-    "11choose_loop",
+    "11add_program",
     "16find_number_step",
     "17add_light_program",
     "9PartialEq2eq",
+    // What an `eval` or an include does before that.
+    "9keep_code",
+    "13read_new_code",
+    "18find_included_code",
+    "8add_name",
+    "15free_spare_room",
+    "17list_step_numbers",
+    "15eval_code_store",
+    "20share_call_arguments",
+    // The steps no loop has a quicker way for.
+    "16run_general_step",
     // And what it left in variables, once it ran.
     "17split_left_values",
 ];
@@ -299,6 +316,8 @@ const READING_NAMES: [&str; 14] = [
 /// functions are copied into their callers, and those marked `#[inline]`:
 /// PHP's messages and settings take about 4% longer with it
 /// (`script-epic-16.php`), and a program with `eval` is 60 KiB smaller.
+/// The piece for `eval` copies somewhat larger ones too: 45 KiB less than
+/// with the compiler's own limit, and an `eval` takes 3% longer.
 const SMALL_PIECE_FLAGS: [&str; 4] = [
     "-Cllvm-args=-enable-machine-outliner=always",
     "-Cllvm-args=-machine-outliner-reruns=2",
