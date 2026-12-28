@@ -914,6 +914,35 @@ fn keep_eval_program() {
     );
 }
 
+/// The code of the program of `script-epic-12-include.php`, whose 50 files
+/// with written names are compiled into it: in CI all of it is the
+/// program's memory ([`keep_eval_program`]), which is 10% of PHP's at most,
+/// about 2,478 KiB with some 690 KiB that isn't code.
+#[test]
+fn keep_include_program() {
+    let test_folder = create_test_folder("include-size");
+    let program_path = test_folder.join("include_files");
+    let compile_output = run_nphp_in(
+        &find_comparison_folder(""),
+        &[
+            "compile",
+            "-n",
+            "script-epic-12-include.php",
+            "-o",
+            program_path.to_str().expect("utf-8"),
+        ],
+    );
+    assert_eq!(compile_output.status.code(), Some(0));
+    let program_bytes = std::fs::read(&program_path).expect("the program");
+    let _ = std::fs::remove_dir_all(&test_folder);
+    let (run_size, read_size) = read_map_sizes(&program_bytes);
+    println!("{run_size} bytes mapped to run, {read_size} only to read");
+    assert!(
+        run_size < 1_792 * 1024,
+        "the program maps {run_size} bytes to run"
+    );
+}
+
 /// A compiled loop of random numbers stays a small program that sets aside little
 /// memory (epic 12, story 6: at most 25% of PHP's, about 4.2 MB): its
 /// file and the memory its ELF headers ask for are checked here, so a

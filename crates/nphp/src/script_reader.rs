@@ -51,7 +51,7 @@ use crate::script_program::{
     ScriptProgram, ScriptStatement, SharedCall, SharedUse, SlotSet, SwitchCase, TemplatePart,
     UnsetScope, has_shared_pattern,
 };
-use crate::shared_variables::{settle_global_names, share_arguments};
+use crate::shared_variables::{may_share_values, settle_global_names, share_arguments};
 use crate::source_files::{FileCheck, OpenedFile, read_file_second};
 use crate::source_lexer::{
     SourceNotice, SourceToken, SourceTokens, TemplateKey, TokenKind, read_source_tokens,
@@ -452,6 +452,10 @@ struct ProgramReader {
     /// script runs.
     sharing_scopes: Vec<Option<u32>>,
     static_count: usize,
+    /// Whether it calls a function whose array may be left out
+    /// (`looked_results.rs`).
+    #[cfg(not(nphp_runtime))]
+    may_leave_results: bool,
     /// Whether an element of a variable found by name is written, in the
     /// array that is in the variable.
     changes_named_items: bool,
@@ -497,6 +501,8 @@ impl ProgramReader {
         if !keeps_files {
             self.mark_checked_files();
         }
+        #[cfg(not(nphp_runtime))]
+        let may_leave_results = self.may_leave_results && !self.is_eval_code;
         let uses_eval = self.uses_eval || self.is_eval_code;
         for script_function in &mut self.function_items {
             script_function.is_contested = !script_function.is_unnamed
@@ -582,10 +588,22 @@ impl ProgramReader {
                     .collect()
             }),
         };
+        // What a value that is called can be depends on it.
+        script_program.shares_names |= script_program
+            .function_items
+            .iter()
+            .filter_map(|script_function| script_function.function_body.as_ref())
+            .any(|function_body| function_body.has_references());
         #[cfg(not(nphp_runtime))]
-        let known_functions = (script_program.shares_names && !script_program.is_arriving_code)
-            .then(|| crate::known_functions::KnownFunctions::read_program(&mut script_program));
-        share_arguments(&mut script_program, plain_finder)?;
+        let known_functions = (!script_program.is_arriving_code
+            && (script_program.shares_names || may_share_values(&script_program)))
+        .then(|| crate::known_functions::KnownFunctions::read_program(&mut script_program));
+        share_arguments(
+            &mut script_program,
+            #[cfg(not(nphp_runtime))]
+            known_functions.as_ref(),
+            plain_finder,
+        )?;
         #[cfg(not(nphp_runtime))]
         if !script_program.is_arriving_code {
             crate::plain_names::keep_plain_names(&mut script_program);
@@ -600,6 +618,10 @@ impl ProgramReader {
         }
         if script_program.uses_globals {
             settle_global_names(&mut script_program);
+        }
+        #[cfg(not(nphp_runtime))]
+        if may_leave_results {
+            crate::looked_results::leave_out_results(&mut script_program);
         }
         Ok(script_program)
     }
@@ -6123,6 +6145,11 @@ impl<'reader> FileParser<'reader> {
         let mut argument_list = self.parse_argument_list()?;
         let has_names = !argument_list.name_items.is_empty();
         argument_list.drop_own_names(lower_name);
+        #[cfg(not(nphp_runtime))]
+        {
+            self.program_reader.may_leave_results |=
+                crate::looked_results::is_looked_function(lower_name);
+        }
         // Moving an array's own pointer changes the array.
         if matches!(lower_name, "next" | "prev" | "reset" | "end") {
             self.program_reader.find_unset_scope().changes_in_place = true;
@@ -6366,7 +6393,9 @@ impl<'reader> FileParser<'reader> {
                     line_number,
                 })
             }
-            _ if crate::value_rules::is_number_name(lower_name) => Ok(call_by_name(argument_items)),
+            _ if crate::value_rules::is_checked_name(lower_name) => {
+                Ok(call_by_name(argument_items))
+            }
             (_, argument_count) => Err(self.create_error(
                 ErrorKind::NotSupported,
                 format!("{lower_name}() with {argument_count} values"),
@@ -6609,7 +6638,7 @@ impl ArgumentList {
     fn drop_own_names(&mut self, lower_name: &str) {
         if matches!(
             lower_name,
-            "count" | "sizeof" | "defined" | "call_user_func"
+            "count" | "sizeof" | "defined" | "call_user_func" | "array_key_exists"
         ) {
             return;
         }

@@ -5,36 +5,37 @@
 //! with another number of values, comes here through
 //! `number_functions.rs`, whose tables and rules they share.
 
-use crate::number_functions::{ArgumentReader, GivenNumber, NumberFunction, read_plain_digits};
+use crate::number_functions::{GivenNumber, read_plain_digits};
+use crate::own_arguments::{ArgumentReader, OwnFunction};
 use crate::php_messages::{NoticeList, ValueNotice};
 use crate::value_rules::*;
 
 /// The functions, in the order of their numbers down from
 /// [`FIRST_TYPE_FUNCTION`].
-pub(crate) const TYPE_FUNCTION_ITEMS: [NumberFunction; 23] = [
-    NumberFunction::create_item("is_array", 1, 1, &["value"]),
-    NumberFunction::create_item("is_bool", 1, 1, &["value"]),
-    NumberFunction::create_item("is_double", 1, 1, &["value"]),
-    NumberFunction::create_item("is_float", 1, 1, &["value"]),
-    NumberFunction::create_item("is_int", 1, 1, &["value"]),
-    NumberFunction::create_item("is_integer", 1, 1, &["value"]),
-    NumberFunction::create_item("is_long", 1, 1, &["value"]),
-    NumberFunction::create_item("is_null", 1, 1, &["value"]),
-    NumberFunction::create_item("is_numeric", 1, 1, &["value"]),
-    NumberFunction::create_item("is_object", 1, 1, &["value"]),
-    NumberFunction::create_item("is_resource", 1, 1, &["value"]),
-    NumberFunction::create_item("is_scalar", 1, 1, &["value"]),
-    NumberFunction::create_item("is_string", 1, 1, &["value"]),
-    NumberFunction::create_item("is_countable", 1, 1, &["value"]),
-    NumberFunction::create_item("is_iterable", 1, 1, &["value"]),
-    NumberFunction::create_item("gettype", 1, 1, &["value"]),
-    NumberFunction::create_item("get_debug_type", 1, 1, &["value"]),
-    NumberFunction::create_item("intval", 1, 2, &["value", "base"]),
-    NumberFunction::create_item("floatval", 1, 1, &["value"]),
-    NumberFunction::create_item("doubleval", 1, 1, &["value"]),
-    NumberFunction::create_item("boolval", 1, 1, &["value"]),
-    NumberFunction::create_item("strval", 1, 1, &["value"]),
-    NumberFunction::create_item("settype", 2, 2, &["var", "type"]),
+pub(crate) const TYPE_FUNCTION_ITEMS: [OwnFunction; 23] = [
+    OwnFunction::create_item("is_array", 1, 1, &["value"]),
+    OwnFunction::create_item("is_bool", 1, 1, &["value"]),
+    OwnFunction::create_item("is_double", 1, 1, &["value"]),
+    OwnFunction::create_item("is_float", 1, 1, &["value"]),
+    OwnFunction::create_item("is_int", 1, 1, &["value"]),
+    OwnFunction::create_item("is_integer", 1, 1, &["value"]),
+    OwnFunction::create_item("is_long", 1, 1, &["value"]),
+    OwnFunction::create_item("is_null", 1, 1, &["value"]),
+    OwnFunction::create_item("is_numeric", 1, 1, &["value"]),
+    OwnFunction::create_item("is_object", 1, 1, &["value"]),
+    OwnFunction::create_item("is_resource", 1, 1, &["value"]),
+    OwnFunction::create_item("is_scalar", 1, 1, &["value"]),
+    OwnFunction::create_item("is_string", 1, 1, &["value"]),
+    OwnFunction::create_item("is_countable", 1, 1, &["value"]),
+    OwnFunction::create_item("is_iterable", 1, 1, &["value"]),
+    OwnFunction::create_item("gettype", 1, 1, &["value"]),
+    OwnFunction::create_item("get_debug_type", 1, 1, &["value"]),
+    OwnFunction::create_item("intval", 1, 2, &["value", "base"]),
+    OwnFunction::create_item("floatval", 1, 1, &["value"]),
+    OwnFunction::create_item("doubleval", 1, 1, &["value"]),
+    OwnFunction::create_item("boolval", 1, 1, &["value"]),
+    OwnFunction::create_item("strval", 1, 1, &["value"]),
+    OwnFunction::create_item("settype", 2, 2, &["var", "type"]),
 ];
 
 /// The cast that gives what a function of one value gives: the script then

@@ -33,6 +33,9 @@ mod float_functions;
 mod number_functions;
 #[path = "../src/type_functions.rs"]
 mod type_functions;
+#[path = "../src/own_arguments.rs"]
+#[allow(dead_code)]
+mod own_arguments;
 #[path = "../src/seeded_source.rs"]
 mod seeded_source;
 #[path = "../src/random_source.rs"]
@@ -71,6 +74,9 @@ mod array_blocks;
 #[path = "../src/closure_blocks.rs"]
 #[allow(dead_code)]
 mod closure_blocks;
+#[path = "../src/item_scans.rs"]
+#[allow(dead_code)]
+mod item_scans;
 #[path = "../src/reference_blocks.rs"]
 #[allow(dead_code)]
 mod reference_blocks;
@@ -109,7 +115,7 @@ use value_cells::{
     view_cell, write_failure, write_stop,
 };
 use value_types::CallRule;
-use value_rules::{FunctionFailure, NumberValue, ValueBuffer, ValueView, find_own_name};
+use value_rules::{FunctionFailure, GREATEST_FUNCTION, LEAST_FUNCTION, NumberValue, ValueBuffer, ValueView, find_own_name};
 
 /// A number function the script names, by its number: gives the value's
 /// payload and its tag (a string counted once more), or the length of a
@@ -266,6 +272,12 @@ unsafe fn call_known_number(
     argument_cells: *const ValueCell,
     argument_count: u64,
 ) -> NumberPair {
+    // (Of 32 bits as below, so that the entry's own code knows it is not 1.)
+    if argument_count as u32 == 1 && matches!(function_number, LEAST_FUNCTION | GREATEST_FUNCTION)
+    {
+        // Safety: as this function's contract.
+        return unsafe { find_array_end(function_number, argument_cells) };
+    }
     let number_call = NumberCall {
         function_number,
         argument_count: argument_count as u32,
@@ -291,6 +303,33 @@ unsafe fn call_known_number(
         Some(given_number) => unsafe { give_quickly(given_number, argument_cells) },
         // Safety: as this function's contract.
         None => unsafe { call_number(number_call, argument_cells) },
+    }
+}
+
+/// `min` or `max` of one value, an array: apart from the entries, which
+/// need no registers of their own for a few numbers then.
+///
+/// # Safety
+/// As [`nphp_call_number`]'s, with one cell.
+#[inline(never)]
+unsafe fn find_array_end(function_number: i64, argument_cells: *const ValueCell) -> NumberPair {
+    let number_call = NumberCall {
+        function_number,
+        argument_count: 1,
+        is_strict: false,
+    };
+    // Safety: as this function's contract; neither function takes a
+    // random number.
+    unsafe {
+        let quick_number = call_quick_function(
+            number_call,
+            |_| view_cell(argument_cells),
+            &mut RandomSource::create_from_seed(0),
+        );
+        match quick_number {
+            Some(given_number) => give_quickly(given_number, argument_cells),
+            None => call_number(number_call, argument_cells),
+        }
     }
 }
 

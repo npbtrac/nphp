@@ -8,6 +8,8 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 #[cfg(not(nphp_runtime))]
+use crate::known_functions::KnownFunctions;
+#[cfg(not(nphp_runtime))]
 use crate::plain_loops::{FIRST_OWN_LABEL, LinkingFunctions, LoopMarker};
 use crate::program_walk::{
     TreePart, visit_expression_parts, visit_statement_parts, visit_target_parts,
@@ -20,18 +22,29 @@ use crate::script_program::{
 };
 use crate::value_rules::FindKind;
 
+/// Whether a call of the program may take or give a reference.
+pub fn may_share_values(script_program: &ScriptProgram) -> bool {
+    script_program.finds_outside_functions()
+        || script_program
+            .function_items
+            .iter()
+            .filter_map(|script_function| script_function.function_body.as_ref())
+            .any(|function_body| function_body.has_references() || function_body.gives_reference)
+}
+
 /// Gives the parameters `&$name` the variables of their calls.
 pub fn share_arguments(
     script_program: &mut ScriptProgram,
+    #[cfg(not(nphp_runtime))] known_functions: Option<&KnownFunctions>,
     plain_finder: PlainFinder<'_>,
 ) -> Result<(), ScriptError> {
-    let has_sharing = script_program
-        .function_items
-        .iter()
-        .filter_map(|script_function| script_function.function_body.as_ref())
-        .any(|function_body| function_body.has_references() || function_body.gives_reference);
-    if has_sharing || script_program.finds_outside_functions() {
-        crate::shared_arguments::share_call_arguments(script_program, plain_finder)?;
+    if may_share_values(script_program) {
+        crate::shared_arguments::share_call_arguments(
+            script_program,
+            #[cfg(not(nphp_runtime))]
+            known_functions,
+            plain_finder,
+        )?;
     }
     refuse_new_elements(script_program)
 }
@@ -72,6 +85,7 @@ fn refuse_new_elements(script_program: &mut ScriptProgram) -> Result<(), ScriptE
     }
 }
 
+#[inline(never)]
 fn find_new_element(
     tree_part: TreePart<'_>,
     file_index: usize,

@@ -34,6 +34,8 @@ $changed_check = 0;
 $shared_list = [];
 $math_total = 0;
 $math_check = 0;
+$look_total = 0;
+$look_check = 0;
 $shifted_total = 0;
 $shifted_check = 0;
 if (!function_exists('shift_number')) {
@@ -223,6 +225,13 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $typed_value = $math_part > 5 ? "$math_number" : $math_number;
     $math_total += (is_int($typed_value) ? 1 : 2) + intval($typed_value);
     $math_check += ($math_part > 5 ? 2 : 1) + $math_number;
+
+    // Epic 21: functions that look into an array: a value and a key that
+    // are in it, its last key and value, and the sum of its values.
+    $look_list = [$math_part, $form_kind, $step_number];
+    $look_total += in_array($step_number, $look_list) + array_key_exists($form_number % 3, $look_list);
+    $look_total += array_key_last($look_list) + array_sum($look_list);
+    $look_check += $math_part + $form_kind + $step_number + 4;
 }
 
 function change_item($given_list, $new_number) {
@@ -293,6 +302,7 @@ echo $north_total + $south_total, ' ', $shared_check, "\n";
 echo $closure_total, ' ', $closure_check, "\n";
 echo $changed_total, ' ', $changed_check, "\n";
 echo $math_total, ' ', $math_check, "\n";
+echo $look_total, ' ', $look_check, "\n";
 echo $shifted_total, ' ', $shifted_check, "\n";
 echo $kind_total, ' ', $kind_check, "\n";
 echo $turn_count;
