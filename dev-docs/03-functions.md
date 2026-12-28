@@ -234,6 +234,11 @@ a parameter by reference or gone over by a `foreach` by reference. Only
 they are read and written through a look for a reference; a function
 that uses no `&` has the same instructions as before.
 
+`$list[$key]` of such a variable takes the array out of the reference into a
+temporary value, reads the element and lets go of the array at once: kept
+there, it would be copied whole by the next change of the variable
+(`reference_read_copies.php`).
+
 What needs no reference has none:
 
 - a call of a small function with `&` parameters is copied into its
