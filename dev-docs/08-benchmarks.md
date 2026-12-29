@@ -3713,6 +3713,43 @@ Compiled, `script-epic-12.php` runs the same number of instructions as before
 (952.5 million), from a file of the same size: the 8 ms come from where the
 code stands, or from the machine.
 
+### Epic 20, story 4: changing a string (`comparison/parts-epic-20/`)
+
+Measured on Dec 29, 2026 on the Xeon at 2.10 GHz, PHP 8.5.13 as `php -n`,
+15 rounds, in turn. "Before" is the branch below this one, which refuses
+these functions.
+
+| Script | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| Ends and letters: `trim`, `strtoupper`, `ucwords` and the like (`trimmed-texts.php`) | 289.8 ms, 23,408 KiB | 146.3 ms (**50.5%**), 3,084 KiB (13.2%) | 89.2 ms (**30.8%**), 688 KiB (2.9%) |
+| Replacing: `str_replace`, `str_ireplace`, `strtr` (`replaced-texts.php`) | 396.3 ms, 23,376 KiB | 291.9 ms (**73.7%**), 3,528 KiB (15.1%) | 159.1 ms (**40.2%**), 864 KiB (3.7%) |
+| Lists: `implode`, `explode`, `str_split`, `str_getcsv` (`joined-lists.php`) | 558.4 ms, 23,504 KiB | 221.6 ms (39.7%), 3,332 KiB (14.2%) | 130.8 ms (23.4%), 868 KiB (3.7%) |
+| `str_pad`, `str_repeat`, `wordwrap`, `nl2br`, `str_shuffle` and the like (`padded-texts.php`) | 325.5 ms, 23,464 KiB | 186.7 ms (**57.3%**), 3,416 KiB (14.6%) | 110.3 ms (**33.9%**), 756 KiB (3.2%) |
+| `similar_text`, `levenshtein`, `soundex`, `metaphone`, `strip_tags`, `hebrev` (`alike-texts.php`) | 178.6 ms, 23,492 KiB | 78.4 ms (43.9%), 3,268 KiB (13.9%) | 53.2 ms (**29.8%**), 696 KiB (3.0%) |
+| `script-epic-20.php` with them | 1,922.5 ms, 23,768 KiB | 833.0 ms (43.3%), 3,628 KiB (15.3%) | 458.5 ms (23.9%), 960 KiB (4.0%) |
+| `script-overall.php` with them | 4,639.2 ms, 23,684 KiB | 1,972.3 ms (42.5%), 3,980 KiB (16.8%) | 1,038.4 ms (22.4%), 1,484 KiB (6.3%) |
+
+Seven times are over their goal (50% interpreted, 25% compiled), all in the
+new parts; every part keeps to its memory goals. `script-epic-20.php`
+compiled is at its goal, not safely under it: the comparison test, which
+takes the average of three rounds, gave 26.8% on this machine right after
+(482.6 ms of 1,803.0 ms), so there it is over.
+
+Short calls of `str_replace`, `explode` and `trim` take a way of their own,
+and an element read only to be made a number is let go of at once: the
+compiled `script-epic-20.php` runs 5.9% fewer instructions (6,180 to 5,816
+million).
+
+Scripts that don't use them, before and with them, 7 rounds, the middle value:
+
+| Script | PHP | Interpreter mode before | now | Compiler mode before | now |
+|---|---|---|---|---|---|
+| `script-epic-12.php` | 1,096 ms | 275 ms | 280 ms | 103 ms | 86 ms |
+| `script-epic-17.php` | 2,224 ms | 697 ms | 707 ms | 312 ms | 302 ms |
+| `script-epic-19.php` | 1,300 ms | 370 ms | 365 ms | 199 ms | 190 ms |
+| `script-epic-20.php` as it was | 1,505 ms | 629 ms | 524 ms | 347 ms | 341 ms |
+| `script-epic-21.php` | 5,906 ms | 1,480 ms | 1,453 ms | 979 ms | 970 ms |
+
 ### Epic 20, story 3: measuring, comparing, searching and cutting a string (`comparison/parts-epic-20/`)
 
 Measured on Dec 28, 2026 on the Xeon at 2.10 GHz, PHP 8.5.13 as `php -n`,
