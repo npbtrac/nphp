@@ -18,14 +18,14 @@ use crate::error_handlers::{
     DECLINED_LEVEL_FLAG, HANDLER_ANSWER_MASK, HANDLER_FAILED, HANDLER_NONE, HANDLER_TAKEN, LATE_VALUE_FLAG, find_handler_state,
 };
 use crate::native_layout::{
-    DATA_ADDRESS, ERROR_LEVEL_ADDRESS, EXIT_STATUS_ADDRESS, INCLUDE_TOP_FIELD, 
+    DATA_ADDRESS, ERROR_LEVEL_ADDRESS, EVAL_GUARD_ADDRESS, EXIT_STATUS_ADDRESS, INCLUDE_TOP_FIELD,
     GIVEN_COUNT_SLOT, MESSAGE_ADDRESS, 
     OUTPUT_LINK_FIELD, PENDING_ADDRESS, SHOW_RULE_ADDRESS, 
     STACK_TOP_FIELD, UNSET_TAG,
 };
 use crate::call_places::{
-    CALL_KIND, ENTRANCE_KIND, FOUND_KIND, FoundRecord, HANDLER_KIND, INLINE_HEADER_SIZE, NAMED_KIND, PATH_END, PATH_START, find_call_place,
-    read_place,
+    CALL_KIND, ENTRANCE_KIND, EVAL_KIND, EvalGuard, FOUND_KIND, FoundRecord, HANDLER_KIND, INLINE_HEADER_SIZE, NAMED_KIND, PATH_END, PATH_START,
+    ReportPart, find_call_place, read_place,
 };
 use crate::named_calls::{NamedState, write_user_call};
 use crate::php_messages::{
@@ -34,8 +34,8 @@ use crate::php_messages::{
 use crate::site_places::visit_site_path;
 use crate::text_heap::{self, TextBlock, find_text_bytes};
 use crate::value_cells::{
-    BEGUN_REPORT_KIND, EXIT_KIND, FATAL_KIND, FEW_ARGUMENTS_KIND, OWN_LIMIT_KIND, STOP_PLACE_MARK, USER_CALL_MARK, ValueCell,
-    read_tag, release_uncounted, release_value, view_cell, write_failure, write_stop,
+    BEGUN_REPORT_KIND, EXIT_KIND, FATAL_KIND, FEW_ARGUMENTS_KIND, OWN_LIMIT_KIND, PLACE_FRAME_MARK, STOP_PLACE_MARK, USER_CALL_MARK, ValueCell,
+    read_begun_report, read_tag, release_uncounted, release_value, view_cell, write_failure, write_stop,
 };
 use crate::value_rules::{CallFailure, OperationFailure, ValueView, check_exhausted_message};
 use core::fmt::Write;
@@ -77,6 +77,10 @@ pub unsafe extern "C" fn nphp_print_notices(place_record: *const u8, frame_point
 /// or after an error ended it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nphp_run_shutdown_calls() -> u64 {
+    // `exit` may have ended calls of code from `eval`: no error goes there
+    // any more.
+    // Safety: the field is in the program's data, mapped from the start.
+    unsafe { *(EVAL_GUARD_ADDRESS as *mut u64) = 0 };
     let Some(handler_state) = find_handler_state() else {
         return 0;
     };
@@ -120,7 +124,9 @@ pub unsafe extern "C" fn nphp_run_shutdown_calls() -> u64 {
 /// place to name instead of `place_record`. The warnings
 /// that wait are printed first, then PHP's report when `error_reporting`
 /// reports fatal errors; gives 0. For one of nphp's own limits, gives 1:
-/// the code then prints nphp's message ([`nphp_write_own_stop`]).
+/// the code then prints nphp's message ([`nphp_write_own_stop`]). When code
+/// from `eval` called the function that failed, PHP's report goes to that
+/// call ([`EvalGuard`]), and this gives 2: the code goes back there.
 ///
 /// # Safety
 /// The message is `message_length` bytes; `place_record` a record of a
@@ -188,11 +194,9 @@ pub unsafe extern "C" fn nphp_report_stop(
         // Safety: as this function's contract; the bytes the message names
         // are the report code from `eval` wrote and never frees, and no text
         // of the script is part of such a message.
-        show_report(&mut output_writer, &|output_writer, report_head| unsafe {
+        return show_or_keep(&mut output_writer, &|output_writer, report_head| unsafe {
             write_begun_report(output_writer, report_head, message_rest, place_record, frame_pointer)
         });
-        output_writer.flush_bytes();
-        return 0;
     }
     let is_few_arguments = stop_kind == FEW_ARGUMENTS_KIND;
     // The text may hold 0 bytes from the script (a name called by name,
@@ -239,7 +243,7 @@ pub unsafe extern "C" fn nphp_report_stop(
         }
     };
     let write_report = |output_writer: &mut OutputWriter, report_head: ReportHead| {
-        let _ = report_head.write_head("Fatal error", output_writer);
+        output_writer.write_fatal_head(report_head);
         if let Some(thrown_class) = thrown_class {
             let _ = write!(output_writer, "Uncaught {}: ", thrown_class.find_class_name());
         }
@@ -304,16 +308,47 @@ pub unsafe extern "C" fn nphp_report_stop(
         frame_count = unsafe {
             write_frames(output_writer, (frame_count, frame_limit), frame_pointer, is_compile_error)
         };
-        let _ = writeln!(output_writer, "#{frame_count} {{main}}");
+        output_writer.finish_frames(frame_count);
         if thrown_class.is_some() {
             let _ = output_writer.write_str("  thrown in ");
             write_error_path(output_writer);
             let _ = writeln!(output_writer, " on line {error_line}");
         }
     };
-    show_report(&mut output_writer, &write_report);
+    show_or_keep(&mut output_writer, &write_report)
+}
+
+/// The report of an error that ends the script: shown, which gives 0, or
+/// handed to the call of code from `eval` that runs, which gives 2
+/// ([`nphp_report_stop`]).
+#[inline(never)]
+fn show_or_keep(
+    output_writer: &mut OutputWriter,
+    write_report: &dyn Fn(&mut OutputWriter, ReportHead),
+) -> u64 {
+    // Safety: the field is in the program's data: 0, or the address of what
+    // the innermost call of code from `eval` keeps while it runs.
+    let eval_guard = unsafe { (*(EVAL_GUARD_ADDRESS as *const *const EvalGuard)).as_ref() };
+    let Some(eval_guard) = eval_guard else {
+        show_report(output_writer, write_report);
+        output_writer.flush_bytes();
+        return 0;
+    };
     output_writer.flush_bytes();
-    0
+    let mut kept_writer = OutputWriter::create_kept(eval_guard);
+    write_report(&mut kept_writer, ReportHead::Output);
+    kept_writer.flush_bytes();
+    let include_field = (DATA_ADDRESS + u64::from(INCLUDE_TOP_FIELD)) as *mut u64;
+    // The includes that run in the call end with it: their records are on
+    // the stack below it, each with the one before at 24 bytes.
+    // Safety: the field is in the program's data; it and each record hold
+    // the address of a record on the script's stack, or 0.
+    unsafe {
+        while *include_field != 0 && *include_field < eval_guard.stack_pointer {
+            *include_field = *((*include_field + 24) as *const u64);
+        }
+    }
+    2
 }
 
 /// The exit status of a script an error of PHP's ends.
@@ -513,48 +548,38 @@ unsafe fn write_begun_report(
     place_record: *const u8,
     frame_pointer: u64,
 ) {
-    let read_number = |number_offset: usize| {
-        message_rest
-            .get(number_offset..number_offset + 8)
-            .map_or(0, |number_bytes| {
-                u64::from_le_bytes(number_bytes.try_into().unwrap_or_default())
-            })
-    };
-    let (report_address, report_length) = (read_number(0), read_number(8));
-    if report_address == 0 {
+    // Safety: as this function's contract; a message cut short gives none.
+    let Some((report_bytes, head_number)) = (unsafe { read_begun_report(message_rest) }) else {
         return;
+    };
+    // The head may hold any byte of the script's texts; what follows it, no 0
+    // byte but those between its parts.
+    let (head_text, head_rest) =
+        report_bytes.split_at(((head_number >> 1) as usize).min(report_bytes.len()));
+    let mut report_parts = head_rest.split(|&report_byte| report_byte == 0).skip(1);
+    output_writer.write_fatal_head(report_head);
+    if head_number & 1 != 0 {
+        write_stop_place_text(output_writer, head_text, place_record);
+    } else {
+        write_named_text(output_writer, head_text);
     }
-    // Safety: the address and the length are those of the bytes the report
-    // code from `eval` leaked for this report, never freed; a message cut
-    // short gives 0 and stops above.
-    let report_bytes =
-        unsafe { core::slice::from_raw_parts(report_address as *const u8, report_length as usize) };
-    let mut report_parts = report_bytes.split(|&report_byte| report_byte == 0);
-    // The head the interpreter wrote is the output's.
-    let head_text = report_parts.next().unwrap_or_default();
-    let _ = report_head.write_head("Fatal error", output_writer);
-    write_stop_place_text(
-        output_writer,
-        head_text.strip_prefix(b"\nFatal error: ").unwrap_or(head_text),
-        place_record,
-    );
     let tail_text = report_parts.next().unwrap_or_default();
     // Safety: as this function's contract.
     let (stop_line, stop_part, inline_record) = unsafe { read_place(place_record) };
     let mut frame_count = 0;
     // With no memory left, PHP shows only the call that ran.
-    let frame_limit = match head_text.strip_prefix(b"\nFatal error: ") {
-        Some(message_text) if check_exhausted_message(message_text) => 1,
-        _ => u32::MAX,
-    };
+    let frame_limit = if check_exhausted_message(head_text) { 1 } else { u32::MAX };
     for frame_text in report_parts.take(frame_limit as usize) {
         match frame_text.split_first() {
-            Some((3, call_text)) => {
-                write_frame_head(output_writer, frame_count, Some((stop_part, stop_line)));
+            Some((&PLACE_FRAME_MARK, call_text)) => {
+                // A function for the end that code from `eval` declared: no
+                // place.
+                let call_place = (!place_record.is_null()).then_some((stop_part, stop_line));
+                write_frame_head(output_writer, frame_count, call_place);
                 output_writer.write_bytes(call_text);
             }
             _ => {
-                let _ = write!(output_writer, "#{frame_count} ");
+                output_writer.start_frame(frame_count);
                 write_named_text(output_writer, frame_text);
             }
         }
@@ -572,7 +597,7 @@ unsafe fn write_begun_report(
         // Safety: the walk reads only addresses it found on the script's
         // stack.
         unsafe { write_frames(output_writer, (frame_count, frame_limit), frame_pointer, false) };
-    let _ = writeln!(output_writer, "#{frame_count} {{main}}");
+    output_writer.finish_frames(frame_count);
     output_writer.write_bytes(tail_text);
 }
 
@@ -778,7 +803,7 @@ unsafe fn write_notices(output_writer: &mut OutputWriter, place_record: *const u
 
 /// `#<count> <path>(<line>): ` (`[internal function]: ` with no place).
 fn write_frame_head(output_writer: &mut OutputWriter, frame_count: u32, call_place: Option<(&[u8], u32)>) {
-    let _ = write!(output_writer, "#{frame_count} ");
+    output_writer.start_frame(frame_count);
     match call_place {
         Some((call_part, call_line)) => {
             write_site_path(output_writer, call_part);
@@ -1006,6 +1031,9 @@ unsafe fn write_frames(
             break;
         };
         let mut handler_inline = core::ptr::null();
+        // Code from `eval` called this function: it knows the place, and
+        // has the next frames.
+        let mut is_eval_call = false;
         // The call of `call_user_func` that made this one, when it gives
         // values by name.
         let mut user_state: *const NamedState = core::ptr::null();
@@ -1061,6 +1089,10 @@ unsafe fn write_frames(
                         handler_inline = unsafe { read_place(handler_place) }.2;
                         handler_place
                     }
+                    Some((EVAL_KIND, _)) => {
+                        is_eval_call = true;
+                        core::ptr::null()
+                    }
                     _ => core::ptr::null(),
                 }
             }
@@ -1084,7 +1116,12 @@ unsafe fn write_frames(
             };
             let is_user_call = !user_state.is_null() || user_values.is_some();
             let inner_place = if is_user_call { None } else { place_item };
-            write_frame_head(output_writer, frame_count, inner_place);
+            if is_eval_call {
+                output_writer.start_frame(frame_count);
+                output_writer.write_bytes(&[PLACE_FRAME_MARK]);
+            } else {
+                write_frame_head(output_writer, frame_count, inner_place);
+            }
             // A function that keeps its call's values: as many as the
             // call gave, those past its parameters in its list.
             let (argument_count, argument_list) = match count_slot {
@@ -1139,6 +1176,9 @@ unsafe fn write_frames(
             }
         }
         frame_count += 1;
+        if is_eval_call {
+            break;
+        }
         // Safety: the word is on the stack, checked above.
         frame_pointer = unsafe { *((frame_pointer - 8) as *const u64) };
         if !handler_inline.is_null() {
@@ -1257,13 +1297,22 @@ impl PathCollector {
 }
 
 /// Bytes for the program's output (through its routine, after what the
-/// script printed), or for stderr, a few at a time. The buffer's bytes
+/// script printed), for stderr, or for a call of code from `eval`
+/// ([`EvalGuard`]), a few at a time. The buffer's bytes
 /// past `buffer_length` are not written yet: a message that prints
 /// nothing (one a handler takes) costs no time to clear them.
 struct OutputWriter {
     buffer_bytes: [core::mem::MaybeUninit<u8>; OUTPUT_BUFFER_SIZE],
     buffer_length: usize,
-    is_error_stream: bool,
+    writer_target: WriterTarget,
+}
+
+/// Where an [`OutputWriter`]'s bytes go.
+#[derive(Clone, Copy)]
+enum WriterTarget {
+    ProgramOutput,
+    ErrorStream,
+    KeptReport(unsafe extern "C" fn(u64, *const u8, u64), ReportPart),
 }
 
 /// The size of [`OutputWriter`]'s buffer.
@@ -1274,15 +1323,61 @@ impl OutputWriter {
         OutputWriter {
             buffer_bytes: [core::mem::MaybeUninit::uninit(); OUTPUT_BUFFER_SIZE],
             buffer_length: 0,
-            is_error_stream: false,
+            writer_target: WriterTarget::ProgramOutput,
         }
     }
 
     fn create_error() -> OutputWriter {
         OutputWriter {
-            is_error_stream: true,
+            writer_target: WriterTarget::ErrorStream,
             ..OutputWriter::create_output()
         }
+    }
+
+    fn create_kept(eval_guard: &EvalGuard) -> OutputWriter {
+        OutputWriter {
+            writer_target: WriterTarget::KeptReport(eval_guard.keep_routine, ReportPart::ReportHead),
+            ..OutputWriter::create_output()
+        }
+    }
+
+    /// What a fatal error's report starts with; a kept one gets it where it
+    /// is shown.
+    fn write_fatal_head(&mut self, report_head: ReportHead) {
+        if !matches!(self.writer_target, WriterTarget::KeptReport(..)) {
+            let _ = report_head.write_head("Fatal error", self);
+        }
+    }
+
+    /// The number of a stack trace's frame; a kept report's frames get
+    /// theirs where it is shown.
+    #[inline(never)]
+    fn start_frame(&mut self, frame_count: u32) {
+        if self.begin_part(ReportPart::CallFrames) {
+            self.write_bytes(&[0]);
+        } else {
+            let _ = write!(self, "#{frame_count} ");
+        }
+    }
+
+    /// The last line of a stack trace, after so many frames.
+    fn finish_frames(&mut self, frame_count: u32) {
+        if !self.begin_part(ReportPart::ReportTail) {
+            let _ = writeln!(self, "#{frame_count} {{main}}");
+        }
+    }
+
+    /// What is written from here on is of this part of a kept report;
+    /// whether it is one.
+    fn begin_part(&mut self, report_part: ReportPart) -> bool {
+        let WriterTarget::KeptReport(keep_routine, last_part) = self.writer_target else {
+            return false;
+        };
+        if last_part != report_part {
+            self.flush_bytes();
+            self.writer_target = WriterTarget::KeptReport(keep_routine, report_part);
+        }
+        true
     }
 
     // Called from many places: a copy of it in each took 9 KB of every
@@ -1314,21 +1409,27 @@ impl OutputWriter {
         let written_bytes = unsafe {
             core::slice::from_raw_parts(self.buffer_bytes.as_ptr().cast::<u8>(), self.buffer_length)
         };
-        if self.is_error_stream {
-            crate::php_messages::write_error_stream(written_bytes);
-        } else {
-            // Safety: the field is in the program's data: 0, or the address
-            // of its routine that prints.
-            let output_link = unsafe { *((DATA_ADDRESS + u64::from(OUTPUT_LINK_FIELD)) as *const u64) };
-            if output_link != 0 && !written_bytes.is_empty() {
-                // Safety: the field holds the address of the program's
-                // routine that prints, which is a C function taking bytes and
-                // a length.
-                let print_bytes: unsafe extern "C" fn(*const u8, u64) =
-                    unsafe { core::mem::transmute(output_link) };
-                // Safety: the bytes are the buffer's, and the routine copies
-                // them before it returns.
-                unsafe { print_bytes(written_bytes.as_ptr(), written_bytes.len() as u64) };
+        match self.writer_target {
+            WriterTarget::ErrorStream => crate::php_messages::write_error_stream(written_bytes),
+            // Safety: the call that runs gave its routine, which copies the
+            // buffer's bytes before it returns.
+            WriterTarget::KeptReport(keep_routine, report_part) => unsafe {
+                keep_routine(report_part as u64, written_bytes.as_ptr(), written_bytes.len() as u64)
+            },
+            WriterTarget::ProgramOutput => {
+                // Safety: the field is in the program's data: 0, or the address
+                // of its routine that prints.
+                let output_link = unsafe { *((DATA_ADDRESS + u64::from(OUTPUT_LINK_FIELD)) as *const u64) };
+                if output_link != 0 && !written_bytes.is_empty() {
+                    // Safety: the field holds the address of the program's
+                    // routine that prints, which is a C function taking bytes and
+                    // a length.
+                    let print_bytes: unsafe extern "C" fn(*const u8, u64) =
+                        unsafe { core::mem::transmute(output_link) };
+                    // Safety: the bytes are the buffer's, and the routine copies
+                    // them before it returns.
+                    unsafe { print_bytes(written_bytes.as_ptr(), written_bytes.len() as u64) };
+                }
             }
         }
         self.buffer_length = 0;

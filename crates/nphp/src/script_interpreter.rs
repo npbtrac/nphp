@@ -243,7 +243,12 @@ pub struct FatalReport {
     added_level: u32,
     /// Whether the message has [`CALL_PLACE_MARK`] for the place of the
     /// call, which the interpreter around this one knows.
-    has_place_mark: bool,
+    pub has_place_mark: bool,
+    /// The report's text before and after its frames, when compiled code
+    /// wrote it: the message is there, and the place, and not in the fields
+    /// above.
+    #[cfg(nphp_runtime)]
+    pub written_texts: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 /// The byte that stands for the place of a call in an error's message, as
@@ -275,7 +280,9 @@ fn remove_shutdown_places(run_stop: RunStop, is_own_call: bool) -> RunStop {
 
 /// A frame of a stack trace: the call's place (`None` until the
 /// interpreter that made the call fills it), and the call. One that PHP
-/// makes itself (`[internal function]`) has an empty path.
+/// makes itself (`[internal function]`) has an empty path, and line 0; with
+/// line 1, the text is that of frames with their places, a 0 byte between
+/// them, which compiled code wrote.
 #[derive(Debug)]
 pub struct TraceFrame {
     pub call_place: Option<(String, u32)>,
@@ -293,26 +300,61 @@ impl TraceFrame {
 }
 
 impl FatalReport {
-    /// The error of a function of the script that an extension's function
-    /// called, which code from `eval` in a compiled program called: the
-    /// frame of that call, whose place the interpreter that runs the code
-    /// knows.
+    /// The report compiled code wrote of an error in a function that code
+    /// from `eval` called: its text before the frames and after them, and
+    /// the frames it knows. The interpreter that runs the code adds its own,
+    /// and the places that are missing.
     #[cfg(nphp_runtime)]
-    pub(crate) fn add_extension_call(&mut self, call_text: String) {
-        for trace_frame in &mut self.frame_items {
-            trace_frame
-                .call_place
-                .get_or_insert_with(|| (String::new(), 0));
+    pub(crate) fn create_written(
+        written_texts: (Vec<u8>, Vec<u8>),
+        frame_items: Vec<TraceFrame>,
+        has_place_mark: bool,
+    ) -> FatalReport {
+        FatalReport {
+            frame_items,
+            added_level: NO_FRAME_LEVEL,
+            has_place_mark,
+            written_texts: Some(written_texts),
+            ..FatalReport::create_static(String::new(), (String::new(), 0))
         }
-        self.frame_items.push(TraceFrame {
-            call_place: None,
-            call_text,
-        });
-        // A call PHP makes has no place in its message.
-        let place_words = format!(" in {}", char::from(CALL_PLACE_MARK));
-        self.error_message = self.error_message.replacen(&place_words, "", 1);
-        self.has_place_mark = false;
-        self.added_level = NO_FRAME_LEVEL;
+    }
+
+    /// The error of a call that code from `eval` made of a function of the
+    /// script, and that could not start: the interpreter that runs the code
+    /// knows the call's place, which the message has a mark for.
+    #[cfg(nphp_runtime)]
+    pub(crate) fn create_refused(
+        thrown_class: ThrownClass,
+        error_message: String,
+        error_place: (String, u32),
+        call_text: String,
+    ) -> FatalReport {
+        FatalReport {
+            thrown_class: Some(thrown_class),
+            frame_items: vec![TraceFrame {
+                call_place: None,
+                call_text,
+            }],
+            added_level: NO_FRAME_LEVEL,
+            has_place_mark: true,
+            ..FatalReport::create_static(error_message, error_place)
+        }
+    }
+
+    /// Puts the place of a call where the text of a report compiled code
+    /// wrote has the mark for it. Only the piece for `eval` has such reports,
+    /// so nphp's own interpreter is the same without it.
+    #[cfg(nphp_runtime)]
+    fn fill_written_place(&mut self, place_words: &str) {
+        let Some((head_bytes, _)) = &mut self.written_texts else {
+            return;
+        };
+        let mark_index = head_bytes
+            .iter()
+            .position(|&head_byte| head_byte == CALL_PLACE_MARK);
+        if let Some(mark_index) = mark_index {
+            head_bytes.splice(mark_index..=mark_index, place_words.bytes());
+        }
     }
 
     /// A fatal error PHP finds before the script runs (a function
@@ -325,6 +367,8 @@ impl FatalReport {
             frame_items: Vec::new(),
             added_level: 0,
             has_place_mark: false,
+            #[cfg(nphp_runtime)]
+            written_texts: None,
         }
     }
 
@@ -18395,6 +18439,8 @@ impl<'run> ScriptInterpreter<'run> {
                     }],
                     added_level: u32::MAX,
                     has_place_mark: false,
+                    #[cfg(nphp_runtime)]
+                    written_texts: None,
                 })))
             }
             Err(exit_failure @ InstructionFailure::ExitCalled(_)) => {
@@ -18578,6 +18624,9 @@ impl<'run> ScriptInterpreter<'run> {
                 // one's own frames follow.
                 if fatal_report.added_level != self.nesting_level {
                     if core::mem::take(&mut fatal_report.has_place_mark) {
+                        #[cfg(nphp_runtime)]
+                        fatal_report
+                            .fill_written_place(&format!("{file_path} on line {line_number}"));
                         fatal_report.error_message = fatal_report.error_message.replacen(
                             char::from(CALL_PLACE_MARK),
                             &format!("{file_path} on line {line_number}"),
@@ -18720,6 +18769,8 @@ impl<'run> ScriptInterpreter<'run> {
             frame_items: Vec::new(),
             added_level: self.nesting_level,
             has_place_mark,
+            #[cfg(nphp_runtime)]
+            written_texts: None,
         });
         // A function declared again at the top level of a file is an error
         // of PHP's compiler, in the file an include reads: that include is

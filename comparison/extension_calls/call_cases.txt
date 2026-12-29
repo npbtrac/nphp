@@ -521,6 +521,60 @@ Stack trace:
 #3 {main}
   thrown in ROOT/main.php on line 2
 
+##### eval, a callback of the script that fails
+<?php
+function divide_item($value) { return intdiv($value, 0); }
+function walk_items($list) { return twin_map('divide_item', $list); }
+eval('
+walk_items([4]);');
+--- answer 255
+
+Fatal error: Uncaught DivisionByZeroError: Division by zero in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): intdiv(4, 0)
+#1 [internal function]: divide_item(4)
+#2 ROOT/main.php(3): array_map('divide_item', Array)
+#3 ROOT/main.php(4) : eval()'d code(2): walk_items(Array)
+#4 ROOT/main.php(4): eval()
+#5 {main}
+  thrown in ROOT/main.php on line 2
+
+##### eval, a failing callback that runs eval
+<?php
+function run_item($value) { return eval('return check_item($value);'); }
+function check_item(int $value) { return $value; }
+eval('twin_map("run_item", ["x"]);');
+--- answer 255
+
+Fatal error: Uncaught TypeError: check_item(): Argument #1 ($value) must be of type int, string given, called in ROOT/main.php(2) : eval()'d code on line 1 and defined in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(2) : eval()'d code(1): check_item('x')
+#1 ROOT/main.php(2): eval()
+#2 [internal function]: run_item('x')
+#3 ROOT/main.php(4) : eval()'d code(1): array_map('run_item', Array)
+#4 ROOT/main.php(4): eval()
+#5 {main}
+  thrown in ROOT/main.php on line 3
+
+##### eval, a failing callback of its own
+<?php
+function divide_item($value) { return intdiv($value, 0); }
+function walk_items($list) { return twin_map('own_item', $list); }
+eval('function own_item($value) { return divide_item($value); }
+walk_items([7]);');
+--- answer 255
+
+Fatal error: Uncaught DivisionByZeroError: Division by zero in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): intdiv(7, 0)
+#1 ROOT/main.php(4) : eval()'d code(1): divide_item(7)
+#2 [internal function]: own_item(7)
+#3 ROOT/main.php(3): array_map('own_item', Array)
+#4 ROOT/main.php(4) : eval()'d code(2): walk_items(Array)
+#5 ROOT/main.php(4): eval()
+#6 {main}
+  thrown in ROOT/main.php on line 2
+
 ##### eval, names of a variadic function
 <?php
 eval('$f = "twin_merge"; $f([1], a: [2]);');

@@ -62,6 +62,99 @@ pub const EXIT_KIND: u8 = 11;
 /// In a report's text, where the place the compiled code stopped is
 /// written as `<path> on line <line>`.
 pub const STOP_PLACE_MARK: u8 = 4;
+/// Starts a frame whose place the code around gives, in a report another
+/// piece of the runtime began.
+pub const PLACE_FRAME_MARK: u8 = 3;
+
+/// The bytes of a report code from `eval` began, and the number that says
+/// how long its head is (`runtime/eval_glue.rs` lays them out), from what
+/// follows [`BEGUN_REPORT_KIND`] in the message.
+///
+/// # Safety
+/// The message is one that piece wrote, or [`add_begun_frame`].
+pub unsafe fn read_begun_report<'report>(message_rest: &[u8]) -> Option<(&'report [u8], u64)> {
+    let mut number_items = message_rest.as_chunks::<8>().0.iter();
+    let mut read_number = || number_items.next().map(|&number_bytes| u64::from_le_bytes(number_bytes));
+    let (report_address, report_length, head_number) = (read_number()?, read_number()?, read_number()?);
+    // Safety: the report's bytes are never let go of: the script ends with
+    // it.
+    let report_bytes = unsafe {
+        core::slice::from_raw_parts(report_address as *const u8, report_length as usize)
+    };
+    Some((report_bytes, head_number))
+}
+
+/// Adds a call's frame, whose place the compiled code gives, to a report
+/// code from `eval` began: its last frame is of the function that call
+/// called, so PHP itself made it, and has no place, nor has its message.
+/// Gives the new message's length; `None`, with nothing done, for a report
+/// with no such frame. When there is no memory, the message stays as it is.
+///
+/// # Safety
+/// As [`read_begun_report`].
+#[cold]
+pub unsafe fn add_begun_frame(
+    message_rest: &[u8],
+    write_outer: &dyn Fn(&mut MessageWriter) -> core::fmt::Result,
+) -> Option<u64> {
+    // Safety: the caller's promise.
+    let (report_bytes, head_number) = unsafe { read_begun_report(message_rest) }?;
+    // The new message may be written over this one.
+    let kept_rest = *message_rest.first_chunk::<24>()?;
+    let frame_offset = report_bytes.iter().rposition(|&report_byte| report_byte == 0)?;
+    let frame_bytes = report_bytes[frame_offset + 1..].strip_prefix(&[PLACE_FRAME_MARK])?;
+    let (head_bytes, head_rest) =
+        report_bytes[..=frame_offset].split_at_checked((head_number >> 1) as usize)?;
+    let (head_start, head_end) = match head_number & 1 {
+        0 => (head_bytes, &[][..]),
+        _ => split_place_words(head_bytes),
+    };
+    let marked_length = write_message(|message_writer| {
+        message_writer.write_bytes(head_start)?;
+        message_writer.write_bytes(head_end)?;
+        message_writer.write_bytes(head_rest)?;
+        message_writer.write_bytes(b"[internal function]: ")?;
+        message_writer.write_bytes(frame_bytes)?;
+        message_writer.write_bytes(&[0, PLACE_FRAME_MARK])?;
+        write_outer(message_writer)
+    });
+    // It stays: the script ends with it.
+    let report_block = allocate_uncounted(marked_length);
+    if report_block.is_null() {
+        return Some(write_stop(BEGUN_REPORT_KIND, |message_writer| {
+            message_writer.write_bytes(&kept_rest)
+        }));
+    }
+    // Safety: the message is where its address says, and the block has as
+    // many bytes.
+    let report_start = unsafe {
+        let report_start = text_heap::find_text_bytes(report_block);
+        let marked_bytes = *(MESSAGE_ADDRESS as *const u64) as *const u8;
+        core::ptr::copy_nonoverlapping(marked_bytes, report_start, marked_length as usize);
+        report_start as u64
+    };
+    let head_length = (head_start.len() + head_end.len()) as u64;
+    Some(write_stop(BEGUN_REPORT_KIND, |message_writer| {
+        message_writer.write_bytes(&report_start.to_le_bytes())?;
+        message_writer.write_bytes(&marked_length.to_le_bytes())?;
+        message_writer.write_bytes(&(head_length << 1).to_le_bytes())
+    }))
+}
+
+/// The text of an error of too few values, before and after the words that
+/// name the place of the call: PHP gives none for a call it makes itself.
+pub fn split_place_words(text_bytes: &[u8]) -> (&[u8], &[u8]) {
+    const PLACE_WORDS: [u8; 5] = [b' ', b'i', b'n', b' ', STOP_PLACE_MARK];
+    text_bytes
+        .windows(PLACE_WORDS.len())
+        .position(|text_window| text_window == PLACE_WORDS)
+        .map_or((text_bytes, &[]), |words_offset| {
+            (
+                &text_bytes[..words_offset],
+                &text_bytes[words_offset + PLACE_WORDS.len()..],
+            )
+        })
+}
 
 /// A value: its payload, and its type in the low byte of `cell_tag`.
 #[repr(C)]

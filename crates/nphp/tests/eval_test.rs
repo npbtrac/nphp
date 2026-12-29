@@ -486,6 +486,32 @@ fn serve_code_from_eval() {
     }
 }
 
+/// An error in a function of the script that code from `eval` called: the
+/// stack trace has the function's frame at its place in the code, and the
+/// `eval`, once for each `eval` it is inside; a function for the end then
+/// runs, and `exit` in such a function ends the script as anywhere.
+#[test]
+fn trace_calls_from_eval() {
+    check_answer(
+        "called-trace",
+        "<?php\nfunction show($given) {\n    echo count($given), \"\\n\";\n    in_array(1, 'x');\n}\neval('show([1]);');\n",
+        (
+            255,
+            "1\n\nFatal error: Uncaught TypeError: in_array(): Argument #2 ($haystack) must be of type array, string given in ROOT/main.php:4\nStack trace:\n#0 ROOT/main.php(4): in_array(1, 'x')\n#1 ROOT/main.php(6) : eval()'d code(1): show(Array)\n#2 ROOT/main.php(6): eval()\n#3 {main}\n  thrown in ROOT/main.php on line 4\n",
+            "",
+        ),
+    );
+    check_answer(
+        "nested-trace",
+        "<?php\nfunction outer_call($n) { eval('inner_call($n);'); }\nfunction inner_call(int $n) { return $n; }\nfunction last_call() { echo 'end'; eval('stop_call();'); echo 'never'; }\nfunction stop_call() { exit(3); }\nregister_shutdown_function('last_call');\neval('outer_call(\"a\\0b\");');\n",
+        (
+            3,
+            "\nFatal error: Uncaught TypeError: inner_call(): Argument #1 ($n) must be of type int, string given, called in ROOT/main.php(2) : eval()'d code on line 1 and defined in ROOT/main.php:3\nStack trace:\n#0 ROOT/main.php(2) : eval()'d code(1): inner_call('a\\x00b')\n#1 ROOT/main.php(2): eval()\n#2 ROOT/main.php(7) : eval()'d code(1): outer_call('a\\x00b')\n#3 ROOT/main.php(7): eval()\n#4 {main}\n  thrown in ROOT/main.php on line 3\nend",
+            "",
+        ),
+    );
+}
+
 /// Code of 1 MiB, code with bytes that aren't UTF-8, deep nesting inside
 /// the code, and ten thousand pieces of code: a result or an error, never
 /// a crash.

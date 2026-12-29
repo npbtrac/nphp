@@ -43,7 +43,7 @@ use crate::included_files::{
 use crate::named_arguments::check_required_arguments;
 use crate::scope_rules::add_listed_text;
 use crate::native_layout::{
-    ARRAY_TAG, CLOSURE_TAG, DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_CLOSURE_ADDRESS, EVAL_FIND_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_LIST_ADDRESS, EVAL_PARAMETER_ADDRESS, EVAL_PLACE_ADDRESS, EVAL_SPOT_ADDRESS, EVAL_STATE_ADDRESS, FALSE_TAG, FLOAT_TAG, GLOBAL_USE_ADDRESS, INTEGER_TAG, LINKS_GLOBALS_USE, MAKES_REFERENCES_USE, NULL_TAG, REACHES_GLOBALS_USE, REFERENCE_TAG, RETURN_CELL_ADDRESS, TEXT_TAG, UNSET_TAG,
+    ARRAY_TAG, CLOSURE_TAG, DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_CLOSURE_ADDRESS, EVAL_FIND_ADDRESS, EVAL_GUARD_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_LIST_ADDRESS, EVAL_PARAMETER_ADDRESS, EVAL_PLACE_ADDRESS, EVAL_SPOT_ADDRESS, EVAL_STATE_ADDRESS, FALSE_TAG, FLOAT_TAG, GLOBAL_USE_ADDRESS, INTEGER_TAG, LINKS_GLOBALS_USE, MAKES_REFERENCES_USE, NULL_TAG, REACHES_GLOBALS_USE, REFERENCE_TAG, RETURN_CELL_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
 use crate::number_cells::{NumberPair, call_number};
 use crate::array_cells::call_with_cells;
@@ -61,13 +61,13 @@ use crate::script_interpreter::{
     FewArguments, SharedWorld, ThrownError, TraceFrame, call_eval_function, find_eval_parameter,
     describe_function_failure, find_quick_value, read_given_arguments, run_eval_in, run_quick_function, GivenArgument, QuickAnswer,
 };
-use crate::call_places::read_place;
+use crate::call_places::{EvalGuard, KEPT_REPORT_LENGTH, read_place};
 use crate::native_layout::{CALL_RULE_ADDRESS, MESSAGE_ADDRESS};
 use crate::value_types::CallRule;
 use crate::script_value::{ScriptValue, TextValue};
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
-    BEGUN_REPORT_KIND, FATAL_KIND, FEW_ARGUMENTS_KIND, OWN_LIMIT_KIND, STOP_PLACE_MARK, ValueCell, find_heap_state,
+    BEGUN_REPORT_KIND, FATAL_KIND, FEW_ARGUMENTS_KIND, OWN_LIMIT_KIND, PLACE_FRAME_MARK, STOP_PLACE_MARK, ValueCell, find_heap_state, read_begun_report, split_place_words,
     keep_message, take_pending_messages,
     read_tag, release_value, view_cell, write_exit_call, write_failure, write_message, find_held_cell,
 };
@@ -96,8 +96,9 @@ struct ProgramLinks {
     /// Calls the script's function of this number with these values;
     /// what it gives is in the program's return cell. Gives 0, or the
     /// length of the message (at MESSAGE_ADDRESS) of why the function
-    /// could not start (too few values, calls too deep, no memory).
-    call_function: unsafe extern "C" fn(i64, *const ValueCell, u64) -> u64,
+    /// could not start (too few values, calls too deep, no memory), or
+    /// [`KEPT_REPORT_LENGTH`] when an error in it ends the script.
+    call_function: unsafe extern "C" fn(i64, *const ValueCell, u64, *mut EvalGuard) -> u64,
     /// The paths of the files the program carries, below the site's root
     /// ([`crate::site_places`]): how many,
     /// 4 unused bytes, then for each where its bytes are from the table's
@@ -143,15 +144,9 @@ struct EvalState {
     table_name_items: RefCell<Vec<(*const u8, Rc<ScopeNames>, Rc<[u32]>)>>,
     /// The file's name and path of each site, by its address.
     site_text_items: RefCell<Vec<(*const EvalSite, Rc<str>, Rc<str>)>>,
-    /// The length of the message a compiled function the code called
-    /// left at MESSAGE_ADDRESS when it could not start; 0 when none. The
-    /// failure travels out of the interpreters, and [`handle_failure`]
-    /// gives this length to the compiled code, which reports it.
-    waiting_message_length: Cell<u64>,
-    /// The error of the report begun last ([`write_begun_report`]), for
-    /// code from `eval` that called an extension's function that called
-    /// the function that failed.
-    begun_report: RefCell<Option<Box<FatalReport>>>,
+    /// The parts of the report of an error in a compiled function the code
+    /// called ([`keep_report_part`]), until the call takes them.
+    kept_report_items: RefCell<[Vec<u8>; 3]>,
     /// For [`EvalState::find_called_function`].
     last_called: RefCell<Option<CalledFunction>>,
 }
@@ -194,6 +189,13 @@ impl CompiledHost {
         let saved_spot = unsafe {
             spot_field.replace(spot_record.as_ref().map_or(0, |record_words| record_words.as_ptr() as u64))
         };
+        let mut eval_guard = EvalGuard {
+            stack_pointer: 0,
+            keep_routine: keep_report_part,
+        };
+        let guard_field = EVAL_GUARD_ADDRESS as *mut *mut EvalGuard;
+        // Safety: as above; it stays until the call is over.
+        let saved_guard = unsafe { guard_field.replace(&raw mut eval_guard) };
         // Safety: the compiled code gave its entrance for calls by name
         // in the links; the number is one of the script's functions, and
         // the cells live until after the call (no borrow of this piece's
@@ -209,6 +211,7 @@ impl CompiledHost {
                     function_number,
                     argument_cells.as_ptr(),
                     argument_cells.len() as u64,
+                    &raw mut eval_guard,
                 ),
                 message_length => message_length,
             }
@@ -217,21 +220,17 @@ impl CompiledHost {
         unsafe {
             *rule_field = saved_rule;
             *spot_field = saved_spot;
+            *guard_field = saved_guard;
         }
         drop(spot_record);
         release_cells(argument_cells);
-        if is_extension && message_length != 0 {
-            return Err(InstructionFailure::WarnedFirst(Box::new((
-                self.take_host_messages(),
-                read_extension_failure(message_length),
-            ))));
-        }
         if message_length != 0 {
-            // The function could not start: its message waits at
-            // MESSAGE_ADDRESS for the compiled code that ran the `eval`,
-            // and the script ends on the way out.
-            find_eval_state().waiting_message_length.set(message_length);
-            return Err(InstructionFailure::RunStopped(RunStop::FatalShown));
+            let call_failure = read_call_failure(message_length, (is_extension, call_rule));
+            return Err(if is_extension && message_length != KEPT_REPORT_LENGTH {
+                InstructionFailure::WarnedFirst(Box::new((self.take_host_messages(), call_failure)))
+            } else {
+                call_failure
+            });
         }
         let return_cell = RETURN_CELL_ADDRESS as *mut ValueCell;
         // Safety: the return cell is the program's; an unset one reads as
@@ -968,11 +967,78 @@ fn read_text(text_bytes: &[u8]) -> String {
     String::from_utf8_lossy(text_bytes).into_owned()
 }
 
-/// The error a function of an extension left at [`MESSAGE_ADDRESS`]
-/// (`runtime/stop_reports.rs` reads one the same way), for the code from
-/// `eval` that called it.
+/// Keeps the next bytes of a part of the report of an error in a compiled
+/// function the code called ([`EvalGuard::keep_routine`]).
+///
+/// # Safety
+/// `part_bytes` are `part_length` bytes.
+unsafe extern "C" fn keep_report_part(report_part: u64, part_bytes: *const u8, part_length: u64) {
+    // Safety: as this function's contract.
+    let part_bytes = unsafe { core::slice::from_raw_parts(part_bytes, part_length as usize) };
+    let mut kept_report_items = find_eval_state().kept_report_items.borrow_mut();
+    if let Some(kept_bytes) = kept_report_items.get_mut(report_part as usize) {
+        kept_bytes.extend_from_slice(part_bytes);
+    }
+}
+
+/// The report compiled code wrote, in its parts ([`ReportPart`]), as it
+/// travels out of the interpreters.
+fn read_written_report(
+    head_bytes: Vec<u8>,
+    frame_bytes: &[u8],
+    tail_bytes: Vec<u8>,
+    has_place_mark: bool,
+) -> InstructionFailure {
+    let mut frame_items: Vec<TraceFrame> = Vec::new();
+    // Each frame is after a 0 byte.
+    for frame_text in frame_bytes.split(|&frame_byte| frame_byte == 0).skip(1) {
+        let frame_text = frame_text.strip_suffix(b"\n").unwrap_or(frame_text);
+        match (frame_text.strip_prefix(&[PLACE_FRAME_MARK]), frame_items.last_mut()) {
+            (Some(call_text), _) => frame_items.push(TraceFrame {
+                call_place: None,
+                call_text: read_text(call_text),
+            }),
+            (None, Some(TraceFrame { call_place: Some(_), call_text })) => {
+                call_text.push('\0');
+                call_text.push_str(&String::from_utf8_lossy(frame_text));
+            }
+            (None, _) => frame_items.push(TraceFrame {
+                call_place: Some((String::new(), PLACED_FRAMES_LINE)),
+                call_text: read_text(frame_text),
+            }),
+        }
+    }
+    InstructionFailure::RunStopped(RunStop::PhpFatal(Box::new(FatalReport::create_written(
+        (head_bytes, tail_bytes),
+        frame_items,
+        has_place_mark,
+    ))))
+}
+
+/// With no path, the line that says that a [`TraceFrame`]'s text has frames
+/// with their places.
+const PLACED_FRAMES_LINE: u32 = 1;
+
+/// The failure of a call of one of the program's functions, or of a
+/// function of an extension (`is_extension`): the message it left at
+/// [`MESSAGE_ADDRESS`] (`runtime/stop_reports.rs` reads one the same way),
+/// or the report of the error that ended it, for the code from `eval` that
+/// called it.
 #[cold]
-fn read_extension_failure(message_length: u64) -> InstructionFailure {
+fn read_call_failure(
+    message_length: u64,
+    (is_extension, call_rule): (bool, CallRule),
+) -> InstructionFailure {
+    if message_length == KEPT_REPORT_LENGTH {
+        let [head_bytes, frame_bytes, tail_bytes] = find_eval_state().kept_report_items.take();
+        // Only the messages of these two errors name the call's place, and
+        // none of the script's own texts is in them.
+        let has_place_mark = head_bytes.contains(&STOP_PLACE_MARK)
+            && [&b"Uncaught TypeError: "[..], b"Uncaught ArgumentCountError: "]
+                .iter()
+                .any(|error_start| head_bytes.starts_with(error_start));
+        return read_written_report(head_bytes, &frame_bytes, tail_bytes, has_place_mark);
+    }
     // Safety: the address of the message just written, that many bytes.
     let message_bytes = unsafe {
         core::slice::from_raw_parts(
@@ -985,22 +1051,26 @@ fn read_extension_failure(message_length: u64) -> InstructionFailure {
     if stop_kind == OWN_LIMIT_KIND {
         return InstructionFailure::DescribedFailure(read_text(message_rest));
     }
+    // A function of code from `eval` that the extension's function called:
+    // the report has that call's frame too.
+    // Safety: the bytes of a report stay.
     if stop_kind == BEGUN_REPORT_KIND
-        && let Some(mut fatal_report) = find_eval_state().begun_report.take()
-        && let Some((&address_bytes, length_bytes)) = message_rest.split_first_chunk::<8>()
-        && let Some(&length_bytes) = length_bytes.first_chunk::<8>()
+        && let Some((report_bytes, head_number)) = unsafe { read_begun_report(message_rest) }
+        && let Some((head_bytes, head_rest)) =
+            report_bytes.split_at_checked((head_number >> 1) as usize)
     {
-        // Safety: the bytes of a report stay.
-        let report_bytes = unsafe {
-            core::slice::from_raw_parts(
-                u64::from_le_bytes(address_bytes) as *const u8,
-                u64::from_le_bytes(length_bytes) as usize,
-            )
-        };
-        // The extension's function added its frame, after a mark.
-        let last_frame = report_bytes.rsplit(|&report_byte| report_byte == 0).next().unwrap_or_default();
-        fatal_report.add_extension_call(read_text(last_frame.get(1..).unwrap_or_default()));
-        return InstructionFailure::RunStopped(RunStop::PhpFatal(fatal_report));
+        let tail_rest = head_rest.get(1..).unwrap_or_default();
+        let tail_length = tail_rest
+            .iter()
+            .position(|&tail_byte| tail_byte == 0)
+            .unwrap_or(tail_rest.len());
+        let (tail_bytes, frame_bytes) = tail_rest.split_at(tail_length);
+        return read_written_report(
+            head_bytes.to_vec(),
+            frame_bytes,
+            tail_bytes.to_vec(),
+            head_number & 1 != 0,
+        );
     }
     let mut error_place = None;
     if stop_kind == FEW_ARGUMENTS_KIND
@@ -1024,6 +1094,24 @@ fn read_extension_failure(message_length: u64) -> InstructionFailure {
         Some(frame_offset) => (&message_rest[..frame_offset], Some(&message_rest[frame_offset + 1..])),
         None => (message_rest, None),
     };
+    if stop_kind == FEW_ARGUMENTS_KIND && !is_extension {
+        let (head_words, tail_words) = split_place_words(text_bytes);
+        let mut error_message = read_text(head_words);
+        // A call PHP makes itself has no place.
+        if call_rule != CallRule::InternalCall && head_words.len() != text_bytes.len() {
+            error_message.push_str(" in ");
+            error_message.push(char::from(STOP_PLACE_MARK));
+        }
+        error_message.push_str(&read_text(tail_words));
+        return InstructionFailure::RunStopped(RunStop::PhpFatal(Box::new(
+            FatalReport::create_refused(
+                ThrownClass::ArgumentCountError,
+                error_message,
+                error_place.unwrap_or_default(),
+                frame_bytes.map(read_text).unwrap_or_default(),
+            ),
+        )));
+    }
     InstructionFailure::ThrownError(Box::new(ThrownError::create_placed(
         thrown_class,
         read_text(text_bytes),
@@ -1666,8 +1754,7 @@ fn create_eval_state() -> &'static EvalState {
                 running_kind: Cell::new(0),
                 table_name_items: RefCell::new(Vec::new()),
                 site_text_items: RefCell::new(Vec::new()),
-                waiting_message_length: Cell::new(0),
-                begun_report: RefCell::new(None),
+                kept_report_items: RefCell::new([const { Vec::new() }; 3]),
             last_called: RefCell::new(None),
             });
             *state_field = Box::into_raw(eval_state);
@@ -1882,12 +1969,6 @@ pub fn report_memory_failure() -> ! {
 /// adds the place and the frames of the compiled calls
 /// (`runtime/stop_reports.rs`).
 fn handle_failure(instruction_failure: InstructionFailure) -> u64 {
-    // A compiled function the code called could not start: its message
-    // is at MESSAGE_ADDRESS already.
-    let waiting_length = find_eval_state().waiting_message_length.replace(0);
-    if waiting_length != 0 {
-        return waiting_length;
-    }
     match instruction_failure {
         InstructionFailure::RunStopped(RunStop::ScriptFailure(script_error)) => {
             report_error(&script_error)
@@ -1944,6 +2025,7 @@ fn handle_failure(instruction_failure: InstructionFailure) -> u64 {
                 declared_place.unwrap_or_default(),
             ));
             fatal_report.thrown_class = Some(ThrownClass::ArgumentCountError);
+            fatal_report.has_place_mark = true;
             fatal_report.frame_items.push(TraceFrame {
                 call_place: None,
                 call_text: call_frame,
@@ -1979,10 +2061,56 @@ fn keep_message_items(message_items: Vec<(i64, String)>) {
 
 /// The report the interpreter began, for the compiled code to end with
 /// its frames: [`BEGUN_REPORT_KIND`], then the address and the length of
-/// its bytes, which stay (the program ends): the report's head, a 0
-/// byte, its tail, then each frame after a 0 byte, a frame whose place
-/// the compiled code knows starting with byte 3.
-fn write_begun_report(fatal_report: Box<FatalReport>) -> u64 {
+/// its bytes, which stay (the program ends), and twice the length of the
+/// report's head, one more when the head has [`STOP_PLACE_MARK`]. The bytes
+/// are the head (without what each output starts a fatal error with), a 0
+/// byte, the tail, then each frame after a 0 byte, a frame whose place
+/// the compiled code knows starting with [`PLACE_FRAME_MARK`].
+fn write_begun_report(mut fatal_report: Box<FatalReport>) -> u64 {
+    let (mut report_bytes, tail_bytes) = match fatal_report.written_texts.take() {
+        Some(written_texts) => written_texts,
+        None => create_report_texts(&fatal_report),
+    };
+    let head_number = (report_bytes.len() as u64) << 1 | u64::from(fatal_report.has_place_mark);
+    report_bytes.push(0);
+    report_bytes.extend_from_slice(&tail_bytes);
+    // With no memory left, PHP shows only the call that ran.
+    let frame_limit = if fatal_report.thrown_class.is_none()
+        && crate::value_rules::check_exhausted_message(fatal_report.error_message.as_bytes())
+    {
+        1
+    } else {
+        usize::MAX
+    };
+    for (frame_index, trace_frame) in fatal_report.frame_items.iter().take(frame_limit).enumerate() {
+        report_bytes.push(0);
+        match &trace_frame.call_place {
+            Some((call_file, PLACED_FRAMES_LINE)) if call_file.is_empty() => {}
+            Some((call_file, _)) if call_file.is_empty() => {
+                report_bytes.extend_from_slice(b"[internal function]: ");
+            }
+            Some((call_file, call_line)) => {
+                let mut place_text = String::new();
+                let _ = write_lossy_path(call_file.as_bytes(), &mut place_text);
+                let _ = write!(place_text, "({call_line}): ");
+                report_bytes.extend_from_slice(place_text.as_bytes());
+            }
+            None => report_bytes.push(PLACE_FRAME_MARK),
+        }
+        report_bytes.extend_from_slice(shorten_first_frame(frame_index, trace_frame.call_text.as_bytes()));
+    }
+    let report_bytes = report_bytes.leak();
+    write_message(|message_writer| {
+        message_writer.write_char(char::from(BEGUN_REPORT_KIND))?;
+        message_writer.write_bytes(&(report_bytes.as_ptr() as u64).to_le_bytes())?;
+        message_writer.write_bytes(&(report_bytes.len() as u64).to_le_bytes())?;
+        message_writer.write_bytes(&head_number.to_le_bytes())
+    })
+}
+
+/// The text of the report of an error in the code, before and after its
+/// frames.
+fn create_report_texts(fatal_report: &FatalReport) -> (Vec<u8>, Vec<u8>) {
     let mut head_text = String::new();
     let _ = write_fatal_report(
         fatal_report.thrown_class,
@@ -1999,52 +2127,19 @@ fn write_begun_report(fatal_report: Box<FatalReport>) -> u64 {
     // Looked for byte by byte: Rust's own search for a string would come to
     // this piece for it.
     let main_line = b"#0 {main}\n";
-    let main_offset = head_text
-        .as_bytes()
+    let head_bytes = head_text.as_bytes();
+    let head_bytes = head_bytes.strip_prefix(b"\nFatal error: ").unwrap_or(head_bytes);
+    // The last one: the message may have the same words.
+    let main_offset = head_bytes
         .windows(main_line.len())
-        .position(|head_bytes| head_bytes == main_line);
-    let (head_part, tail_part) = match main_offset {
+        .rposition(|line_bytes| line_bytes == main_line);
+    match main_offset {
         Some(main_offset) => (
-            &head_text[..main_offset],
-            &head_text[main_offset + main_line.len()..],
+            head_bytes[..main_offset].to_vec(),
+            head_bytes[main_offset + main_line.len()..].to_vec(),
         ),
-        None => (head_text.as_str(), ""),
-    };
-    let mut report_bytes = Vec::new();
-    report_bytes.extend_from_slice(head_part.as_bytes());
-    report_bytes.push(0);
-    report_bytes.extend_from_slice(tail_part.as_bytes());
-    // With no memory left, PHP shows only the call that ran.
-    let frame_limit = if fatal_report.thrown_class.is_none()
-        && crate::value_rules::check_exhausted_message(fatal_report.error_message.as_bytes())
-    {
-        1
-    } else {
-        usize::MAX
-    };
-    for (frame_index, trace_frame) in fatal_report.frame_items.iter().take(frame_limit).enumerate() {
-        report_bytes.push(0);
-        match &trace_frame.call_place {
-            Some((call_file, _)) if call_file.is_empty() => {
-                report_bytes.extend_from_slice(b"[internal function]: ");
-            }
-            Some((call_file, call_line)) => {
-                let mut place_text = String::new();
-                let _ = write_lossy_path(call_file.as_bytes(), &mut place_text);
-                let _ = write!(place_text, "({call_line}): ");
-                report_bytes.extend_from_slice(place_text.as_bytes());
-            }
-            None => report_bytes.push(3),
-        }
-        report_bytes.extend_from_slice(shorten_first_frame(frame_index, trace_frame.call_text.as_bytes()));
+        None => (head_bytes.to_vec(), Vec::new()),
     }
-    let report_bytes = report_bytes.leak();
-    find_eval_state().begun_report.replace(Some(fatal_report));
-    write_message(|message_writer| {
-        message_writer.write_char(char::from(BEGUN_REPORT_KIND))?;
-        message_writer.write_bytes(&(report_bytes.as_ptr() as u64).to_le_bytes())?;
-        message_writer.write_bytes(&(report_bytes.len() as u64).to_le_bytes())
-    })
 }
 
 /// Reports an error that has its place, as interpreter mode words it.

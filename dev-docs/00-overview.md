@@ -302,8 +302,6 @@ What differs from PHP, in both modes, until a later story or epic:
 - a warning in a statement over several lines can name another line of
   that statement: of `echo eval('...'), ";";` with code over several
   lines, PHP names the first line and nphp the last;
-- in a compiled program, a stack trace through code from `eval` that
-  calls the script's functions misses the frames of those calls;
 - `call_user_func` given to `register_shutdown_function()`: an error
   in the function it calls misses the frame of `call_user_func` itself
   in the stack trace;
@@ -659,6 +657,12 @@ runtime of its own:
   `getrandom` system call;
 - the same run-time error messages and exit code (255) as interpreter
   mode, after it writes what the script printed before;
+- an error in a function that code from `eval` called is not printed
+  where it happens: only the interpreter that runs the code knows the
+  call's place and the frames around it. The runtime hands it the report
+  (`EvalGuard` in `crates/nphp/runtime/call_places.rs`), the program goes
+  back to that call, and the report travels out through each `eval`,
+  which adds its frames, as in interpreter mode;
 - a web server (below).
 
 ## The web servers
@@ -2101,6 +2105,9 @@ reference; `reference_sums.php` for sums of references;
 `array_index_numbers.php` for ranges from `-0.0` and columns whose index
 is a float or a boolean; and `array_joined_steps.php` for the steps that
 join a call with what comes after it),
+the stack traces of errors in functions code from `eval` calls
+(`eval_call_trace.php`, `eval_nested_trace.php`, `eval_call_places.php`
+and `eval_few_values.php`),
 and every form of `if`, `while`, `for`, comments and `echo`. A test runs
 each with `php -n` 8.5.13 and with nphp in both modes, and nphp must
 print the same bytes, on the output and on the error output, PHP's

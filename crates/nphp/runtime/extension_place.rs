@@ -29,8 +29,8 @@ use crate::php_messages::{ThrownClass, write_call_frame};
 use crate::program_settings::read_config_entry;
 use crate::text_heap::{TextBlock, find_text_bytes};
 use crate::value_cells::{
-    BEGUN_REPORT_KIND, FATAL_KIND, FEW_ARGUMENTS_KIND, STOP_PLACE_MARK, USER_CALL_MARK, UserCall, ValueCell, allocate_uncounted, append_frame_text, split_marked_frames,
-    find_stop_kind, keep_message as keep_program_message, release_uncounted, view_cell, write_failure, write_message, write_stop, MessageWriter,
+    BEGUN_REPORT_KIND, FATAL_KIND, FEW_ARGUMENTS_KIND, USER_CALL_MARK, UserCall, ValueCell, add_begun_frame, allocate_uncounted, append_frame_text, split_marked_frames, split_place_words,
+    find_stop_kind, keep_message as keep_program_message, release_uncounted, view_cell, write_failure, write_stop, MessageWriter,
 };
 use crate::value_types::CallRule;
 use crate::value_rules::{
@@ -551,7 +551,8 @@ fn add_outer_frame(message_length: u64, is_internal: bool, write_outer: WriteFra
     };
     let (stop_kind, message_rest) = copied_message.view_parts();
     if stop_kind == BEGUN_REPORT_KIND {
-        return add_begun_frame(message_rest, write_outer).unwrap_or(message_length);
+        // Safety: the piece for `eval` wrote the message.
+        return unsafe { add_begun_frame(message_rest, write_outer) }.unwrap_or(message_length);
     }
     // Of too few values, the place's address ends the message.
     let tail_length = if stop_kind == FEW_ARGUMENTS_KIND { 9 } else { 0 };
@@ -586,58 +587,6 @@ fn add_outer_frame(message_length: u64, is_internal: bool, write_outer: WriteFra
         message_writer.write_bytes(tail_bytes)
     })
 }
-
-/// As [`add_outer_frame`], for a report the piece for `eval` began, whose
-/// address and length the message gives.
-fn add_begun_frame(message_rest: &[u8], write_outer: WriteFrame<'_>) -> Option<u64> {
-    let (address_bytes, length_bytes) = message_rest.split_first_chunk::<8>()?;
-    let length_bytes = length_bytes.first_chunk::<8>()?;
-    // Safety: the piece for `eval` leaked these bytes for the report.
-    let report_bytes = unsafe {
-        core::slice::from_raw_parts(
-            u64::from_le_bytes(*address_bytes) as *const u8,
-            u64::from_le_bytes(*length_bytes) as usize,
-        )
-    };
-    let frame_offset = report_bytes.iter().rposition(|&report_byte| report_byte == 0)?;
-    let frame_bytes = report_bytes[frame_offset + 1..].strip_prefix(&[PLACE_FRAME_MARK])?;
-    let (report_head, report_tail) = split_place_words(&report_bytes[..=frame_offset]);
-    let marked_length = write_message(|message_writer| {
-        message_writer.write_bytes(report_head)?;
-        message_writer.write_bytes(report_tail)?;
-        message_writer.write_bytes(b"[internal function]: ")?;
-        message_writer.write_bytes(frame_bytes)?;
-        message_writer.write_bytes(&[0, PLACE_FRAME_MARK])?;
-        write_outer(message_writer)
-    });
-    // It stays: the script ends with it.
-    let marked_report = core::mem::ManuallyDrop::new(CopiedMessage::create_copy(marked_length)?);
-    // Safety: the block has the report's bytes.
-    let report_start = unsafe { find_text_bytes(marked_report.message_block) } as u64;
-    Some(write_stop(BEGUN_REPORT_KIND, |message_writer| {
-        message_writer.write_bytes(&report_start.to_le_bytes())?;
-        message_writer.write_bytes(&marked_length.to_le_bytes())
-    }))
-}
-
-/// The text of an error of too few values, without the place of the call:
-/// PHP gives none for a call it makes itself.
-fn split_place_words(text_bytes: &[u8]) -> (&[u8], &[u8]) {
-    const PLACE_WORDS: [u8; 5] = [b' ', b'i', b'n', b' ', STOP_PLACE_MARK];
-    text_bytes
-        .windows(PLACE_WORDS.len())
-        .position(|text_window| text_window == PLACE_WORDS)
-        .map_or((text_bytes, &[]), |words_offset| {
-            (
-                &text_bytes[..words_offset],
-                &text_bytes[words_offset + PLACE_WORDS.len()..],
-            )
-        })
-}
-
-/// What starts a frame whose place the compiled code gives, in a report
-/// the piece for `eval` began (`runtime/eval_glue.rs`).
-const PLACE_FRAME_MARK: u8 = 3;
 
 /// The extensions nphp has.
 ///

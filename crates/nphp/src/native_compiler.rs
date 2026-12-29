@@ -38,20 +38,21 @@ use crate::key_texts::{is_packed_word, pack_key_bytes};
 use crate::native_layout::{
     ARRAY_CALL_FIELD, ARRAY_TAG, ARRAYS_RUNTIME_ADDRESS, BUILT_IN_MEMORY_LIMIT, CALL_RULE_FIELD,
     CALL_TRACE_SIZE, CALLED_CLOSURE_FIELD, CELL_SIZE, CELL_TAG_OFFSET, CODE_ADDRESS,
-    CODE_END_ADDRESS, DATA_ADDRESS, ERROR_LEVEL_FIELD, EVAL_LINKS_FIELD, EVAL_LINKS_SIZE,
-    EVAL_RUNTIME_ADDRESS, EXIT_STATUS_FIELD, EXTENSION_NAME_INDEX, EXTENSION_RECORD_LINE,
-    EXTENSION_TABLE_FIELD, FAILED_CALL_TAG, FALSE_TAG, FLOAT_TAG, FUNCTION_ENTRIES_START,
-    FUNCTION_ENTRY_SIZE, FUNCTION_FILTER_SIZE, GIVEN_COUNT_SLOT, GLOBAL_BASE_FIELD,
-    GLOBAL_TABLE_FIELD, GLOBAL_USE_FIELD, HANDLER_CALL_FIELD, HEAP_STATE_FIELD, HEAP_STATE_SIZE,
-    HIDDEN_NAME_LENGTH, INCLUDE_COUNT_FIELD, INCLUDE_MARKS_FIELD, INCLUDE_TABLE_FIELD,
-    INCLUDE_TOP_FIELD, INTEGER_TAG, INTERNAL_PLACE_FLAG, LINKS_GLOBALS_USE, MAKES_REFERENCES_USE,
-    MEMORY_LIMIT_FIELD, MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS, NULL_TAG, NUMBER_CALL_FIELD,
-    NUMBERS_RUNTIME_ADDRESS, OUTPUT_LINK_FIELD, PENDING_FIELD, PLACE_PATH_OFFSET, POWER_PATH_FIELD,
-    REACHES_GLOBALS_USE, RETURN_CELL_FIELD, ROOT_BUFFER_SIZE, RUNTIME_ADDRESS, SEEDED_STATE_FIELD,
-    SETTINGS_BLOCK_FIELD, SHARED_PARAMETER_FLAG, SHARED_REST_FLAG, SHARED_RESULT_FLAG,
-    SHOW_RULE_FIELD, SPARE_CELL_FIELD, STACK_MARGIN_SIZE, STATIC_COUNT, STORE_TAG,
-    STRICT_CALL_FACT, STRICT_PLACE_FLAG, STRICT_SCOPE_USE, TEXT_HEADER_SIZE, TEXT_LENGTH_OFFSET,
-    TEXT_TAG, TIME_PENDING_FIELD, TRACE_TABLE_FIELD, TRUE_TAG, TYPES_RUNTIME_ADDRESS, UNSET_TAG,
+    CODE_END_ADDRESS, DATA_ADDRESS, ERROR_LEVEL_FIELD, EVAL_GUARD_FIELD, EVAL_LINKS_FIELD,
+    EVAL_LINKS_SIZE, EVAL_RUNTIME_ADDRESS, EXIT_STATUS_FIELD, EXTENSION_NAME_INDEX,
+    EXTENSION_RECORD_LINE, EXTENSION_TABLE_FIELD, FAILED_CALL_TAG, FALSE_TAG, FLOAT_TAG,
+    FUNCTION_ENTRIES_START, FUNCTION_ENTRY_SIZE, FUNCTION_FILTER_SIZE, GIVEN_COUNT_SLOT,
+    GLOBAL_BASE_FIELD, GLOBAL_TABLE_FIELD, GLOBAL_USE_FIELD, HANDLER_CALL_FIELD, HEAP_STATE_FIELD,
+    HEAP_STATE_SIZE, HIDDEN_NAME_LENGTH, INCLUDE_COUNT_FIELD, INCLUDE_MARKS_FIELD,
+    INCLUDE_TABLE_FIELD, INCLUDE_TOP_FIELD, INTEGER_TAG, INTERNAL_PLACE_FLAG, LINKS_GLOBALS_USE,
+    MAKES_REFERENCES_USE, MEMORY_LIMIT_FIELD, MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS, NULL_TAG,
+    NUMBER_CALL_FIELD, NUMBERS_RUNTIME_ADDRESS, OUTPUT_LINK_FIELD, PENDING_FIELD,
+    PLACE_PATH_OFFSET, POWER_PATH_FIELD, REACHES_GLOBALS_USE, RETURN_CELL_FIELD, ROOT_BUFFER_SIZE,
+    RUNTIME_ADDRESS, SEEDED_STATE_FIELD, SETTINGS_BLOCK_FIELD, SHARED_PARAMETER_FLAG,
+    SHARED_REST_FLAG, SHARED_RESULT_FLAG, SHOW_RULE_FIELD, SPARE_CELL_FIELD, STACK_MARGIN_SIZE,
+    STATIC_COUNT, STORE_TAG, STRICT_CALL_FACT, STRICT_PLACE_FLAG, STRICT_SCOPE_USE,
+    TEXT_HEADER_SIZE, TEXT_LENGTH_OFFSET, TEXT_TAG, TIME_PENDING_FIELD, TRACE_TABLE_FIELD,
+    TRUE_TAG, TYPES_RUNTIME_ADDRESS, UNSET_TAG,
 };
 use crate::number_functions::BELOW_HALF_BITS;
 use crate::php_messages::{E_ALL, E_WARNING, SILENCE_MASK, ThrownClass};
@@ -1258,6 +1259,9 @@ const SAVED_FOURTH_FIELD: u32 = 64;
 const IN_ERROR_FIELD: u32 = 72;
 /// How many calls are running.
 const CALL_DEPTH_FIELD: u32 = 120;
+/// What the call gives that code from `eval` made of a function in which
+/// an error ended the script (`runtime/call_places.rs`).
+const KEPT_REPORT_LENGTH: i64 = -1;
 const _: () = assert!(HEAP_STATE_FIELD >= SERVER_FIELDS_END);
 const OUTPUT_BUFFER_FIELD: u32 = HEAP_STATE_FIELD + HEAP_STATE_SIZE;
 const OUTPUT_BUFFER_SIZE: u32 = 64 * 1024;
@@ -2900,7 +2904,8 @@ impl NativeCompiler<'_> {
     /// the place, rcx = the frame, r8 = [`MARKED_MESSAGE`]'s flag): PHP's
     /// report after the output, then exit 255, or the end `exit` asked
     /// for, with its status (a request ends as when its script ends: PHP
-    /// shows its errors); one of nphp's own limits
+    /// shows its errors); an error in a function code from `eval` called
+    /// goes back to that call, which gives -1; one of nphp's own limits
     /// is nphp's message on stderr, as before.
     fn emit_report_stop(&mut self) {
         let routine_label = self.find_label(self.runtime_labels.report_stop);
@@ -2940,6 +2945,18 @@ impl NativeCompiler<'_> {
         assembler.place_label(server_label);
         assembler.emit_jump(finish_label);
         assembler.place_label(own_label);
+        // A call code from `eval` made takes the error: back to where the
+        // call returns to, just below the stack it keeps
+        // (`emit_eval_routines`).
+        let limit_label = assembler.create_label();
+        assembler.emit_compare_constant(RAX_REGISTER, 2);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, limit_label);
+        assembler.emit_load_memory(RCX_REGISTER, EVAL_GUARD_FIELD);
+        assembler.emit_bytes(&[0x48, 0x8B, 0x21]); // mov rsp, [rcx]
+        assembler.emit_move_stack(8, false);
+        assembler.emit_load_constant(RAX_REGISTER, KEPT_REPORT_LENGTH);
+        assembler.emit_return();
+        assembler.place_label(limit_label);
         self.emit_error_start();
         let assembler = &mut self.code_assembler;
         assembler.emit_load_memory(RDI_REGISTER, SAVED_SECOND_FIELD);
@@ -9466,8 +9483,9 @@ impl NativeCompiler<'_> {
     /// - report_failure(rdi = message, rsi = length), a C function that
     ///   doesn't return;
     /// - call_function(rdi = a function's number, rsi = the first of the
-    ///   values' cells, rdx = how many), a C function: what the function
-    ///   gives is in the return cell.
+    ///   values' cells, rdx = how many, rcx = what the call keeps, for an
+    ///   error in the function: `EvalGuard` in `runtime/call_places.rs`), a
+    ///   C function: what the function gives is in the return cell.
     fn emit_eval_routines(&mut self, bytecode_program: &BytecodeProgram) {
         let eval_labels = self.eval_labels.expect("the code uses eval");
         let table_offset = self.find_function_table(bytecode_program);
@@ -9530,6 +9548,7 @@ impl NativeCompiler<'_> {
         // From here as from a block, whose stack the function's block
         // counts on (`CodeAssembler::begin_body`): 8 more bytes.
         assembler.emit_push(RDI_REGISTER);
+        assembler.emit_bytes(&[0x48, 0x89, 0x21]); // mov [rcx], rsp
         assembler.emit_call(eval_labels.function_dispatch);
         self.add_trace_entry(EVAL_KIND, 0);
         let assembler = &mut self.code_assembler;

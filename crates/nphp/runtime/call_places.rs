@@ -70,6 +70,37 @@ pub const HANDLER_KIND: u64 = 3;
 /// code from `eval`, which kept who calls at [`CALL_RULE_ADDRESS`].
 pub const EVAL_KIND: u64 = 5;
 
+/// What a call keeps that code from `eval` makes of a function of the
+/// script, at [`crate::native_layout::EVAL_GUARD_ADDRESS`] while it runs. An
+/// error in the function has the interpreters' frames in its stack trace
+/// too, which only they know: `runtime/stop_reports.rs` hands them the
+/// report instead of printing it, and the compiled code goes back to the
+/// call, which gives [`KEPT_REPORT_LENGTH`].
+#[repr(C)]
+pub struct EvalGuard {
+    /// The stack where the call is made, which the compiled code writes.
+    pub stack_pointer: u64,
+    /// Takes the next bytes of a part of the report (a [`ReportPart`]'s
+    /// number, the bytes, how many).
+    pub keep_routine: unsafe extern "C" fn(u64, *const u8, u64),
+}
+
+/// In place of the length of a message: the report of the error is in the
+/// parts [`EvalGuard::keep_routine`] took.
+pub const KEPT_REPORT_LENGTH: u64 = u64::MAX;
+
+/// The parts of a report code from `eval` has a share in, in the order they
+/// are written: the message with its place, up to the frames; each frame
+/// after a 0 byte, one whose place is not known yet starting with
+/// [`crate::value_cells::PLACE_FRAME_MARK`]; what follows the frames.
+#[derive(Clone, Copy, PartialEq)]
+#[repr(u64)]
+pub enum ReportPart {
+    ReportHead = 0,
+    CallFrames = 1,
+    ReportTail = 2,
+}
+
 /// The name of a call of `call_user_func`, and where its values are.
 pub type UserValues = (&'static str, *const ValueCell, usize);
 

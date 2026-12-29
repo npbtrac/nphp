@@ -195,15 +195,15 @@ unsafe fn write_refused_type(
             if inline_record.is_null() {
                 find_origin_place(frame_pointer)
             } else {
-                Some(read_inline_place(inline_record))
+                OriginPlace::KnownPlace(read_inline_place(inline_record))
             }
         };
         let refused_value = RefusedValue::GivenArgument {
             argument_number: check_record.argument_number,
             parameter_name,
             call_place: match place_item {
-                Some(_) => CallPlace::MarkByte(STOP_PLACE_MARK),
-                None => CallPlace::PhpItself,
+                OriginPlace::NoPlace => CallPlace::PhpItself,
+                _ => CallPlace::MarkByte(STOP_PLACE_MARK),
             },
         };
         let mut place_writer = PlaceWriter {
@@ -247,7 +247,7 @@ pub unsafe extern "C" fn nphp_refuse_few(type_record: *const TypeRecord, frame_p
         write!(place_writer, "Too few arguments to function ")?;
         write_lossy_text(function_name, &mut place_writer)?;
         write!(place_writer, "(), {} passed", check_record.argument_number - 1)?;
-        if place_item.is_some() {
+        if !matches!(place_item, OriginPlace::NoPlace) {
             place_writer.write_str(" in ")?;
             place_writer.write_str(char::from(STOP_PLACE_MARK).encode_utf8(&mut [0; 4]))?;
         }
@@ -259,20 +259,37 @@ pub unsafe extern "C" fn nphp_refuse_few(type_record: *const TypeRecord, frame_p
     })
 }
 
-/// The path below the root and the line of the code that called the
-/// function of this frame, when a compiled program's does.
+/// Where the call of a function was made, for the message of an error.
+#[derive(Clone, Copy)]
+enum OriginPlace<'record> {
+    /// The path below the root and the line of the script's code.
+    KnownPlace((&'record [u8], u32)),
+    /// Code from `eval`: the interpreter that runs it puts the place where
+    /// the message has [`STOP_PLACE_MARK`].
+    EvalPlace,
+    /// PHP itself made the call.
+    NoPlace,
+}
+
+/// Where the call of the function of this frame was made.
 ///
 /// # Safety
 /// As [`find_call_origin`].
-unsafe fn find_origin_place<'record>(frame_pointer: u64) -> Option<(&'record [u8], u32)> {
+unsafe fn find_origin_place<'record>(frame_pointer: u64) -> OriginPlace<'record> {
     // Safety: as this function's contract; the place is one nphp wrote.
     unsafe {
         match find_call_origin(frame_pointer) {
             CallOrigin::ScriptCode(call_place) => {
                 let (call_line, call_part, _) = read_place(call_place);
-                Some((call_part, call_line))
+                OriginPlace::KnownPlace((call_part, call_line))
             }
-            CallOrigin::EvalCode | CallOrigin::PhpFunction => None,
+            CallOrigin::EvalCode
+                if CallRule::find_rule(*(CALL_RULE_ADDRESS as *const u64))
+                    != CallRule::InternalCall =>
+            {
+                OriginPlace::EvalPlace
+            }
+            CallOrigin::EvalCode | CallOrigin::PhpFunction => OriginPlace::NoPlace,
         }
     }
 }
@@ -281,13 +298,15 @@ unsafe fn find_origin_place<'record>(frame_pointer: u64) -> Option<(&'record [u8
 /// [`STOP_PLACE_MARK`], its path marked.
 struct PlaceWriter<'message> {
     message_writer: &'message mut crate::value_cells::MessageWriter,
-    place_item: Option<(&'message [u8], u32)>,
+    place_item: OriginPlace<'message>,
 }
 
 impl Write for PlaceWriter<'_> {
     fn write_str(&mut self, written_text: &str) -> core::fmt::Result {
         match self.place_item {
-            Some((call_part, call_line)) if written_text.as_bytes() == [STOP_PLACE_MARK] => {
+            OriginPlace::KnownPlace((call_part, call_line))
+                if written_text.as_bytes() == [STOP_PLACE_MARK] =>
+            {
                 self.message_writer.write_bytes(&[PATH_START])?;
                 self.message_writer.write_bytes(call_part)?;
                 self.message_writer.write_bytes(&[PATH_END])?;

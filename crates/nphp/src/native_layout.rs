@@ -51,6 +51,13 @@ pub const EVAL_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x1000_0000 + 0x20_0000;
 /// Where the program's own code and constant data may end.
 pub const CODE_END_ADDRESS: u64 = EVAL_RUNTIME_ADDRESS;
 
+/// The address of what the innermost call keeps that code from `eval` makes
+/// of a function of the script (`EvalGuard` in `runtime/call_places.rs`):
+/// an error in the function goes there; 0 while no such call runs. It is
+/// one of the free words before [`RETURN_CELL_FIELD`].
+pub const EVAL_GUARD_FIELD: u32 = 80;
+pub const EVAL_GUARD_ADDRESS: u64 = DATA_ADDRESS + EVAL_GUARD_FIELD as u64;
+const _: () = assert!(EVAL_GUARD_FIELD + 8 <= RETURN_CELL_FIELD);
 /// The fields of the program's memory for `eval`, from the first one
 /// that runs: the routine that finds a function code from `eval`
 /// declared ([`EVAL_FIND_FIELD`]), the one that calls it
