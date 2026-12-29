@@ -3648,12 +3648,31 @@ fn list_parameter_functions(
     parameter_function_map
 }
 
+/// The body a call of the function at `function_index` copies here, if it
+/// has one. A compiled program copies none of code from `eval` or a file it
+/// finds when it runs: few such functions are called again and again by the
+/// very code that declares them, and what copies them is 35 KiB of code.
+fn view_copied_body(
+    body_items: &[Option<InlineBody>],
+    function_index: usize,
+) -> Option<&InlineBody> {
+    if cfg!(nphp_runtime) {
+        return None;
+    }
+    body_items.get(function_index)?.as_ref()
+}
+
 /// The body a call copies, for each function by index.
 fn find_inline_bodies(
     script_program: &ScriptProgram,
     #[cfg_attr(nphp_runtime, allow(unused_mut))] shared_slot_map: &mut SharedSlotMap,
     block_compiler: &mut BlockCompiler,
 ) -> Vec<Option<InlineBody>> {
+    if cfg!(nphp_runtime) {
+        return core::iter::repeat_with(|| None)
+            .take(script_program.function_items.len())
+            .collect();
+    }
     let may_change_in_place = script_program.unset_scope.may_change_in_place()
         || script_program.function_items.iter().any(|script_function| {
             script_function
@@ -8095,6 +8114,10 @@ impl BlockCompiler {
         self.variable_count = function_body.variable_names.count_names() as u32;
         self.current_file_index = function_body.file_index;
         self.is_compiling_body = true;
+        if let Some(read_slots) = &mut self.named_read_slots {
+            // The checks of the parameters let go of what they read.
+            read_slots.clear();
+        }
         self.mark_parameters(function_body.parameter_items.len() as u32);
         for captured_variable in &function_body.captured_items {
             if captured_variable.is_set {
@@ -8403,10 +8426,7 @@ impl BlockCompiler {
         else {
             if let [only_body] = body_items[..]
                 && self.current_file_index == 0
-                && matches!(
-                    self.inline_body_items.get(only_body as usize),
-                    Some(Some(_))
-                )
+                && view_copied_body(&self.inline_body_items, only_body as usize).is_some()
             {
                 self.emit_instruction(
                     CodeInstruction::CheckDeclared {
@@ -8679,7 +8699,7 @@ impl BlockCompiler {
         function_index: u32,
         argument_places: &ArgumentPlaces,
     ) -> Option<&'body InlineBody> {
-        let inline_body = body_items.get(function_index as usize)?.as_ref()?;
+        let inline_body = view_copied_body(body_items, function_index as usize)?;
         (self.current_file_index == 0
             && argument_places.is_complete()
             && inline_body.has_defaults_for(argument_places)
@@ -8746,10 +8766,8 @@ impl BlockCompiler {
     /// have none.
     fn copies_sharing_call(&self, function_index: usize, argument_count: usize) -> bool {
         let call_target = &self.call_target_items[function_index];
-        let inline_body = self
-            .inline_body_items
-            .get(call_target.function_index as usize)
-            .and_then(Option::as_ref);
+        let inline_body =
+            view_copied_body(&self.inline_body_items, call_target.function_index as usize);
         call_target.is_on_from_start
             && inline_body.is_some_and(|inline_body| {
                 inline_body.has_defaults_for(&ArgumentPlaces::list_in_order(argument_count))
@@ -9159,9 +9177,7 @@ impl BlockCompiler {
             .flatten()
             .take(MAX_NAMED_FUNCTIONS)
             .filter_map(|&function_index| {
-                self.inline_body_items
-                    .get(function_index as usize)?
-                    .as_ref()
+                view_copied_body(&self.inline_body_items, function_index as usize)
                     .filter(|inline_body| inline_body.first_value_slot.is_none())
             })
             .find(|inline_body| {
@@ -9288,7 +9304,8 @@ impl BlockCompiler {
             if self.instruction_items.len() - start_index > MAX_LOOKED_STEPS {
                 break;
             }
-            let Some(Some(inline_body)) = self.inline_body_items.get(function_index as usize)
+            let Some(inline_body) =
+                view_copied_body(&self.inline_body_items, function_index as usize)
             else {
                 continue;
             };
@@ -9571,39 +9588,32 @@ impl BlockCompiler {
         reads_late: bool,
     ) -> CallOperands {
         let mut call_operands = self.start_call_operands();
-        let mut late_items = Vec::new();
         for (argument_index, argument_value) in argument_items.iter().enumerate() {
-            let are_rest_simple = argument_items[argument_index + 1..]
-                .iter()
-                .all(|later_value| {
-                    matches!(
-                        later_value,
-                        ScriptExpression::VariableRead { .. } | ScriptExpression::ConstantValue(_)
-                    )
-                });
-            let is_changeable = argument_items[argument_index + 1..]
-                .iter()
-                .any(has_own_steps);
-            let late_compiled = if reads_late && is_changeable {
-                self.compile_late(argument_value, false)
-            } else {
-                None
+            let are_rest_plain = reads_late
+                || argument_items[argument_index + 1..]
+                    .iter()
+                    .all(|later_value| {
+                        matches!(
+                            later_value,
+                            ScriptExpression::VariableRead { .. }
+                                | ScriptExpression::ConstantValue(_)
+                        )
+                    });
+            let late_compiled = match reads_late {
+                true => self.compile_late(argument_value, false),
+                false => None,
             };
             let argument_compiled = match late_compiled {
-                Some(late_compiled) => {
-                    late_items.push(Some(late_compiled));
-                    late_compiled
-                }
+                Some(late_compiled) => late_compiled,
                 None => self.compile_value(argument_value),
             };
             self.add_call_operand(
                 &mut call_operands,
                 argument_compiled,
-                reads_late || are_rest_simple,
+                are_rest_plain,
                 line_number,
             );
         }
-        self.settle_late_reads(&late_items);
         call_operands
     }
 
@@ -9683,11 +9693,31 @@ impl BlockCompiler {
             }
             _ => false,
         };
-        let mut call_operands = self.compile_call_operands(
-            argument_items,
-            line_number,
-            is_joined || reads_values_late(function_number),
-        );
+        let reads_late = reads_values_late(function_number);
+        let mut call_operands =
+            self.compile_call_operands(argument_items, line_number, is_joined || reads_late);
+        if is_joined {
+            // The join reads them now, in their order.
+            let late_items = call_operands.argument_items.map(|part_operand| {
+                part_operand
+                    .find_operand()
+                    .map(|value_operand| CompiledValue {
+                        value_operand,
+                        read_line: 0,
+                    })
+            });
+            self.settle_late_reads(&late_items);
+        } else if reads_late && argument_items.iter().any(is_shared_read) {
+            self.settle_written_search(&mut call_operands, function_number);
+            self.emit_shared_call(
+                function_number,
+                argument_items,
+                call_operands,
+                line_number,
+                target_slot,
+            );
+            return;
+        }
         let (mut call_instruction, call_place) =
             self.create_placed_call(&mut call_operands, function_number, line_number);
         call_instruction.set_target(target_slot);
@@ -9895,6 +9925,108 @@ impl BlockCompiler {
             });
         }
         self.create_joined_parts(None, &joined_items, Some(line_number), false)
+    }
+
+    /// The end of [`Self::compile_array_function`] with a variable used
+    /// with `&` among its values: they are read now, in their order, and
+    /// one with no value changes what the call shows, as it does where the
+    /// call reads the variable itself ([`replace_operand`]).
+    #[cold]
+    #[inline(never)]
+    fn emit_shared_call(
+        &mut self,
+        function_number: i64,
+        argument_items: &[ScriptExpression],
+        mut call_operands: CallOperands,
+        line_number: u32,
+        target_slot: u32,
+    ) {
+        let last_shared = argument_items
+            .iter()
+            .rposition(is_shared_read)
+            .unwrap_or_default();
+        let mut unset_jumps = Vec::new();
+        let mut checked_items = Vec::new();
+        for (argument_index, argument_value) in argument_items[..=last_shared].iter().enumerate() {
+            let Some(value_operand) = call_operands.argument_items[argument_index].find_operand()
+            else {
+                continue;
+            };
+            let read_compiled = CompiledValue {
+                value_operand,
+                read_line: line_number,
+            };
+            let variable_slot = match argument_value {
+                ScriptExpression::VariableByName { name_value, .. } => match **name_value {
+                    ScriptExpression::SharedName {
+                        variable_slot,
+                        is_global: false,
+                    } => variable_slot as u32,
+                    _ => continue,
+                },
+                ScriptExpression::VariableRead { .. } => match value_operand {
+                    ValueOperand::SlotValue(variable_slot)
+                        if variable_slot < self.variable_count
+                            && !self.surely_set_slots.contains(&variable_slot) =>
+                    {
+                        // It warns before those after it do.
+                        let copied_value = self.copy_read_value(read_compiled, line_number);
+                        call_operands.argument_items[argument_index] =
+                            PartOperand::create_part(copied_value.value_operand)
+                                .expect("a slot is a part");
+                        variable_slot
+                    }
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            self.settle_late_reads(&[Some(read_compiled)]);
+            checked_items.push((argument_index, variable_slot));
+        }
+        let unset_number = |argument_index| match (function_number, argument_index) {
+            (NAMED_SEARCH_FUNCTION, _) => Some(UNSET_SEARCH_FUNCTION),
+            (NAMED_KEY_FUNCTION, 0) => Some(UNSET_KEY_FUNCTION),
+            _ => None,
+        };
+        let mut unset_call = None;
+        for (argument_index, variable_slot) in checked_items {
+            let Some(unset_number) = unset_number(argument_index) else {
+                continue;
+            };
+            // Goes on where the variable has a value: nothing is ever kept
+            // at this place for a default value.
+            let cache_index = self.constant_site_count;
+            self.constant_site_count += 1;
+            let start_index = self.emit_instruction(
+                CodeInstruction::StartDefault {
+                    parameter_slot: variable_slot,
+                    cache_index,
+                    is_left_out: false,
+                    target_index: 0,
+                },
+                InstructionPlace::default(),
+            );
+            unset_jumps.push(self.emit_jump());
+            self.patch_jump_here(start_index);
+            unset_call = Some(unset_number);
+        }
+        let call_place = create_place(line_number, call_operands.operand_lines);
+        self.emit_instruction(
+            call_operands.create_array_call(function_number, target_slot),
+            call_place,
+        );
+        let Some(unset_number) = unset_call else {
+            return;
+        };
+        let end_jump = self.emit_jump();
+        for unset_jump in unset_jumps {
+            self.patch_jump_here(unset_jump);
+        }
+        self.emit_instruction(
+            call_operands.create_array_call(unset_number, target_slot),
+            call_place,
+        );
+        self.patch_jump_here(end_jump);
     }
 
     /// A call of a function of an extension that the script names, with

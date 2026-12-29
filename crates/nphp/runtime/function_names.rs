@@ -141,6 +141,19 @@ pub unsafe extern "C" fn nphp_find_function(
 ) -> NumberPair {
     // Can't fail: the emitted code passes the number of a `FindKind`, a constant.
     let find_kind = FindKind::find_kind_of(find_kind as u8).expect("nphp passes a kind");
+    // Most calls by name are of a function found before.
+    // Safety: the emitted code passes a cell with a value, and the
+    // program's switches, which the found names are just before.
+    if find_kind == FindKind::VariableCall
+        && read_tag(name_cell) == TEXT_TAG
+        && let crate::value_rules::ValueView::TextBytes(name_bytes) = unsafe { view_cell(name_cell) }
+        && let Some(function_number) = unsafe { find_kept_name(name_bytes, find_kind, switch_base) }
+    {
+        return NumberPair {
+            first_number: 0,
+            second_number: function_number as u64,
+        };
+    }
     let notice_list = NoticeList::default();
     if find_kind == FindKind::ExistsCheck && read_tag(name_cell) != TEXT_TAG {
         // It is no string: PHP's error, if it is one, with the call's frame.
@@ -335,6 +348,11 @@ pub unsafe extern "C" fn nphp_resolve_call(
             0 => {}
             message_length => return message_length,
         }
+    }
+    // A function of code from `eval` checks its values itself.
+    if call_state.function_number >= EVAL_FUNCTION_BASE {
+        // Safety: as this function's contract.
+        return unsafe { call_eval_function(call_state) };
     }
     // The usual calls of the handlers' functions and of some functions
     // for settings first; the others don't pay for a call.
@@ -1584,34 +1602,39 @@ unsafe fn resolve_own_call(
             // Safety: the call state holds the call's cells, counted by check_own_count.
             return unsafe { call_setting_function(call_state, notice_list) };
         }
-        // A function code from `eval` declared: the piece for `eval` runs
-        // it now.
-        function_number if function_number >= EVAL_FUNCTION_BASE => {
-            let mut given_cell = ValueCell {
-                cell_payload: 0,
-                cell_tag: u64::from(UNSET_TAG),
-            };
-            // Safety: the function number came from the piece for `eval`, which wrote its routine's address in this field when it started; the cells are the call's.
-            let message_length = unsafe {
-                let call_routine: EvalCallRoutine =
-                    core::mem::transmute(*(EVAL_CALL_ADDRESS as *const u64));
-                call_routine(
-                    (function_number - EVAL_FUNCTION_BASE) as u64,
-                    argument_cells,
-                    call_state.argument_count,
-                    &raw mut given_cell,
-                )
-            };
-            if message_length != 0 {
-                return message_length;
-            }
-            call_state.function_number = GIVEN_VALUE;
-            call_state.argument_cells = given_cell.cell_payload;
-            call_state.argument_count = given_cell.cell_tag;
-        }
+        // Safety: the call state holds the call's cells.
+        EVAL_FUNCTION_BASE.. => return unsafe { call_eval_function(call_state) },
         _ => {}
     }
     0
+}
+
+/// Runs a function code from `eval` declared, which the piece for `eval`
+/// does now, and gives its value. 0, or the length of a failure's message.
+///
+/// # Safety
+/// The call state is of such a function, with its cells.
+#[inline(always)]
+unsafe fn call_eval_function(call_state: &mut CallState) -> u64 {
+    let mut given_cell = ValueCell {
+        cell_payload: 0,
+        cell_tag: u64::from(UNSET_TAG),
+    };
+    // Safety: the function number came from the piece for `eval`, which wrote its routine's address in this field when it started; the cells are the call's.
+    let message_length = unsafe {
+        let call_routine: EvalCallRoutine =
+            core::mem::transmute(*(EVAL_CALL_ADDRESS as *const u64));
+        call_routine(
+            (call_state.function_number - EVAL_FUNCTION_BASE) as u64,
+            call_state.argument_cells as *const ValueCell,
+            call_state.argument_count,
+            &raw mut given_cell,
+        )
+    };
+    if message_length == 0 {
+        give_value(call_state, given_cell.cell_payload, given_cell.cell_tag as u8);
+    }
+    message_length
 }
 
 /// The functions of the settings (epic 16, story 4), as interpreter
@@ -2402,6 +2425,23 @@ pub unsafe extern "C" fn nphp_find_joined_function(
             }
         }
         _ => FALL_BACK,
+    }
+}
+
+/// The function a call by name found by this name before, if it is kept.
+///
+/// # Safety
+/// The switches are the program's.
+#[inline(always)]
+unsafe fn find_kept_name(name_bytes: &[u8], find_kind: FindKind, switch_base: *const u8) -> Option<i64> {
+    if !(1..=crate::native_layout::MAX_FOUND_NAME_LENGTH).contains(&name_bytes.len()) {
+        return None;
+    }
+    // Safety: the found names are just before the switches, in the
+    // program's memory.
+    unsafe {
+        let found_store = switch_base.sub(crate::native_layout::FOUND_NAMES_SIZE as usize);
+        find_kept_function(found_store, name_bytes, find_kind)
     }
 }
 

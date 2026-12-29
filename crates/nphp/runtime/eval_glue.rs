@@ -60,10 +60,10 @@ use crate::script_error::ScriptError;
 use crate::script_program::IncludeKind;
 use crate::script_interpreter::{
     CodeSource, ErrorHandler, HandlerValue, EvalHost, EvalPlace, FatalReport, InstructionFailure,
-    MadePairs, NamedPairs, NamedValues, copy_path_text,
+    MadePairs, NamedPairs, NamedValues, QuickValues, SlotPlace, copy_path_text,
     RunStop, ShutdownCall,
     FewArguments, SharedWorld, ThrownError, TraceFrame, call_eval_function, find_eval_parameter,
-    describe_function_failure, run_eval_in,
+    describe_function_failure, find_quick_value, read_given_arguments, run_eval_in, run_quick_function, GivenArgument, QuickAnswer,
 };
 use crate::call_places::read_place;
 use crate::native_layout::{CALL_RULE_ADDRESS, MESSAGE_ADDRESS};
@@ -156,6 +156,8 @@ struct EvalState {
     /// code from `eval` that called an extension's function that called
     /// the function that failed.
     begun_report: RefCell<Option<Box<FatalReport>>>,
+    /// For [`EvalState::find_called_function`].
+    last_called: RefCell<Option<CalledFunction>>,
 }
 
 /// The compiled program, as the code from `eval` sees it.
@@ -172,6 +174,81 @@ struct CompiledHost {
 }
 
 impl CompiledHost {
+    /// Calls the program's function of this name with the values of these
+    /// cells, which are let go of.
+    fn call_with_values(
+        &mut self,
+        lower_name: &[u8],
+        argument_cells: &mut [ValueCell],
+        call_rule: CallRule,
+    ) -> Result<ScriptValue, InstructionFailure> {
+        // The interpreter calls only a function `find_host_function`
+        // found, and a function of the script, once on, stays on.
+        let (function_number, is_extension) = find_eval_state().find_called_function(lower_name);
+        // Whose rules the function's types follow; the calls inside keep
+        // theirs there.
+        let rule_field = CALL_RULE_ADDRESS as *mut u64;
+        // Safety: the field is in the program's memory, which this one
+        // thread reads and writes.
+        let saved_rule = unsafe { rule_field.replace(call_rule as u64) };
+        let noted_place = find_eval_state().shared_world.borrow_mut().noted_call_place.take();
+        let spot_record = noted_place.map(|(call_path, call_line)| create_spot_record(&call_path, call_line));
+        let spot_field = EVAL_SPOT_ADDRESS as *mut u64;
+        // Safety: as above; the record stays until the call is over.
+        let saved_spot = unsafe {
+            spot_field.replace(spot_record.as_ref().map_or(0, |record_words| record_words.as_ptr() as u64))
+        };
+        // Safety: the compiled code gave its entrance for calls by name
+        // in the links; the number is one of the script's functions, and
+        // the cells live until after the call (no borrow of this piece's
+        // state is held, so the function may run `eval` again).
+        let message_length = unsafe {
+            match check_required_arguments(
+                find_links().function_table,
+                function_number,
+                argument_cells.as_ptr(),
+                argument_cells.len() as u64,
+            ) {
+                0 => (find_links().call_function)(
+                    function_number,
+                    argument_cells.as_ptr(),
+                    argument_cells.len() as u64,
+                ),
+                message_length => message_length,
+            }
+        };
+        // Safety: as above.
+        unsafe {
+            *rule_field = saved_rule;
+            *spot_field = saved_spot;
+        }
+        drop(spot_record);
+        release_cells(argument_cells);
+        if is_extension && message_length != 0 {
+            return Err(InstructionFailure::WarnedFirst(Box::new((
+                self.take_host_messages(),
+                read_extension_failure(message_length),
+            ))));
+        }
+        if message_length != 0 {
+            // The function could not start: its message waits at
+            // MESSAGE_ADDRESS for the compiled code that ran the `eval`,
+            // and the script ends on the way out.
+            find_eval_state().waiting_message_length.set(message_length);
+            return Err(InstructionFailure::RunStopped(RunStop::FatalShown));
+        }
+        let return_cell = RETURN_CELL_ADDRESS as *mut ValueCell;
+        // Safety: the return cell is the program's; an unset one reads as
+        // null.
+        let given_value = unsafe { read_variable_value(return_cell) };
+        // Safety: as above; its value is let go of once, then it is unset.
+        unsafe {
+            release_value(return_cell);
+            (*return_cell).cell_tag = u64::from(UNSET_TAG);
+        }
+        given_value
+    }
+
     fn create_bare() -> CompiledHost {
         CompiledHost {
             frame_base: core::ptr::null_mut(),
@@ -199,6 +276,13 @@ impl CompiledHost {
             // scope's table, inside the frame at `frame_base`.
             store_cell: unsafe { frame_base.add(find_store_slot(name_table) as usize) },
         }
+    }
+
+    /// The cell of a variable of the scope, by the slot the code sees it
+    /// in.
+    fn find_slot_cell(&self, slot_index: u32) -> *mut ValueCell {
+        // Safety: the slot is one of the scope's table, inside its frame.
+        unsafe { self.frame_base.add(self.slot_items[slot_index as usize] as usize) }
     }
 
     /// The scope's variable of this name; null when it has none.
@@ -472,6 +556,38 @@ impl EvalHost for CompiledHost {
         })
     }
 
+    fn find_scope_number(&mut self, slot_index: u32) -> SlotPlace {
+        // Safety: a cell of the frame, which runs the code now.
+        unsafe { find_cell_number(self.find_slot_cell(slot_index)) }
+    }
+
+    fn read_scope_value(
+        &mut self,
+        slot_index: u32,
+        is_shared: bool,
+    ) -> Result<ScriptValue, InstructionFailure> {
+        let variable_cell = self.find_slot_cell(slot_index);
+        if read_tag(variable_cell) == UNSET_TAG {
+            return Ok(ScriptValue::NoValue);
+        }
+        // Safety: as above, and the variable has a value.
+        unsafe {
+            if is_shared {
+                return share_cell_value(variable_cell);
+            }
+            read_cell_value(find_held_cell(variable_cell))
+        }
+    }
+
+    fn write_scope_value(
+        &mut self,
+        slot_index: u32,
+        new_value: ScriptValue,
+    ) -> Result<(), InstructionFailure> {
+        // Safety: as above.
+        unsafe { write_cell_value(find_held_cell(self.find_slot_cell(slot_index)), &new_value) }
+    }
+
     fn has_references(&mut self, _variable_count: usize) -> bool {
         // Safety: a cell of the frame, which runs the code now.
         let is_shared = |variable_slot: &u32| unsafe {
@@ -732,93 +848,82 @@ impl EvalHost for CompiledHost {
         argument_values: Vec<ScriptValue>,
         call_rule: CallRule,
     ) -> Result<ScriptValue, InstructionFailure> {
-        // The interpreter calls only a function `find_host_function`
-        // found, and a function of the script, once on, stays on.
-        let function_number = find_script_function(lower_name).expect("the function was found");
-        let mut argument_cells = Vec::with_capacity(argument_values.len());
-        for argument_value in &argument_values {
-            let mut argument_cell = create_unset_cell();
+        // Most calls have few values, which need no list of their own.
+        let mut few_cells: [ValueCell; FEW_ARGUMENTS] = core::array::from_fn(|_| create_unset_cell());
+        let mut many_cells = Vec::new();
+        let argument_cells = match few_cells.get_mut(..argument_values.len()) {
+            Some(argument_cells) => argument_cells,
+            None => {
+                many_cells.resize_with(argument_values.len(), create_unset_cell);
+                &mut many_cells[..]
+            }
+        };
+        for (argument_cell, argument_value) in argument_cells.iter_mut().zip(&argument_values) {
             // A parameter left out before one given by name.
             if matches!(argument_value, ScriptValue::NoValue) {
-                argument_cells.push(argument_cell);
                 continue;
             }
             // Safety: a local cell with no value.
-            if let Err(instruction_failure) =
-                unsafe { write_left_value(&raw mut argument_cell, argument_value) }
-            {
-                release_cells(&mut argument_cells);
+            if let Err(instruction_failure) = unsafe { write_left_value(argument_cell, argument_value) } {
+                release_cells(argument_cells);
                 return Err(instruction_failure);
             }
-            argument_cells.push(argument_cell);
         }
         drop(argument_values);
-        // Whose rules the function's types follow; the calls inside keep
-        // theirs there.
-        let rule_field = CALL_RULE_ADDRESS as *mut u64;
-        // Safety: the field is in the program's memory, which this one
-        // thread reads and writes.
-        let saved_rule = unsafe { rule_field.replace(call_rule as u64) };
-        let noted_place = find_eval_state().shared_world.borrow_mut().noted_call_place.take();
-        let spot_record = noted_place.map(|(call_path, call_line)| create_spot_record(&call_path, call_line));
-        let spot_field = EVAL_SPOT_ADDRESS as *mut u64;
-        // Safety: as above; the record stays until the call is over.
-        let saved_spot = unsafe {
-            spot_field.replace(spot_record.as_ref().map_or(0, |record_words| record_words.as_ptr() as u64))
+        self.call_with_values(lower_name, argument_cells, call_rule)
+    }
+
+    fn call_host_values(
+        &mut self,
+        lower_name: &[u8],
+        given_items: &[GivenArgument<'_>],
+        call_rule: CallRule,
+    ) -> Option<Result<ScriptValue, InstructionFailure>> {
+        let mut few_cells: [ValueCell; FEW_ARGUMENTS] = core::array::from_fn(|_| create_unset_cell());
+        let Some(argument_cells) = few_cells.get_mut(..given_items.len()) else {
+            let argument_values = read_given_arguments(self, given_items)?;
+            return Some(self.call_host_function(lower_name, argument_values, call_rule));
         };
-        // Safety: the compiled code gave its entrance for calls by name
-        // in the links; the number is one of the script's functions, and
-        // the cells live until after the call (no borrow of this piece's
-        // state is held, so the function may run `eval` again).
-        let message_length = unsafe {
-            match check_required_arguments(
-                find_links().function_table,
-                function_number,
-                argument_cells.as_ptr(),
-                argument_cells.len() as u64,
-            ) {
-                0 => (find_links().call_function)(
-                    function_number,
-                    argument_cells.as_ptr(),
-                    argument_cells.len() as u64,
-                ),
-                message_length => message_length,
+        for (argument_cell, given_item) in argument_cells.iter_mut().zip(given_items) {
+            // Safety: a local cell with no value, and a variable's.
+            let is_written = unsafe {
+                match *given_item {
+                    GivenArgument::WholeNumber(whole_number) => {
+                        *argument_cell = ValueCell {
+                            cell_payload: whole_number as u64,
+                            cell_tag: u64::from(INTEGER_TAG),
+                        };
+                        true
+                    }
+                    GivenArgument::WrittenValue(written_value) => {
+                        write_cell_value(argument_cell, written_value).is_ok()
+                    }
+                    GivenArgument::ScopeVariable { slot_index, is_shared } => {
+                        let variable_cell = self.find_slot_cell(slot_index);
+                        if read_tag(variable_cell) == UNSET_TAG {
+                            false
+                        } else if is_shared {
+                            // The variable is a reference from here on.
+                            match read_tag(variable_cell) == REFERENCE_TAG || share_cell_value(variable_cell).is_ok() {
+                                true => {
+                                    crate::value_cells::copy_cell(argument_cell, variable_cell);
+                                    true
+                                }
+                                false => false,
+                            }
+                        } else {
+                            crate::value_cells::copy_cell(argument_cell, find_held_cell(variable_cell));
+                            true
+                        }
+                    }
+                }
+            };
+            if !is_written {
+                release_cells(argument_cells);
+                return None;
             }
-        };
-        // Safety: as above.
-        unsafe {
-            *rule_field = saved_rule;
-            *spot_field = saved_spot;
         }
-        drop(spot_record);
-        release_cells(&mut argument_cells);
-        // Safety: the table is the program's, and the number was found in
-        // it.
-        let is_extension = unsafe { find_function_record(find_links().function_table, function_number) }
-            .is_some_and(|function_record| function_record.is_extension());
-        if is_extension && message_length != 0 {
-            return Err(InstructionFailure::WarnedFirst(Box::new((
-                self.take_host_messages(),
-                read_extension_failure(message_length),
-            ))));
-        }
-        if message_length != 0 {
-            // The function could not start: its message waits at
-            // MESSAGE_ADDRESS for the compiled code that ran the `eval`,
-            // and the script ends on the way out.
-            find_eval_state().waiting_message_length.set(message_length);
-            return Err(InstructionFailure::RunStopped(RunStop::FatalShown));
-        }
-        let return_cell = RETURN_CELL_ADDRESS as *mut ValueCell;
-        // Safety: the return cell is the program's; an unset one reads as
-        // null.
-        let given_value = unsafe { read_variable_value(return_cell) };
-        // Safety: as above; its value is let go of once, then it is unset.
-        unsafe {
-            release_value(return_cell);
-            (*return_cell).cell_tag = u64::from(UNSET_TAG);
-        }
-        given_value
+        Some(self.call_with_values(lower_name, argument_cells, call_rule))
     }
 
     fn take_host_messages(&mut self) -> Vec<(i64, String)> {
@@ -953,12 +1058,6 @@ pub unsafe extern "C" fn nphp_run_eval(
     let eval_state = find_eval_state();
     let _running_site = RunningSite::enter_site(eval_state, eval_site, include_kind);
     let (file_name, file_path, line_number) = find_site_texts(eval_state, eval_site);
-    // Safety: the compiled code passes the operand's cell; any tag reads
-    // as a value (an unset one as null).
-    let code_value = match unsafe { read_cell_value(code_cell) } {
-        Ok(code_value) => code_value,
-        Err(instruction_failure) => return handle_failure(instruction_failure),
-    };
     // The scope's variables: by the table's slots (read as the code
     // needs them), then those it made, in the table of a hidden cell.
     let (variable_names, slot_items) = find_table_names(eval_state, name_table);
@@ -966,17 +1065,59 @@ pub unsafe extern "C" fn nphp_run_eval(
         file_name: &file_name,
         file_path: &file_path,
         line_number,
+        site_number: eval_site.addr(),
     };
     // Safety: the frame runs the `eval`, and the table is its own.
     let mut compiled_host =
         unsafe { CompiledHost::create_scope(frame_base, name_table, slot_items) };
+    let include_kind = IncludeKind::find_kind_of(include_kind);
+    let mut kept_code = None;
+    // The text is read before any of it runs: what runs may change the
+    // variable it is in.
+    // Safety: the compiled code passes the operand's cell; any tag reads as
+    // a value (an unset one as null).
+    if include_kind.is_none()
+        && let ValueView::TextBytes(code_bytes) = unsafe { view_cell(code_cell) }
+    {
+        let quick_answer = find_quick_value(
+            &mut compiled_host,
+            &eval_state.shared_world,
+            eval_state.pick_seed(),
+            code_bytes,
+            &eval_place,
+            &variable_names,
+        );
+        match quick_answer {
+            Ok(QuickAnswer::GivenValue(given_value)) => {
+                // Safety: the compiled code passes the target's cell of the
+                // frame.
+                return match unsafe { write_cell_value(target_cell, &given_value) } {
+                    Ok(()) => 0,
+                    Err(instruction_failure) => handle_failure(instruction_failure),
+                };
+            }
+            Ok(QuickAnswer::KeptCode(kept_program)) => kept_code = Some(kept_program),
+            Ok(QuickAnswer::NewCode) => {}
+            Err(instruction_failure) => return handle_failure(instruction_failure),
+        }
+    }
+    let path_value;
     let eval_result = run_eval_in(
         &mut compiled_host,
         &eval_state.shared_world,
         eval_state.pick_seed(),
-        match IncludeKind::find_kind_of(include_kind) {
-            Some(include_kind) => CodeSource::IncludedFile(&code_value, include_kind),
-            None => CodeSource::EvalCode(&code_value),
+        match (include_kind, kept_code) {
+            (Some(include_kind), _) => {
+                // Safety: as above.
+                path_value = match unsafe { read_cell_value(code_cell) } {
+                    Ok(path_value) => path_value,
+                    Err(instruction_failure) => return handle_failure(instruction_failure),
+                };
+                CodeSource::IncludedFile(&path_value, include_kind)
+            }
+            (None, Some(kept_program)) => CodeSource::KeptCode(kept_program),
+            // Safety: as above.
+            (None, None) => CodeSource::EvalCode(unsafe { view_cell(code_cell) }),
         },
         &eval_place,
         &variable_names,
@@ -1182,6 +1323,23 @@ pub unsafe extern "C" fn nphp_call_eval_function(
     // The compiled code kept it just before its call.
     // Safety: the field is in the program's memory.
     let call_rule = CallRule::find_rule(unsafe { *(CALL_RULE_ADDRESS as *const u64) });
+    if call_rule != CallRule::InternalCall
+        && let Some(given_value) = run_quick_function(
+            &eval_state.shared_world,
+            eval_number as u32,
+            argument_count as u32,
+            &mut CallCells {
+                argument_cells,
+                argument_count: argument_count as u32,
+            },
+        )
+    {
+        // Safety: `given_cell` is the caller's unset cell.
+        return match unsafe { write_left_value(given_cell, &given_value) } {
+            Ok(()) => 0,
+            Err(instruction_failure) => handle_failure(instruction_failure),
+        };
+    }
     let mut argument_values = Vec::with_capacity(argument_count as usize);
     for argument_index in 0..argument_count as usize {
         // Safety: the caller passes `argument_count` cells.
@@ -1242,7 +1400,41 @@ pub unsafe extern "C" fn nphp_find_eval_parameter(
     .map_or(-1, |parameter_index| parameter_index as i64)
 }
 
+/// How many values a call of the program's functions may have to be made
+/// with no list of them.
+const FEW_ARGUMENTS: usize = 4;
+
+/// The function of the program that code from `eval` called last.
+struct CalledFunction {
+    lower_name: Box<[u8]>,
+    function_number: i64,
+    is_extension: bool,
+}
+
 impl EvalState {
+    /// The number of a function of the program that was found before, by
+    /// its name in lower case, and whether it is an extension's. A loop
+    /// calls the same one again.
+    fn find_called_function(&self, lower_name: &[u8]) -> (i64, bool) {
+        let mut last_called = self.last_called.borrow_mut();
+        if let Some(called_function) = &*last_called
+            && *called_function.lower_name == *lower_name
+        {
+            return (called_function.function_number, called_function.is_extension);
+        }
+        let function_number = find_script_function(lower_name).expect("the function was found");
+        // Safety: the table is the program's, and the number was found in
+        // it.
+        let is_extension = unsafe { find_function_record(find_links().function_table, function_number) }
+            .is_some_and(|function_record| function_record.is_extension());
+        *last_called = Some(CalledFunction {
+            lower_name: lower_name.into(),
+            function_number,
+            is_extension,
+        });
+        (function_number, is_extension)
+    }
+
     /// For [`nphp_settle_eval_closure`]: worked out once for each function.
     fn find_sharing_address(&self, eval_number: usize) -> usize {
         let mut sharing_addresses = self.sharing_addresses.borrow_mut();
@@ -1472,11 +1664,21 @@ pub fn take_static_number() -> u64 {
     static_count.replace(static_count.get() + 1)
 }
 
+#[inline(always)]
 fn find_eval_state() -> &'static EvalState {
-    let state_field = EVAL_STATE_ADDRESS as *mut *const EvalState;
     // Safety: the program keeps 8 bytes at this address for the state,
-    // null until this makes it; the state is never freed, and the two
-    // routine fields are the program's too.
+    // null until it is made; the state is never freed.
+    match unsafe { (*(EVAL_STATE_ADDRESS as *const *const EvalState)).as_ref() } {
+        Some(eval_state) => eval_state,
+        None => create_eval_state(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn create_eval_state() -> &'static EvalState {
+    let state_field = EVAL_STATE_ADDRESS as *mut *const EvalState;
+    // Safety: as above, and the two routine fields are the program's too.
     unsafe {
         if (*state_field).is_null() {
             let constant_store = ConstantStore {
@@ -1500,6 +1702,7 @@ fn find_eval_state() -> &'static EvalState {
                 site_text_items: RefCell::new(Vec::new()),
                 waiting_message_length: Cell::new(0),
                 begun_report: RefCell::new(None),
+            last_called: RefCell::new(None),
             });
             *state_field = Box::into_raw(eval_state);
             *(EVAL_FIND_ADDRESS as *mut u64) = nphp_find_eval_function as crate::function_names::EvalFindRoutine as usize as u64;
@@ -1924,6 +2127,66 @@ unsafe fn read_variable_value(value_cell: *mut ValueCell) -> Result<ScriptValue,
     }
 }
 
+/// Where the whole number of a variable is, or of its reference.
+///
+/// # Safety
+/// The caller passes a cell.
+#[inline(always)]
+unsafe fn find_cell_number(value_cell: *mut ValueCell) -> SlotPlace {
+    // Safety: the caller's promise.
+    let held_cell = unsafe { find_held_cell(value_cell) };
+    match read_tag(held_cell) {
+        // A whole number is the cell's first 8 bytes.
+        INTEGER_TAG => SlotPlace::NumberAt(held_cell.cast()),
+        _ => SlotPlace::NotNumber,
+    }
+}
+
+/// The values the compiled code calls a function of code from `eval` with.
+struct CallCells {
+    argument_cells: *const ValueCell,
+    argument_count: u32,
+}
+
+impl CallCells {
+    fn find_cell(&self, slot_index: u32) -> Option<*mut ValueCell> {
+        // Safety: the place is one of the call's cells.
+        (slot_index < self.argument_count)
+            .then(|| unsafe { self.argument_cells.add(slot_index as usize) }.cast_mut())
+    }
+}
+
+impl QuickValues for CallCells {
+    fn find_place(&mut self, slot_index: u32) -> SlotPlace {
+        match self.find_cell(slot_index) {
+            None => SlotPlace::OwnSlot,
+            // Safety: a cell with a value; a plain one is not to change.
+            Some(argument_cell) => unsafe {
+                match read_tag(argument_cell) {
+                    INTEGER_TAG => SlotPlace::OwnNumber((*argument_cell).cell_payload as i64),
+                    _ => find_cell_number(argument_cell),
+                }
+            },
+        }
+    }
+
+    fn find_shared_item(&mut self, slot_index: u32) -> Option<*mut ItemValue> {
+        let argument_cell = self.find_cell(slot_index)?;
+        // Safety: a reference's own value is an array's kind of value.
+        (read_tag(argument_cell) == REFERENCE_TAG)
+            .then(|| unsafe { find_held_cell(argument_cell) }.cast())
+    }
+
+    fn view_plain_value(&self, slot_index: u32) -> Option<ValueView<'_>> {
+        let argument_cell = self.find_cell(slot_index)?;
+        match read_tag(argument_cell) {
+            REFERENCE_TAG | UNSET_TAG => None,
+            // Safety: a cell with a value.
+            _ => Some(unsafe { view_cell(argument_cell) }),
+        }
+    }
+}
+
 /// The reference of a variable, which is made when it has none.
 ///
 /// # Safety
@@ -2096,11 +2359,11 @@ fn create_unset_cell() -> ValueCell {
 }
 
 /// Lets go of the values of cells this piece made.
-fn release_cells(value_cells: &mut Vec<ValueCell>) {
-    for value_cell in value_cells.iter_mut() {
-        // Safety: each cell is one this piece wrote, let go of once (the
-        // list is emptied after).
+fn release_cells(value_cells: &mut [ValueCell]) {
+    for value_cell in value_cells {
+        // Safety: each cell is one this piece wrote, let go of once: it has
+        // no value after.
         unsafe { release_value(value_cell) };
+        *value_cell = create_unset_cell();
     }
-    value_cells.clear();
 }

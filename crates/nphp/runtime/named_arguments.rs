@@ -534,6 +534,13 @@ pub(crate) unsafe fn check_required_arguments(
     argument_cells: *const ValueCell,
     argument_count: u64,
 ) -> u64 {
+    // Most calls leave nothing out.
+    if (0..argument_count as usize)
+        // Safety: the call has as many cells.
+        .all(|argument_index| read_tag(unsafe { argument_cells.add(argument_index) }) != UNSET_TAG)
+    {
+        return 0;
+    }
     // Safety: as this function's contract.
     let Some(function_record) = (unsafe { find_function_record(function_table, function_number) })
     else {

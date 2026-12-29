@@ -1035,6 +1035,10 @@ listed here, and in the pull request that changes it:
 | Where the values given by name go in the function a call by a worked-out name called last (`$name(size: 3)`, `call_user_func('scale', size: 3)`; since epic 19) | interpreter mode (`script_interpreter.rs`: `place_named_values`) | one function for each such call in the script, 16 bytes | at each call: used only when the call is of the same function, with as many values without a name; a function's parameters never change while the script runs, and which function the name means is looked for each time |
 | The names and paths of each place with `eval` | a compiled program that uses `eval` (`eval_glue.rs`) | a small table for each place | never: they don't change while it runs |
 | The code `eval` read, by its text, its place (file and line) and the variables of the scope that runs it (since improvement 15.1) | both modes (`eval_code_store.rs`) | at most 512 KiB (1.5 MiB in a compiled program until improvement 15.2's fifth round), from at most 64 places, and no text longer than 4,096 bytes; texts of one place that differ only in whole numbers share one set of instructions and keep their text and their numbers, which are written into it before it runs, so the 2,002 texts of `script-epic-15.php` take about 250 KiB as the store counts them (texts that declare a function never share: a second declaration of it stops the script); when it is full, one newcomer in 16 takes the place of the code of another text | never: the same text at the same place is the same code (an `eval` inside itself with other numbers is read again); its functions are declared, and its messages given, each time it runs |
+| How a short function that code from `eval` declares, or a short piece of such code itself, can run with no interpreter of its own (since Dec 28, 2026): which steps it has, and for code that is one call of a function, which function that is | both modes (`quick_bodies.rs`: `QuickBody`, `QuickCode`) | 16 bytes for each function, and a list of its arguments for code that is one call; with the kept code itself, and gone with it | never: the code's steps don't change, and a function can't go away. Whether the values allow it is looked at in each call |
+| Where the last `eval` was and which of its place's texts it ran, and whether the numbers written into the steps are that text's (since Dec 28, 2026) | both modes (`eval_code_store.rs`: `last_place`, `last_piece`, `number_address`) | 3 numbers for a program, and 2 for each place and each set of steps | at each `eval`: the place is used only for the same step of the script with the same variables, the text only when all its bytes are the same; else both are looked for as before |
+| The function of the program that code from `eval` called last (since Dec 28, 2026) | compiled programs (`runtime/eval_glue.rs`: `CalledFunction`) | one name with its function | at each such call: used only when the name has the same bytes; a function can't go away |
+| Which parameters of the functions asked about last take a reference (a call that may find a function of code from `eval` asks; since Dec 28, 2026) | compiled programs (`runtime/closure_calls.rs`: `find_asked_entry`) | 4 functions with the address of what the program already knows of each, 64 bytes of its fixed memory; a fifth takes the oldest's place | never: a function's parameters don't change |
 
 Code from `eval` is kept only as the table says: code that doesn't fit is
 read each time it runs, and its memory is freed when it ends. (Until
@@ -2234,6 +2238,7 @@ such variables: `linked_functions.php`), references in functions that
 `eval` declares (`references_in_eval.php`, `loops_in_eval.php`),
 references, `global` and `static` in `eval`, in files whose names are
 worked out, and beside them (`eval_sharing.php`, `eval_shared_calls.php`, `eval_sharing_names.php`,
+`eval_short_calls.php`, `reference_to_itself.php`,
 `include_sharing.php`, `shared_given_on.php`, `eval_references.php`,
 `eval_linked_globals.php`, `links_in_parts.php`; when such variables are
 read, and what holds their arrays: `late_reads.php`, `held_arrays.php`,
@@ -2249,7 +2254,8 @@ their variables held, and `array_regrown.php` for those over arrays that
 were added to since; `number_text_comparisons.php` for whole numbers,
 floats and strings of digits by every operator; `array_lookup_calls.php` with arrays made at
 random once; `array_lookup_references.php` for arrays that hold
-references; `array_looked_results.php` for results that are only looked
+references, and `shared_search_values.php` for variables used with `&` that
+have no value; `array_looked_results.php` for results that are only looked
 into, and those that have to be made after all; `array_key_tests.php` for
 joined keys and for tables with an element taken out; `array_missed_keys.php`
 for keys looked for, then added after other elements came or went;
