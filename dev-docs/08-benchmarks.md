@@ -4258,28 +4258,29 @@ whole number, so `in_array` missed one in a list of more than 16
 
 ### Epic 21, story 2: functions that build or change an array (`comparison/parts-epic-21/`)
 
-Measured on Dec 28, 2026 on the Xeon, PHP 8.5.13 as `php -n`, 10 rounds,
-in turn. nphp refused these functions before. "Before" is this story's
-first version that did every call right, with no quick way through.
-**Memory meets its goals everywhere. Of the 24 times, 14 meet theirs and
-10 miss (in bold): 4 interpreted, 6 compiled.**
+Measured on Dec 29, 2026 on the Xeon, PHP 8.5.13 as `php -n`, 10 rounds,
+in turn. nphp refused these functions before. "First version" is this
+story's first one that did every call right, with no quick way through;
+"before this round" has the quick ways of the first list below.
+**Memory meets its goals everywhere. Of the 24 times, 22 meet theirs (14
+before this round) and 2 miss (in bold), both compiled.**
 
-| Part | PHP | Interpreted before | Interpreter mode | Compiled before | Compiler mode |
+| Part | PHP | Interpreted: first version, before this round | Interpreter mode | Compiled: first version, before this round | Compiler mode |
 |---|---|---|---|---|---|
-| `array_merge` (`merged-arrays.php`) | 425 ms, 24,334 KiB | 685 ms | 230 ms (**54.1%**), 3,282 KiB (13.5%) | 433 ms | 168 ms (**39.5%**), 560 KiB (2.3%) |
-| `array_merge_recursive`, `array_replace_recursive` (`deep-merges.php`) | 482 ms, 24,346 KiB | 754 ms | 286 ms (**59.4%**), 3,152 KiB (12.9%) | 480 ms | 199 ms (**41.3%**), 676 KiB (2.8%) |
-| `array_replace` (`replaced-values.php`) | 271 ms, 24,346 KiB | 485 ms | 175 ms (**64.7%**), 3,208 KiB (13.2%) | 380 ms | 146 ms (**53.8%**), 548 KiB (2.3%) |
-| `array_combine`, `array_flip`, `array_fill_keys` (`combined-arrays.php`) | 867 ms, 24,256 KiB | 2,791 ms | 330 ms (38.0%), 3,088 KiB (12.7%) | 2,531 ms | 264 ms (**30.4%**), 680 KiB (2.8%) |
-| `array_fill`, `array_pad` (`filled-arrays.php`) | 355 ms, 24,268 KiB | 559 ms | 159 ms (44.7%), 2,956 KiB (12.2%) | 303 ms | 104 ms (**29.3%**), 612 KiB (2.5%) |
-| `array_slice`, `array_chunk` (`array-slices.php`) | 566 ms, 24,334 KiB | 952 ms | 216 ms (38.1%), 3,294 KiB (13.5%) | 660 ms | 155 ms (**27.4%**), 620 KiB (2.5%) |
-| `array_reverse` (`reversed-arrays.php`) | 456 ms, 24,334 KiB | 963 ms | 114 ms (25.0%), 3,020 KiB (12.4%) | 821 ms | 81.7 ms (17.9%), 616 KiB (2.5%) |
-| `array_unique` (`unique-values.php`) | 1,339 ms, 24,268 KiB | 2,081 ms | 290 ms (21.7%), 2,952 KiB (12.2%) | 2,195 ms | 293 ms (21.9%), 614 KiB (2.5%) |
-| `array_change_key_case` (`key-cases.php`) | 902 ms, 24,334 KiB | 1,391 ms | 155 ms (17.2%), 3,136 KiB (12.9%) | 1,163 ms | 127 ms (14.0%), 608 KiB (2.5%) |
-| `array_push`, `array_pop` (`pushed-values.php`) | 200 ms, 24,346 KiB | 267 ms | 118 ms (**58.8%**), 3,132 KiB (12.9%) | 105 ms | 41.7 ms (20.8%), 636 KiB (2.6%) |
-| `array_shift`, `array_unshift` (`shifted-values.php`) | 288 ms, 24,318 KiB | 324 ms | 133 ms (46.2%), 3,148 KiB (12.9%) | 356 ms | 60.5 ms (21.0%), 740 KiB (3.0%) |
-| `array_splice` (`spliced-arrays.php`) | 444 ms, 24,324 KiB | 287 ms | 184 ms (41.4%), 2,700 KiB (11.1%) | 270 ms | 102 ms (22.9%), 680 KiB (2.8%) |
+| `array_merge` (`merged-arrays.php`) | 421 ms, 23,480 KiB | 685 ms, 230 ms | 188 ms (44.7%), 3,596 KiB (15.3%) | 433 ms, 168 ms | 90.1 ms (21.4%), 692 KiB (2.9%) |
+| `array_merge_recursive`, `array_replace_recursive` (`deep-merges.php`) | 482 ms, 23,408 KiB | 754 ms, 286 ms | 211 ms (43.9%), 3,404 KiB (14.5%) | 480 ms, 199 ms | 139 ms (**28.9%**), 780 KiB (3.3%) |
+| `array_replace` (`replaced-values.php`) | 269 ms, 23,436 KiB | 485 ms, 175 ms | 113 ms (42.2%), 3,460 KiB (14.8%) | 380 ms, 146 ms | 65.8 ms (24.5%), 672 KiB (2.9%) |
+| `array_combine`, `array_flip`, `array_fill_keys` (`combined-arrays.php`) | 867 ms, 23,406 KiB | 2,791 ms, 330 ms | 279 ms (32.2%), 3,404 KiB (14.5%) | 2,531 ms, 264 ms | 208 ms (24.1%), 680 KiB (2.9%) |
+| `array_fill`, `array_pad` (`filled-arrays.php`) | 355 ms, 23,450 KiB | 559 ms, 159 ms | 162 ms (45.8%), 3,148 KiB (13.4%) | 303 ms, 104 ms | 101 ms (**28.5%**), 612 KiB (2.6%) |
+| `array_slice`, `array_chunk` (`array-slices.php`) | 555 ms, 23,430 KiB | 952 ms, 216 ms | 206 ms (37.1%), 3,542 KiB (15.1%) | 660 ms, 155 ms | 133 ms (23.9%), 684 KiB (2.9%) |
+| `array_reverse` (`reversed-arrays.php`) | 453 ms, 23,438 KiB | 963 ms, 114 ms | 114 ms (25.2%), 3,268 KiB (13.9%) | 821 ms, 81.7 ms | 78.9 ms (17.4%), 660 KiB (2.8%) |
+| `array_unique` (`unique-values.php`) | 1,336 ms, 23,452 KiB | 2,081 ms, 290 ms | 273 ms (20.4%), 3,136 KiB (13.4%) | 2,195 ms, 293 ms | 288 ms (21.5%), 674 KiB (2.9%) |
+| `array_change_key_case` (`key-cases.php`) | 898 ms, 23,476 KiB | 1,391 ms, 155 ms | 121 ms (13.5%), 3,324 KiB (14.2%) | 1,163 ms, 127 ms | 84.3 ms (9.4%), 652 KiB (2.8%) |
+| `array_push`, `array_pop` (`pushed-values.php`) | 200 ms, 23,422 KiB | 267 ms, 118 ms | 72.6 ms (36.3%), 3,192 KiB (13.6%) | 105 ms, 41.7 ms | 41.7 ms (20.9%), 636 KiB (2.7%) |
+| `array_shift`, `array_unshift` (`shifted-values.php`) | 287 ms, 23,456 KiB | 324 ms, 133 ms | 135 ms (47.0%), 3,268 KiB (13.9%) | 356 ms, 60.5 ms | 59.7 ms (20.8%), 784 KiB (3.3%) |
+| `array_splice` (`spliced-arrays.php`) | 442 ms, 23,452 KiB | 287 ms, 184 ms | 182 ms (41.2%), 2,756 KiB (11.8%) | 270 ms, 102 ms | 102 ms (23.1%), 552 KiB (2.4%) |
 
-What brought these there:
+What brought the first version there:
 
 - **A quick way for lists and for tables of short keys**
   (`quick_builds.rs`, `quick_changes.rs`). It looks at the arrays once,
@@ -4299,12 +4300,35 @@ What brought these there:
   one for a table): 42 ns to 24 ns compiled and 57 ns to 38 ns interpreted,
   where PHP takes 32 ns. Every script gains by it.
 
-The ten that miss have no one place left that holds them back. In
-`replaced-values.php` compiled, joining the arrays is 20% of the time;
-about a third is making and freeing the arrays of one and two elements
-that the script writes in each turn and gives away; the rest is many
-small pieces. Even with those small arrays not made at all it would miss
-its goal. See "What to look at next".
+What this round added ([how each works](00-overview.md#functions-that-build-or-change-an-array)):
+
+- **Arrays written in the call are not made**: the keys and values of
+  `array_merge($a, ['k' => $v])` go to the function as they are.
+- **A key made of a text and a variable makes no string**
+  (`['k' . $n => $v]`, `$a['k' . $n] = $v`).
+- **An array written inside another one in a loop** is written over the
+  one that was there a turn before.
+- **The old values are let go of in the pass that writes the new ones**,
+  and a short list may take the block of a longer one.
+- **A list joined into its own variable** stays in its block when it has
+  room, in a compiled program.
+- **`array_push` and `array_pop` of a list are steps of the interpreter's
+  loop of numbers**, with no general call.
+- **Keys that rise are not compared with each other.**
+- **A compiled program keeps the place of every key written in the code
+  twice**, once for each copy of a loop: 4 bytes more for each.
+
+It costs some memory in compiled programs, as the runtime has more code:
+`merged-arrays.php` took 560 KiB before this round and takes 692 now,
+`replaced-values.php` 548 and 672, `deep-merges.php` 676 and 780 (2.9 to
+3.3% of PHP's; part of it is epic 20's functions on strings, which came
+with the merge of `main`).
+
+The two that miss would have to take 13% and 12% less time, and no one
+place holds them back. In `deep-merges.php` it is making the arrays
+inside the arrays, whose blocks go from one turn to the next; in
+`filled-arrays.php` half of the time is writing the values, 16 bytes for
+each as in PHP. See "What to look at next".
 
 The whole scripts, 10 rounds. **All meet their goals.** Story 2 added
 lines to `script-epic-21.php` and `script-overall.php`, so those two take
@@ -4312,33 +4336,34 @@ longer than before under PHP too:
 
 | Script | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| `script-epic-12.php` | 1,288 ms, 24,250 KiB | 256 ms (19.9%), 2,572 KiB (10.6%) | 108 ms (8.4%), 232 KiB (1.0%) |
-| `script-epic-13.php` | 3,572 ms, 24,386 KiB | 624 ms (17.5%), 3,144 KiB (12.9%) | 353 ms (9.9%), 384 KiB (1.6%) |
-| `script-epic-14.php` | 1,843 ms, 24,342 KiB | 337 ms (18.3%), 3,480 KiB (14.3%) | 136 ms (7.4%), 320 KiB (1.3%) |
-| `script-epic-15.php` | 4,130 ms, 24,276 KiB | 718 ms (17.4%), 3,968 KiB (16.3%) | 536 ms (13.0%), 1,432 KiB (5.9%) |
-| `script-epic-16.php` | 5,115 ms, 24,380 KiB | 1,118 ms (21.9%), 3,392 KiB (13.9%) | 548 ms (10.7%), 616 KiB (2.5%) |
-| `script-epic-17.php` | 2,460 ms, 24,418 KiB | 632 ms (25.7%), 3,808 KiB (15.6%) | 268 ms (10.9%), 592 KiB (2.4%) |
-| `script-epic-18.php` | 1,643 ms, 24,352 KiB | 609 ms (37.1%), 3,804 KiB (15.6%) | 331 ms (20.1%), 560 KiB (2.3%) |
-| `script-epic-19.php` | 1,115 ms, 24,370 KiB | 340 ms (30.5%), 3,952 KiB (16.2%) | 165 ms (14.8%), 560 KiB (2.3%) |
-| `script-epic-20.php` | 1,006 ms, 24,564 KiB | 349 ms (34.7%), 3,196 KiB (13.0%) | 179 ms (17.8%), 492 KiB (2.0%) |
-| `script-epic-21.php` | 6,784 ms, 24,378 KiB | 1,848 ms (27.2%), 3,808 KiB (15.6%) | 1,276 ms (18.8%), 844 KiB (3.5%) |
-| `script-epic-34.php` | 1,123 ms, 24,292 KiB | 489 ms (43.6%), 2,924 KiB (12.0%) | 215 ms (19.1%), 368 KiB (1.5%) |
-| `script-overall.php` | 4,726 ms, 24,500 KiB | 1,946 ms (41.2%), 4,280 KiB (17.5%) | 915 ms (19.4%), 1,192 KiB (4.9%) |
-| `script-web.php` | 10.1 ms, 24,262 KiB | 1.4 ms (13.7%), 2,728 KiB (11.2%) | 0.3 ms (2.6%), 156 KiB (0.6%) |
+| `script-epic-12.php` | 1,282 ms, 23,384 KiB | 250 ms (19.5%), 2,560 KiB (10.9%) | 105 ms (8.2%), 242 KiB (1.0%) |
+| `script-epic-13.php` | 3,575 ms, 23,626 KiB | 614 ms (17.2%), 3,264 KiB (13.8%) | 345 ms (9.7%), 388 KiB (1.6%) |
+| `script-epic-14.php` | 1,836 ms, 23,528 KiB | 330 ms (18.0%), 3,356 KiB (14.3%) | 135 ms (7.3%), 388 KiB (1.6%) |
+| `script-epic-15.php` | 4,149 ms, 23,476 KiB | 701 ms (16.9%), 3,884 KiB (16.5%) | 539 ms (13.0%), 1,632 KiB (7.0%) |
+| `script-epic-16.php` | 5,100 ms, 23,502 KiB | 1,106 ms (21.7%), 3,380 KiB (14.4%) | 541 ms (10.6%), 632 KiB (2.7%) |
+| `script-epic-17.php` | 2,459 ms, 23,540 KiB | 625 ms (25.4%), 3,744 KiB (15.9%) | 271 ms (11.0%), 596 KiB (2.5%) |
+| `script-epic-18.php` | 1,636 ms, 23,510 KiB | 605 ms (37.0%), 3,868 KiB (16.5%) | 329 ms (20.1%), 628 KiB (2.7%) |
+| `script-epic-19.php` | 1,110 ms, 23,530 KiB | 335 ms (30.2%), 3,944 KiB (16.8%) | 166 ms (15.0%), 632 KiB (2.7%) |
+| `script-epic-20.php` | 1,319 ms, 23,704 KiB | 534 ms (40.5%), 3,564 KiB (15.0%) | 299 ms (22.7%), 760 KiB (3.2%) |
+| `script-epic-21.php` | 6,774 ms, 23,526 KiB | 1,693 ms (25.0%), 3,800 KiB (16.2%) | 1,237 ms (18.3%), 820 KiB (3.5%) |
+| `script-epic-34.php` | 1,119 ms, 23,492 KiB | 484 ms (43.3%), 2,916 KiB (12.4%) | 214 ms (19.1%), 436 KiB (1.9%) |
+| `script-overall.php` | 4,962 ms, 23,666 KiB | 2,016 ms (40.6%), 4,388 KiB (18.5%) | 967 ms (19.5%), 1,648 KiB (7.0%) |
+| `script-web.php` | 9.3 ms, 23,366 KiB | 1.2 ms (12.4%), 2,592 KiB (11.1%) | 0.2 ms (2.6%), 160 KiB (0.7%) |
 
-**Against the version before this story**, in turn, 3 rounds: the 128
-scripts and parts there were add up to 16.86 s before and 16.90 s now
-interpreted, and to 8.77 s and 8.80 s compiled. Slower by more than 5%
-and 3 ms: compiled `value-counts.php` (163 ms to 179 ms, 17.3% of PHP's
-time) and `end-arrays.php` (43 ms to 46 ms, 23.0%), and interpreted
-`value-counts.php` (239 ms to 253 ms, 24.4%), `number-forms.php` (45 ms to
-48 ms) and `value-choices.php` (47 ms to 50 ms). Their code is the same;
-the recorded profile, which now covers this story's functions too, makes
-the compiler lay it out differently. These parts of earlier epics miss
-their goals, as before: interpreted `defined-constants` (56.8%),
-`function-checks` (55.9%) and `loop-jumps` (52.1%); compiled
-`function-checks` (29.2%), `defined-constants` (28.6%) and `calls-by-name`
-(26.5%).
+**Against `main`**, in turn, 3 rounds: the 140 scripts and parts there
+add up to 18.82 s before and 18.62 s now interpreted, and to 10.02 s and
+9.99 s compiled. Quicker by more than 5% and 3 ms: interpreted
+`arrays-apart.php` (91 ms to 71 ms), `value-counts.php` (247 ms to
+212 ms), `numeric-strings.php` (52 ms to 45 ms), `column-values.php`
+(155 ms to 140 ms), `closure-calls.php` (34 ms to 31 ms) and others;
+compiled `arrays-apart.php` (30 ms to 23 ms), `column-arrays.php` (109 ms
+to 98 ms), `key-lists.php` (53 ms to 49 ms) and `printed-values.php`
+(173 ms to 162 ms). Slower by as much: interpreted `text-offsets.php`
+(72 ms to 76 ms) and compiled `value-counts.php` (163 ms to 175 ms), both
+within their goals. The parts of earlier epics that miss are the same as
+on `main`: `calls-by-name`, `defined-constants`, `function-checks` and
+`loop-jumps` of epics 15 to 17, and parts of epic 20 on types, strings
+and printed values.
 
 ### Epic 34: `ctype` (`comparison/parts-epic-34/`)
 
@@ -4403,16 +4428,12 @@ bring to every script.
    is left is the length of the loop's code. Half of a program's variables
    are reached with 4-byte offsets, as each temporary value has a slot of
    its own; giving a slot again would save about 3% of the bytes.
-0. **Epic 21's functions that build an array.** Ten of story 2's 24 times
-   miss. Compiled: `replaced-values` (53.8%), `deep-merges` (41.3%),
-   `merged-arrays` (39.5%), `combined-arrays` (30.4%), `filled-arrays`
-   (29.3%) and `array-slices` (27.4%). Interpreted: `replaced-values`
-   (64.7%), `deep-merges` (59.4%), `pushed-values` (58.8%) and
-   `merged-arrays` (54.1%). What would help: a small array that is written
-   in a call and used by nothing else needs no block of its own, as its
-   keys and values could go to the function directly; `array_push` and
-   `array_pop` of one value as steps with no general call; and tables of
-   the same keys that share them, so that only values are copied.
+0. **Epic 21's functions that build an array.** Two of story 2's 24 times
+   miss, both compiled: `deep-merges` (28.9%) and `filled-arrays` (28.5%).
+   What would help the first: tables of the same keys that share them, so
+   that only values are copied. The second: a list of whole numbers with
+   8 bytes for each. `replaced-values` (24.5%), `combined-arrays` (24.1%)
+   and `array-slices` (23.9%), compiled, are close to their goal.
 0. **Arrays that epic 21's functions give and a script keeps.** All goals
    are met. The nearest are compiled and only keep their arrays in a
    variable: `range` (24.0%), arrays written in the script (23.7%) and
