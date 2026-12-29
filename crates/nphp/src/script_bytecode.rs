@@ -38,24 +38,30 @@ use crate::shared_variables::{
 use crate::text_functions::takes_text_count;
 use crate::type_functions::find_type_names;
 use crate::value_rules::{
-    ARRAY_CALL_FUNCTION, ArithmeticOperator, COUNT_ARGUMENTS_FUNCTION, COUNT_FUNCTION, CastKind,
-    ComparisonOperator, DUMP_VALUE_FUNCTION, EXPORT_VALUE_FUNCTION, FIRST_ARRAY_FUNCTION,
-    FIRST_KEY_FUNCTION, FIRST_VALUE_FUNCTION, FORMAT_LIST_FUNCTION, FORMAT_NUMBER_FUNCTION,
-    FORMAT_TEXT_FUNCTION, FindKind, HAS_KEY_FUNCTION, IN_ARRAY_FUNCTION, INI_ALTER_FUNCTION,
-    INI_RESTORE_FUNCTION, INI_SET_FUNCTION, IS_LIST_FUNCTION, KEY_EXISTS_FUNCTION, KeyUse,
-    LAST_KEY_FUNCTION, LAST_VALUE_FUNCTION, LIST_ARGUMENTS_FUNCTION, MERSENNE_RAND_FUNCTION,
-    NAMED_KEY_FUNCTION, NAMED_SEARCH_FUNCTION, NumberValue, OWN_FUNCTION_ITEMS, OffsetReadKind,
-    PICK_KEYS_FUNCTION, PRINT_FORMAT_FUNCTION, PRINT_LIST_FUNCTION, PRINT_VALUE_FUNCTION,
-    PRODUCT_FUNCTION, ParameterPlace, PointerUse, READ_ARGUMENT_FUNCTION,
-    REGISTER_SHUTDOWN_FUNCTION, SCAN_TEXT_FUNCTION, SCAN_VARIABLES_FUNCTION, SEARCH_FUNCTION,
-    SET_HANDLER_FUNCTION, SET_TYPE_FUNCTION, SIZE_FUNCTION, SPREAD_ARRAY_CALL, SPREAD_CALL,
-    SUM_FUNCTION, ScopeUse, StepDirection, TIME_LIMIT_FUNCTION, TextNumber, UNSET_KEY_FUNCTION,
-    UNSET_SEARCH_FUNCTION, USER_CALL_FUNCTION, ValueBuffer, ValueView, cast_value, check_own_count,
-    combine_text_bytes, compare_values, compute_arithmetic, find_array_key, find_given_name,
-    find_named_number, find_own_default, find_own_name, find_own_place, format_value,
-    is_array_function, is_integer_range, is_listed_name, is_number_function, is_text_function,
-    is_text_operation, measure_text_operation, parse_numeric_text, reads_values_late,
-    test_condition,
+    ARRAY_CALL_FUNCTION, ArithmeticOperator, COMPARE_TEXTS_FUNCTION, COUNT_ARGUMENTS_FUNCTION,
+    COUNT_BYTES_FUNCTION, COUNT_FOUND_FUNCTION, COUNT_FUNCTION, COUNT_START_IN_FUNCTION,
+    COUNT_START_OUT_FUNCTION, COUNT_WORDS_FUNCTION, CREATE_BYTE_FUNCTION, CUT_ANY_CASE_FUNCTION,
+    CUT_AT_ANY_FUNCTION, CUT_FOUND_ALIAS_FUNCTION, CUT_FOUND_FUNCTION, CUT_LAST_FUNCTION,
+    CUT_TEXT_FUNCTION, CastKind, ComparisonOperator, DUMP_VALUE_FUNCTION, ENDS_TEXT_FUNCTION,
+    EXPORT_VALUE_FUNCTION, FIND_ANY_CASE_FUNCTION, FIND_LAST_ANY_CASE_FUNCTION, FIND_LAST_FUNCTION,
+    FIND_TEXT_FUNCTION, FIRST_ARRAY_FUNCTION, FIRST_KEY_FUNCTION, FIRST_VALUE_FUNCTION,
+    FORMAT_LIST_FUNCTION, FORMAT_NUMBER_FUNCTION, FORMAT_TEXT_FUNCTION, FindKind, HAS_KEY_FUNCTION,
+    HOLDS_TEXT_FUNCTION, IN_ARRAY_FUNCTION, INI_ALTER_FUNCTION, INI_RESTORE_FUNCTION,
+    INI_SET_FUNCTION, IS_LIST_FUNCTION, KEY_EXISTS_FUNCTION, KeyUse, LAST_KEY_FUNCTION,
+    LAST_VALUE_FUNCTION, LIST_ARGUMENTS_FUNCTION, MERSENNE_RAND_FUNCTION, NAMED_KEY_FUNCTION,
+    NAMED_SEARCH_FUNCTION, NumberValue, OWN_FUNCTION_ITEMS, OffsetReadKind, PICK_KEYS_FUNCTION,
+    PRINT_FORMAT_FUNCTION, PRINT_LIST_FUNCTION, PRINT_VALUE_FUNCTION, PRODUCT_FUNCTION,
+    ParameterPlace, PointerUse, READ_ARGUMENT_FUNCTION, READ_BYTE_FUNCTION, READ_TOKEN_FUNCTION,
+    REGISTER_SHUTDOWN_FUNCTION, REPLACE_PART_FUNCTION, SCAN_TEXT_FUNCTION, SCAN_VARIABLES_FUNCTION,
+    SEARCH_FUNCTION, SET_HANDLER_FUNCTION, SET_TYPE_FUNCTION, SIZE_FUNCTION, SPREAD_ARRAY_CALL,
+    SPREAD_CALL, STARTS_TEXT_FUNCTION, SUM_FUNCTION, ScopeUse, StepDirection, TEXT_LENGTH_FUNCTION,
+    TIME_LIMIT_FUNCTION, TextNumber, UNSET_KEY_FUNCTION, UNSET_SEARCH_FUNCTION, USER_CALL_FUNCTION,
+    ValueBuffer, ValueView, cast_value, check_own_count, combine_text_bytes, compare_values,
+    compute_arithmetic, find_array_key, find_given_name, find_named_number, find_own_default,
+    find_own_name, find_own_place, find_part_number, find_unset_part, format_value,
+    is_array_function, is_cut_part, is_integer_range, is_listed_name, is_number_function,
+    is_part_function, is_text_function, is_text_operation, measure_text_operation,
+    parse_numeric_text, reads_values_late, test_condition,
 };
 #[cfg(not(nphp_runtime))]
 use crate::value_rules::{
@@ -19573,6 +19579,34 @@ pub fn takes_placed_count(function_number: i64, argument_count: u32) -> bool {
             && takes_text_count(function_number, argument_count))
 }
 
+/// The types of what a function of `text_parts.rs` gives.
+fn find_part_types(function_number: i64) -> TypeSet {
+    match function_number {
+        TEXT_LENGTH_FUNCTION
+        | COUNT_FOUND_FUNCTION..=COMPARE_TEXTS_FUNCTION
+        | COUNT_START_IN_FUNCTION
+        | COUNT_START_OUT_FUNCTION
+        | READ_BYTE_FUNCTION => TypeSet::INTEGER_TYPE,
+        CUT_TEXT_FUNCTION | CREATE_BYTE_FUNCTION => TypeSet::TEXT_TYPE,
+        HOLDS_TEXT_FUNCTION | STARTS_TEXT_FUNCTION | ENDS_TEXT_FUNCTION => TypeSet::BOOLEAN_TYPE,
+        FIND_TEXT_FUNCTION
+        | FIND_ANY_CASE_FUNCTION
+        | FIND_LAST_FUNCTION
+        | FIND_LAST_ANY_CASE_FUNCTION => TypeSet::FALSE_TYPE.join_types(TypeSet::INTEGER_TYPE),
+        CUT_FOUND_FUNCTION
+        | CUT_FOUND_ALIAS_FUNCTION
+        | CUT_ANY_CASE_FUNCTION
+        | CUT_LAST_FUNCTION
+        | CUT_AT_ANY_FUNCTION
+        | READ_TOKEN_FUNCTION => TypeSet::FALSE_TYPE.join_types(TypeSet::TEXT_TYPE),
+        REPLACE_PART_FUNCTION | COUNT_BYTES_FUNCTION => {
+            TypeSet::ARRAY_TYPE.join_types(TypeSet::TEXT_TYPE)
+        }
+        COUNT_WORDS_FUNCTION => TypeSet::ARRAY_TYPE.join_types(TypeSet::INTEGER_TYPE),
+        _ => TypeSet::INTEGER_TYPE.join_types(TypeSet::BOOLEAN_TYPE),
+    }
+}
+
 /// The types of what a function of a [`CodeInstruction::CallArray`] gives.
 pub fn find_array_types(function_number: i64) -> TypeSet {
     match function_number {
@@ -19583,6 +19617,9 @@ pub fn find_array_types(function_number: i64) -> TypeSet {
         FORMAT_TEXT_FUNCTION | FORMAT_LIST_FUNCTION | FORMAT_NUMBER_FUNCTION => TypeSet::TEXT_TYPE,
         SCAN_TEXT_FUNCTION => {
             TypeSet::ARRAY_TYPE.join_types(TypeSet::NULL_TYPE.join_types(TypeSet::INTEGER_TYPE))
+        }
+        _ if is_part_function(function_number) => {
+            find_part_types(find_part_number(function_number))
         }
         SEARCH_FUNCTION => {
             TypeSet::FALSE_TYPE.join_types(TypeSet::INTEGER_TYPE.join_types(TypeSet::TEXT_TYPE))
@@ -19797,7 +19834,7 @@ pub fn replace_operand(
         ) {
             (NAMED_SEARCH_FUNCTION, _) => UNSET_SEARCH_FUNCTION,
             (NAMED_KEY_FUNCTION, 0) => UNSET_KEY_FUNCTION,
-            (function_number, _) => function_number,
+            (function_number, _) => find_unset_part(function_number),
         };
         *function_place = (FIRST_ARRAY_FUNCTION - unset_function) as u8;
     }
@@ -20114,7 +20151,9 @@ pub fn find_once_read_texts(
                             ..
                         }
                 ) || matches!(code_instruction, CodeInstruction::CastValue { cast_kind, .. }
-                    if cast_kind.is_type_test()));
+                    if cast_kind.is_type_test())
+                    || matches!(code_instruction, CodeInstruction::CallArray { function_place, .. }
+                        if is_cut_part(FIRST_ARRAY_FUNCTION - i64::from(function_place))));
         }
         for value_operand in list_operands(code_instruction).into_iter().flatten() {
             if let ValueOperand::SlotValue(slot_index) = value_operand {

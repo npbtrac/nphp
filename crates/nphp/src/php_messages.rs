@@ -278,6 +278,8 @@ pub enum TextNotice {
     LongPrecision(&'static str, i64),
     /// `var_export` of an array inside itself.
     CircularValue,
+    /// A warning of a function: its name, and what PHP says.
+    CallWarning(&'static str, &'static str),
 }
 
 /// What PHP's functions on arrays warn of, but for what others do too. The
@@ -458,6 +460,10 @@ impl ValueNotice {
             #[cfg(not(nphp_lacks_texts))]
             ValueNotice::TextCall(TextNotice::CircularValue) => {
                 message_writer.write_str("var_export does not handle circular references")
+            }
+            #[cfg(not(nphp_lacks_texts))]
+            ValueNotice::TextCall(TextNotice::CallWarning(function_name, rule_text)) => {
+                write!(message_writer, "{function_name}(): {rule_text}")
             }
             ValueNotice::EmptyDecrement => {
                 message_writer.write_str("Decrement on empty string is deprecated as non-numeric")

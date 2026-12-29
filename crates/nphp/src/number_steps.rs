@@ -3083,7 +3083,7 @@ fn find_number_step(
             left_slot,
             constant_index,
             target_index,
-        } if target_index as usize > step_index => create_value_jump(
+        } => create_value_jump(
             CompareTest {
                 comparison_operator,
                 jump_mask: create_jump_mask(comparison_operator, jump_when),
@@ -3092,7 +3092,7 @@ fn find_number_step(
             ComparedValue::ConstantText(constant_index),
             [find_index(target_index), next_index],
         )
-        .unwrap_or(NumberStep::CompareText),
+        .or((target_index as usize > step_index).then_some(NumberStep::CompareText))?,
         RunInstruction::NotSlot {
             target_slot,
             source_slot,

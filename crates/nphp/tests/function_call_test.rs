@@ -405,11 +405,11 @@ fn refuse_before_running() {
         ),
         (
             "built-in",
-            "<?php echo 1;\necho strlen('a');\nfunction strlen_two() {}\n",
+            "<?php echo 1;\necho serialize('a');\nfunction strlen_two() {}\n",
             (
                 FAILURE_EXIT_CODE,
                 "",
-                "nphp: not supported: the function \"strlen()\" (only rand() and the functions the script declares are) in main.php on line 2\n",
+                "nphp: not supported: the function \"serialize()\" (only rand() and the functions the script declares are) in main.php on line 2\n",
             ),
         ),
         (

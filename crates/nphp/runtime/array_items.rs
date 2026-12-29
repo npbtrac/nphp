@@ -9,7 +9,7 @@ use crate::array_blocks::{ArrayKey, ArrayValue, ItemRun, ArrayView, LastMiss, hi
 use crate::native_layout::{
     ARRAY_TAG, CLOSURE_TAG, FALSE_TAG, FLOAT_TAG, HASH_SEED_ADDRESS, INTEGER_TAG, MAX_TEXT_TOTAL, NULL_TAG, STATIC_COUNT,
     KEPT_BLOCKS_ADDRESS, KEPT_KEYS_ADDRESS, KEPT_KEYS_SIZE, LAST_MISS_ADDRESS, LAST_MISS_SIZE, NUMBER_HINT_COUNT, NUMBER_HINTS_ADDRESS, RECENT_PLACE_COUNT,
-    RECENT_PLACES_ADDRESS, REFERENCE_TAG, TEXT_TAG, UNSET_TAG, WALK_RECORD_ADDRESS,
+    RECENT_PLACES_ADDRESS, REFERENCE_TAG, TEXT_TAG, TOKEN_PLACE_ADDRESS, TOKEN_STATE_ADDRESS, UNSET_TAG, WALK_RECORD_ADDRESS,
 };
 pub use crate::native_layout::KEPT_BLOCK_COUNT;
 use crate::key_texts::{KEPT_KEY_COUNT, KeptKey, MOST_PACKED_KEY, pack_key_bytes};
@@ -75,6 +75,42 @@ pub const FIRST_BLOCK_MARK: u8 = TEXT_TAG;
 /// What the byte is for an array that is no reference's.
 #[allow(dead_code)]
 pub const ARRAY_MARK: u8 = ARRAY_TAG;
+
+/// What `strtok` keeps between calls: the string it was given last, and
+/// where in it the next call goes on. It is in the program's memory, for
+/// its own code and for that from `eval`.
+pub struct TokenState {
+    pub token_text: ItemValue,
+    pub next_offset: usize,
+}
+
+/// What `strtok` kept, which is kept no more.
+#[allow(dead_code)]
+pub fn take_token_state() -> Option<TokenState> {
+    // Safety: the cell and the number are the program's, which starts them
+    // as zeros: no value.
+    unsafe {
+        let token_cell = TOKEN_STATE_ADDRESS as *mut ItemValue;
+        let token_text = core::mem::replace(&mut *token_cell, ItemValue::NO_VALUE);
+        if token_text.is_unset() {
+            return None;
+        }
+        Some(TokenState {
+            token_text,
+            next_offset: *(TOKEN_PLACE_ADDRESS as *const usize),
+        })
+    }
+}
+
+#[allow(dead_code)]
+pub fn put_token_state(token_state: TokenState) {
+    drop(take_token_state());
+    // Safety: the same.
+    unsafe {
+        (TOKEN_STATE_ADDRESS as *mut ItemValue).write(token_state.token_text);
+        *(TOKEN_PLACE_ADDRESS as *mut usize) = token_state.next_offset;
+    }
+}
 
 impl ItemValue {
     pub const NO_VALUE: ItemValue = ItemValue(ValueCell {
@@ -864,8 +900,23 @@ impl KeyBlock {
     }
 
     /// A string of its own; `None` past a memory limit.
+    #[inline(always)]
     pub fn copy_bytes(text_bytes: &[u8]) -> Option<KeyBlock> {
-        KeyBlock::join_bytes([text_bytes])
+        // Safety: the program's only heap state; the new block has room
+        // for the bytes.
+        unsafe {
+            let text_block =
+                text_heap::allocate_text(find_heap_state(), text_bytes.len() as u64);
+            if text_block.is_null() {
+                return None;
+            }
+            crate::runtime_support::copy_text_part(
+                text_heap::find_text_bytes(text_block),
+                text_bytes.as_ptr(),
+                text_bytes.len(),
+            );
+            Some(KeyBlock(text_block))
+        }
     }
 
     /// [`Self::copy_bytes`] of strings joined.

@@ -37,22 +37,23 @@ use crate::extension_registry::{FunctionIndex, find_lower_function};
 use crate::key_texts::{is_packed_word, pack_key_bytes};
 use crate::native_layout::{
     ARRAY_CALL_FIELD, ARRAY_TAG, ARRAYS_RUNTIME_ADDRESS, BUILT_IN_MEMORY_LIMIT, CALL_RULE_FIELD,
-    CALL_TRACE_SIZE, CALLED_CLOSURE_FIELD, CELL_SIZE, CELL_TAG_OFFSET, CLOSURE_TAG, CODE_ADDRESS,
-    CODE_END_ADDRESS, DATA_ADDRESS, ERROR_LEVEL_FIELD, EVAL_LINKS_FIELD, EVAL_LINKS_SIZE,
-    EVAL_RUNTIME_ADDRESS, EXIT_STATUS_FIELD, EXTENSION_NAME_INDEX, EXTENSION_RECORD_LINE,
-    EXTENSION_TABLE_FIELD, FAILED_CALL_TAG, FALSE_TAG, FLOAT_TAG, FUNCTION_ENTRIES_START,
-    FUNCTION_ENTRY_SIZE, FUNCTION_FILTER_SIZE, GIVEN_COUNT_SLOT, GLOBAL_BASE_FIELD,
-    GLOBAL_TABLE_FIELD, GLOBAL_USE_FIELD, HANDLER_CALL_FIELD, HEAP_STATE_FIELD, HEAP_STATE_SIZE,
-    HIDDEN_NAME_LENGTH, INCLUDE_COUNT_FIELD, INCLUDE_MARKS_FIELD, INCLUDE_TABLE_FIELD,
-    INCLUDE_TOP_FIELD, INTEGER_TAG, INTERNAL_PLACE_FLAG, LINKS_GLOBALS_USE, MAKES_REFERENCES_USE,
-    MEMORY_LIMIT_FIELD, MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS, NULL_TAG, NUMBER_CALL_FIELD,
-    NUMBERS_RUNTIME_ADDRESS, OUTPUT_LINK_FIELD, PENDING_FIELD, PLACE_PATH_OFFSET, POWER_PATH_FIELD,
-    REACHES_GLOBALS_USE, RETURN_CELL_FIELD, ROOT_BUFFER_SIZE, RUNTIME_ADDRESS, SEEDED_STATE_FIELD,
-    SETTINGS_BLOCK_FIELD, SHARED_PARAMETER_FLAG, SHARED_REST_FLAG, SHARED_RESULT_FLAG,
-    SHOW_RULE_FIELD, SPARE_CELL_FIELD, STACK_MARGIN_SIZE, STATIC_COUNT, STORE_TAG,
-    STRICT_CALL_FACT, STRICT_PLACE_FLAG, STRICT_SCOPE_USE, TEXT_CALL_FIELD, TEXT_HEADER_SIZE,
-    TEXT_LENGTH_OFFSET, TEXT_TAG, TEXTS_RUNTIME_ADDRESS, TIME_PENDING_FIELD, TRACE_TABLE_FIELD,
-    TRUE_TAG, TYPES_RUNTIME_ADDRESS, UNSET_TAG,
+    CALL_TRACE_SIZE, CALLED_CLOSURE_FIELD, CAST_PART_FACT, CELL_SIZE, CELL_TAG_OFFSET, CLOSURE_TAG,
+    CODE_ADDRESS, CODE_END_ADDRESS, DATA_ADDRESS, ERROR_LEVEL_FIELD, EVAL_LINKS_FIELD,
+    EVAL_LINKS_SIZE, EVAL_RUNTIME_ADDRESS, EXIT_STATUS_FIELD, EXTENSION_NAME_INDEX,
+    EXTENSION_RECORD_LINE, EXTENSION_TABLE_FIELD, FAILED_CALL_TAG, FALSE_TAG, FLOAT_TAG,
+    FUNCTION_ENTRIES_START, FUNCTION_ENTRY_SIZE, FUNCTION_FILTER_SIZE, GIVEN_COUNT_SLOT,
+    GLOBAL_BASE_FIELD, GLOBAL_TABLE_FIELD, GLOBAL_USE_FIELD, HANDLER_CALL_FIELD, HEAP_STATE_FIELD,
+    HEAP_STATE_SIZE, HIDDEN_NAME_LENGTH, INCLUDE_COUNT_FIELD, INCLUDE_MARKS_FIELD,
+    INCLUDE_TABLE_FIELD, INCLUDE_TOP_FIELD, INTEGER_TAG, INTERNAL_PLACE_FLAG, LINKS_GLOBALS_USE,
+    LOOSE_PART_FACT, MAKES_REFERENCES_USE, MEMORY_LIMIT_FIELD, MESSAGE_FIELD,
+    NAMES_RUNTIME_ADDRESS, NULL_TAG, NUMBER_CALL_FIELD, NUMBERS_RUNTIME_ADDRESS, OUTPUT_LINK_FIELD,
+    PENDING_FIELD, PLACE_PATH_OFFSET, POWER_PATH_FIELD, REACHES_GLOBALS_USE, RETURN_CELL_FIELD,
+    ROOT_BUFFER_SIZE, RUNTIME_ADDRESS, SEEDED_STATE_FIELD, SETTINGS_BLOCK_FIELD,
+    SHARED_PARAMETER_FLAG, SHARED_REST_FLAG, SHARED_RESULT_FLAG, SHOW_RULE_FIELD, SPARE_CELL_FIELD,
+    STACK_MARGIN_SIZE, STATIC_COUNT, STORE_TAG, STRICT_CALL_FACT, STRICT_PLACE_FLAG,
+    STRICT_SCOPE_USE, TEXT_CALL_FIELD, TEXT_HEADER_SIZE, TEXT_LENGTH_OFFSET, TEXT_TAG,
+    TEXTS_RUNTIME_ADDRESS, TIME_PENDING_FIELD, TRACE_TABLE_FIELD, TRUE_TAG, TYPES_RUNTIME_ADDRESS,
+    UNSET_TAG,
 };
 use crate::number_functions::BELOW_HALF_BITS;
 use crate::php_messages::{E_ALL, E_WARNING, SILENCE_MASK, ThrownClass};
@@ -76,33 +77,41 @@ use crate::slot_types::{SlotFact, SlotKinds, SlotTypes};
 use crate::value_rules::CLOSURE_NUMBER_BASE;
 use crate::value_rules::float_power::PATH_FUSED;
 use crate::value_rules::{
-    ABSOLUTE_FUNCTION, ARRAY_CALL_FUNCTION, ArithmeticOperator, COLUMN_FUNCTION,
-    COMMON_LOG_FUNCTION, CONSTANT_FUNCTION, CONVERT_BASE_FUNCTION, COUNT_ARGUMENTS_FUNCTION,
-    COUNT_RANGE_LOOK, COUNT_RESULT_LOOK, COUNT_VALUES_FUNCTION, CastKind, ComparisonOperator,
-    DEFINED_FUNCTION, DIVIDE_FLOAT_FUNCTION, DIVIDE_WHOLE_FUNCTION, ERROR_REPORTING_FUNCTION,
-    EXPONENTIAL_FUNCTION, FIRST_ARRAY_FUNCTION, FIRST_KEY_FUNCTION, FIRST_VALUE_FUNCTION, FindKind,
-    FunctionFailure, GET_HANDLER_FUNCTION, GIVEN_VALUE, GREATEST_FUNCTION, GREATEST_PAIR_FUNCTION,
-    HYPOTENUSE_FUNCTION, INCLUDED_FILES_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION,
-    INI_SET_FUNCTION, INTEGER_VALUE_FUNCTION, IS_FINITE_FUNCTION, IS_INFINITE_FUNCTION,
-    IS_LIST_FUNCTION, IS_NAN_FUNCTION, JOINED_KEY_LOOK, KEEP_ARRAY_LOOK, KEY_EXISTS_FUNCTION,
-    LAST_KEY_FUNCTION, LAST_VALUE_FUNCTION, LEAST_FUNCTION, LEAST_PAIR_FUNCTION,
-    LIST_ARGUMENTS_FUNCTION, LIST_KEYS_FUNCTION, LIST_VALUES_FUNCTION, MERSENNE_RAND_FUNCTION,
-    MERSENNE_SEED_FUNCTION, NAME_TABLE_ENTRY_SIZE, NAME_TABLE_HEADER_SIZE, NAMED_KEY_FUNCTION,
-    NAMED_SEARCH_FUNCTION, NATURAL_LOG_FUNCTION, NameFailure, NameFilter, NumberValue,
-    OffsetReadKind, PARSE_QUANTITY_FUNCTION, PICK_KEYS_FUNCTION, PLAN_COLUMN_LOOK,
+    ABSOLUTE_FUNCTION, ARRAY_CALL_FUNCTION, ArithmeticOperator, COLLATE_FUNCTION, COLUMN_FUNCTION,
+    COMMON_LOG_FUNCTION, COMPARE_ANY_CASE_FUNCTION, COMPARE_NATURALLY_ANY_CASE_FUNCTION,
+    COMPARE_NATURALLY_FUNCTION, COMPARE_PART_FUNCTION, COMPARE_STARTS_ANY_CASE_FUNCTION,
+    COMPARE_STARTS_FUNCTION, COMPARE_TEXTS_FUNCTION, COMPARE_VERSIONS_FUNCTION, CONSTANT_FUNCTION,
+    CONVERT_BASE_FUNCTION, COUNT_ARGUMENTS_FUNCTION, COUNT_BYTES_FUNCTION, COUNT_FOUND_FUNCTION,
+    COUNT_RANGE_LOOK, COUNT_RESULT_LOOK, COUNT_START_IN_FUNCTION, COUNT_START_OUT_FUNCTION,
+    COUNT_VALUES_FUNCTION, COUNT_WORDS_FUNCTION, CREATE_BYTE_FUNCTION, CUT_ANY_CASE_FUNCTION,
+    CUT_AT_ANY_FUNCTION, CUT_FOUND_ALIAS_FUNCTION, CUT_FOUND_FUNCTION, CUT_LAST_FUNCTION,
+    CUT_TEXT_FUNCTION, CastKind, ComparisonOperator, DEFINED_FUNCTION, DIVIDE_FLOAT_FUNCTION,
+    DIVIDE_WHOLE_FUNCTION, ENDS_TEXT_FUNCTION, ERROR_REPORTING_FUNCTION, EXPONENTIAL_FUNCTION,
+    FIND_ANY_CASE_FUNCTION, FIND_LAST_ANY_CASE_FUNCTION, FIND_LAST_FUNCTION, FIND_TEXT_FUNCTION,
+    FIRST_ARRAY_FUNCTION, FIRST_KEY_FUNCTION, FIRST_VALUE_FUNCTION, FindKind, FunctionFailure,
+    GET_HANDLER_FUNCTION, GIVEN_VALUE, GREATEST_FUNCTION, GREATEST_PAIR_FUNCTION,
+    HOLDS_TEXT_FUNCTION, HYPOTENUSE_FUNCTION, INCLUDED_FILES_FUNCTION, INI_GET_FUNCTION,
+    INI_RESTORE_FUNCTION, INI_SET_FUNCTION, INTEGER_VALUE_FUNCTION, IS_FINITE_FUNCTION,
+    IS_INFINITE_FUNCTION, IS_LIST_FUNCTION, IS_NAN_FUNCTION, JOINED_KEY_LOOK, KEEP_ARRAY_LOOK,
+    KEY_EXISTS_FUNCTION, LAST_KEY_FUNCTION, LAST_VALUE_FUNCTION, LEAST_FUNCTION,
+    LEAST_PAIR_FUNCTION, LIST_ARGUMENTS_FUNCTION, LIST_KEYS_FUNCTION, LIST_VALUES_FUNCTION,
+    MERSENNE_RAND_FUNCTION, MERSENNE_SEED_FUNCTION, NAME_TABLE_ENTRY_SIZE, NAME_TABLE_HEADER_SIZE,
+    NAMED_KEY_FUNCTION, NAMED_SEARCH_FUNCTION, NATURAL_LOG_FUNCTION, NameFailure, NameFilter,
+    NumberValue, OffsetReadKind, PARSE_QUANTITY_FUNCTION, PICK_KEYS_FUNCTION, PLAN_COLUMN_LOOK,
     PLAN_COUNTS_LOOK, PLAN_FLOATS_LOOK, PLAN_KEYS_LOOK, PLAN_MATCHES_LOOK, PLAN_RANGE_LOOK,
     PLAN_ROWS_LOOK, PLAN_VALUES_LOOK, PRODUCT_FUNCTION, PointerUse, RAISE_FLOAT_FUNCTION,
     RAISE_FUNCTION, RAND_FUNCTION, RANGE_FUNCTION, READ_ARGUMENT_FUNCTION, READ_BINARY_FUNCTION,
-    READ_COLUMN_LOOK, READ_COUNTS_LOOK, READ_FLOATS_LOOK, READ_HEX_FUNCTION, READ_KEYS_LOOK,
-    READ_OCTAL_FUNCTION, READ_RANGE_LOOK, READ_ROWS_LOOK, READ_VALUES_LOOK,
-    REGISTER_SHUTDOWN_FUNCTION, REMAINDER_FUNCTION, REQUIRED_FILES_FUNCTION,
-    RESTORE_HANDLER_FUNCTION, ROUND_DOWN_FUNCTION, ROUND_FUNCTION, ROUND_UP_FUNCTION,
-    SEARCH_FUNCTION, SEED_FUNCTION, SET_HANDLER_FUNCTION, SPECIAL_NAME_FLAG, SPREAD_ARRAY_CALL,
-    SPREAD_CALL, SQUARE_ROOT_FUNCTION, SUM_COUNTS_LOOK, SUM_FUNCTION, ScopeUse, StepDirection,
-    TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION,
-    ValueBuffer, ValueView, WRITE_BINARY_FUNCTION, WRITE_HEX_FUNCTION, WRITE_OCTAL_FUNCTION,
-    find_own_name, format_value, gives_new_array, is_array_function, is_number_function,
-    is_text_function, is_text_operation, is_unshown_call, read_plain_number,
+    READ_BYTE_FUNCTION, READ_COLUMN_LOOK, READ_COUNTS_LOOK, READ_FLOATS_LOOK, READ_HEX_FUNCTION,
+    READ_KEYS_LOOK, READ_OCTAL_FUNCTION, READ_RANGE_LOOK, READ_ROWS_LOOK, READ_TOKEN_FUNCTION,
+    READ_VALUES_LOOK, REGISTER_SHUTDOWN_FUNCTION, REMAINDER_FUNCTION, REPLACE_PART_FUNCTION,
+    REQUIRED_FILES_FUNCTION, RESTORE_HANDLER_FUNCTION, ROUND_DOWN_FUNCTION, ROUND_FUNCTION,
+    ROUND_UP_FUNCTION, SEARCH_FUNCTION, SEED_FUNCTION, SET_HANDLER_FUNCTION, SPECIAL_NAME_FLAG,
+    SPREAD_ARRAY_CALL, SPREAD_CALL, SQUARE_ROOT_FUNCTION, STARTS_TEXT_FUNCTION, SUM_COUNTS_LOOK,
+    SUM_FUNCTION, ScopeUse, StepDirection, TEXT_LENGTH_FUNCTION, TIME_LIMIT_FUNCTION,
+    TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView,
+    WRITE_BINARY_FUNCTION, WRITE_HEX_FUNCTION, WRITE_OCTAL_FUNCTION, find_own_name,
+    find_part_number, format_value, gives_new_array, is_array_function, is_cut_part,
+    is_number_function, is_text_function, is_text_operation, is_unshown_call, read_plain_number,
     write_missing_argument,
 };
 use crate::value_types::{CallRule, RefusedValue, StrictRule, TypeSet, write_type_refusal};
@@ -172,22 +181,33 @@ use native_runtime_symbols::{
     NPHP_CHECK_OFFSET_ADDRESS, NPHP_CHECK_TYPE_ADDRESS, NPHP_CODE_START_ARRAYS_RUNTIME,
     NPHP_CODE_START_EVAL_RUNTIME, NPHP_CODE_START_NAMES_RUNTIME, NPHP_CODE_START_NATIVE_RUNTIME,
     NPHP_CODE_START_NUMBERS_RUNTIME, NPHP_CODE_START_TEXTS_RUNTIME, NPHP_CODE_START_TYPES_RUNTIME,
-    NPHP_COLLECT_ARRAY_COLUMN_ADDRESS, NPHP_COMPACT_SLOT_ADDRESS, NPHP_COMPARE_NUMBER_JOIN_ADDRESS,
-    NPHP_COMPARE_PARTS_ADDRESS, NPHP_COMPARE_VALUES_ADDRESS, NPHP_COMPARE_WITH_ADDRESS,
-    NPHP_COMPUTE_ARITHMETIC_ADDRESS, NPHP_COPY_IF_SET_ADDRESS, NPHP_COPY_VALUE_ADDRESS,
-    NPHP_COUNT_ARRAY_VALUES_ADDRESS, NPHP_COUNT_MATCHING_KEYS_ADDRESS,
-    NPHP_COUNT_RANGE_ITEMS_ADDRESS, NPHP_COUNT_RESULT_ITEMS_ADDRESS, NPHP_COUNT_VARIABLES_ADDRESS,
-    NPHP_CREATE_CLOSURE_ADDRESS, NPHP_CREATE_NUMBER_RANGE_ADDRESS, NPHP_DECLARE_FUNCTION_ADDRESS,
+    NPHP_COLLATE_PART_ADDRESS, NPHP_COLLECT_ARRAY_COLUMN_ADDRESS, NPHP_COMPACT_SLOT_ADDRESS,
+    NPHP_COMPARE_ANY_CASE_PART_ADDRESS, NPHP_COMPARE_NATURALLY_ANY_CASE_PART_ADDRESS,
+    NPHP_COMPARE_NATURALLY_PART_ADDRESS, NPHP_COMPARE_NUMBER_JOIN_ADDRESS,
+    NPHP_COMPARE_PART_PART_ADDRESS, NPHP_COMPARE_PARTS_ADDRESS,
+    NPHP_COMPARE_STARTS_ANY_CASE_PART_ADDRESS, NPHP_COMPARE_STARTS_PART_ADDRESS,
+    NPHP_COMPARE_TEXTS_PART_ADDRESS, NPHP_COMPARE_VALUES_ADDRESS,
+    NPHP_COMPARE_VERSIONS_PART_ADDRESS, NPHP_COMPARE_WITH_ADDRESS, NPHP_COMPUTE_ARITHMETIC_ADDRESS,
+    NPHP_COPY_IF_SET_ADDRESS, NPHP_COPY_VALUE_ADDRESS, NPHP_COUNT_ARRAY_VALUES_ADDRESS,
+    NPHP_COUNT_BYTES_PART_ADDRESS, NPHP_COUNT_FOUND_PART_ADDRESS, NPHP_COUNT_MATCHING_KEYS_ADDRESS,
+    NPHP_COUNT_RANGE_ITEMS_ADDRESS, NPHP_COUNT_RESULT_ITEMS_ADDRESS,
+    NPHP_COUNT_START_IN_PART_ADDRESS, NPHP_COUNT_START_OUT_PART_ADDRESS,
+    NPHP_COUNT_VARIABLES_ADDRESS, NPHP_COUNT_WORDS_PART_ADDRESS, NPHP_CREATE_BYTE_PART_ADDRESS,
+    NPHP_CREATE_CLOSURE_ADDRESS, NPHP_CREATE_NUMBER_RANGE_ADDRESS, NPHP_CUT_ANY_CASE_PART_ADDRESS,
+    NPHP_CUT_AT_ANY_PART_ADDRESS, NPHP_CUT_FOUND_ALIAS_PART_ADDRESS, NPHP_CUT_FOUND_PART_ADDRESS,
+    NPHP_CUT_LAST_PART_ADDRESS, NPHP_CUT_TEXT_PART_ADDRESS, NPHP_DECLARE_FUNCTION_ADDRESS,
     NPHP_EMPTY_LIST_ADDRESS, NPHP_END_PLAIN_WALK_ADDRESS, NPHP_END_SHARED_WALK_ADDRESS,
-    NPHP_EXTRACT_SLOT_ADDRESS, NPHP_FIND_ARRAY_KEY_ADDRESS, NPHP_FIND_COMMON_LOG_ADDRESS,
-    NPHP_FIND_EXPONENTIAL_ADDRESS, NPHP_FIND_FIRST_KEY_ADDRESS, NPHP_FIND_FIRST_VALUE_ADDRESS,
-    NPHP_FIND_FUNCTION_ADDRESS, NPHP_FIND_HYPOTENUSE_ADDRESS, NPHP_FIND_JOINED_FUNCTION_ADDRESS,
-    NPHP_FIND_JOINED_ITEM_ADDRESS, NPHP_FIND_LAST_KEY_ADDRESS, NPHP_FIND_LAST_VALUE_ADDRESS,
-    NPHP_FIND_NATURAL_LOG_ADDRESS, NPHP_FIND_NUMBER_ITEM_ADDRESS, NPHP_FIND_REMAINDER_ADDRESS,
-    NPHP_FIND_SHARING_ADDRESS, NPHP_FIND_SITE_ROOT_ADDRESS, NPHP_FIND_TEXT_ITEM_ADDRESS,
-    NPHP_FIND_WRITTEN_ITEM_ADDRESS, NPHP_GIVE_FUNCTION_ADDRESS, NPHP_GIVE_NOTICE_ADDRESS,
-    NPHP_HAS_ARRAY_KEY_ADDRESS, NPHP_HAS_JOINED_KEY_ADDRESS, NPHP_HAS_NAMED_KEY_ADDRESS,
-    NPHP_HAS_NUMBER_KEY_ADDRESS, NPHP_HAS_TEXT_KEY_ADDRESS, NPHP_IS_EQUAL_ADDRESS,
+    NPHP_ENDS_TEXT_PART_ADDRESS, NPHP_EXTRACT_SLOT_ADDRESS, NPHP_FIND_ANY_CASE_PART_ADDRESS,
+    NPHP_FIND_ARRAY_KEY_ADDRESS, NPHP_FIND_COMMON_LOG_ADDRESS, NPHP_FIND_EXPONENTIAL_ADDRESS,
+    NPHP_FIND_FIRST_KEY_ADDRESS, NPHP_FIND_FIRST_VALUE_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS,
+    NPHP_FIND_HYPOTENUSE_ADDRESS, NPHP_FIND_JOINED_FUNCTION_ADDRESS, NPHP_FIND_JOINED_ITEM_ADDRESS,
+    NPHP_FIND_LAST_ANY_CASE_PART_ADDRESS, NPHP_FIND_LAST_KEY_ADDRESS, NPHP_FIND_LAST_PART_ADDRESS,
+    NPHP_FIND_LAST_VALUE_ADDRESS, NPHP_FIND_NATURAL_LOG_ADDRESS, NPHP_FIND_NUMBER_ITEM_ADDRESS,
+    NPHP_FIND_REMAINDER_ADDRESS, NPHP_FIND_SHARING_ADDRESS, NPHP_FIND_SITE_ROOT_ADDRESS,
+    NPHP_FIND_TEXT_ITEM_ADDRESS, NPHP_FIND_TEXT_PART_ADDRESS, NPHP_FIND_WRITTEN_ITEM_ADDRESS,
+    NPHP_GIVE_FUNCTION_ADDRESS, NPHP_GIVE_NOTICE_ADDRESS, NPHP_HAS_ARRAY_KEY_ADDRESS,
+    NPHP_HAS_JOINED_KEY_ADDRESS, NPHP_HAS_NAMED_KEY_ADDRESS, NPHP_HAS_NUMBER_KEY_ADDRESS,
+    NPHP_HAS_TEXT_KEY_ADDRESS, NPHP_HOLDS_TEXT_PART_ADDRESS, NPHP_IS_EQUAL_ADDRESS,
     NPHP_IS_IDENTICAL_ADDRESS, NPHP_JOIN_NUMBER_ADDRESS, NPHP_JOIN_PARTS_ADDRESS,
     NPHP_JOIN_VALUES_ADDRESS, NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_KEEP_MADE_ARRAY_ADDRESS,
     NPHP_LINK_BY_NAME_ADDRESS, NPHP_LINK_PLAIN_NAME_ADDRESS, NPHP_LIST_ARGUMENTS_ADDRESS,
@@ -200,30 +220,34 @@ use native_runtime_symbols::{
     NPHP_PLAN_ROW_COLUMN_ADDRESS, NPHP_PLAN_VALUE_COUNTS_ADDRESS, NPHP_PRINT_NOTICES_ADDRESS,
     NPHP_PRINT_WARNING_ADDRESS, NPHP_RAISE_FLOAT_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS,
     NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_JOINED_NAME_ADDRESS, NPHP_READ_BY_NAME_ADDRESS,
-    NPHP_READ_CALLEE_ADDRESS, NPHP_READ_CONSTANT_ADDRESS, NPHP_READ_CONSTANT_NAMED_ADDRESS,
-    NPHP_READ_INDEXED_ROW_ADDRESS, NPHP_READ_LISTED_KEY_ADDRESS, NPHP_READ_LISTED_VALUE_ADDRESS,
-    NPHP_READ_OFFSET_ADDRESS, NPHP_READ_PATH_ADDRESS, NPHP_READ_RANGE_FLOAT_ADDRESS,
-    NPHP_READ_RANGE_NUMBER_ADDRESS, NPHP_READ_ROW_COLUMN_ADDRESS, NPHP_READ_SHARED_ADDRESS,
-    NPHP_READ_VALUE_COUNT_ADDRESS, NPHP_REFILL_ARRAY_ADDRESS, NPHP_REFILL_LIST_ADDRESS,
-    NPHP_REFUSE_COUNT_ADDRESS, NPHP_REFUSE_FEW_ADDRESS, NPHP_REFUSE_REFERENCE_ADDRESS,
-    NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_PLACES_ADDRESS,
-    NPHP_RELEASE_STORE_ADDRESS, NPHP_REMOVE_OWN_ITEM_ADDRESS, NPHP_REPLACE_TEXT_ADDRESS,
+    NPHP_READ_BYTE_PART_ADDRESS, NPHP_READ_CALLEE_ADDRESS, NPHP_READ_CONSTANT_ADDRESS,
+    NPHP_READ_CONSTANT_NAMED_ADDRESS, NPHP_READ_INDEXED_ROW_ADDRESS, NPHP_READ_LISTED_KEY_ADDRESS,
+    NPHP_READ_LISTED_VALUE_ADDRESS, NPHP_READ_OFFSET_ADDRESS, NPHP_READ_PATH_ADDRESS,
+    NPHP_READ_RANGE_FLOAT_ADDRESS, NPHP_READ_RANGE_NUMBER_ADDRESS, NPHP_READ_ROW_COLUMN_ADDRESS,
+    NPHP_READ_SHARED_ADDRESS, NPHP_READ_TOKEN_PART_ADDRESS, NPHP_READ_VALUE_COUNT_ADDRESS,
+    NPHP_REFILL_ARRAY_ADDRESS, NPHP_REFILL_LIST_ADDRESS, NPHP_REFUSE_COUNT_ADDRESS,
+    NPHP_REFUSE_FEW_ADDRESS, NPHP_REFUSE_REFERENCE_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS,
+    NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_PLACES_ADDRESS, NPHP_RELEASE_STORE_ADDRESS,
+    NPHP_REMOVE_OWN_ITEM_ADDRESS, NPHP_REPLACE_PART_PART_ADDRESS, NPHP_REPLACE_TEXT_ADDRESS,
     NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS, NPHP_ROUND_DOWN_ADDRESS,
     NPHP_ROUND_FLOAT_ADDRESS, NPHP_ROUND_UP_ADDRESS, NPHP_RUN_EVAL_ADDRESS,
     NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SEARCH_ARRAY_ADDRESS, NPHP_SET_PLACE_ADDRESS,
     NPHP_SHARE_SPREAD_ADDRESS, NPHP_SHARE_VALUE_ADDRESS, NPHP_SPREAD_ARRAY_ADDRESS,
     NPHP_START_ARRAY_ADDRESS, NPHP_START_PLAIN_WALK_ADDRESS, NPHP_START_SHARED_WALK_ADDRESS,
-    NPHP_START_TIME_LIMIT_ADDRESS, NPHP_START_WALK_ADDRESS, NPHP_STEP_VALUE_ADDRESS,
-    NPHP_TAKE_CAPTURED_ADDRESS, NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS,
-    NPHP_USE_POINTER_ADDRESS, NPHP_USE_SCOPE_ADDRESS, NPHP_VALUES_END_ARRAYS_RUNTIME,
-    NPHP_VALUES_END_EVAL_RUNTIME, NPHP_VALUES_END_NAMES_RUNTIME, NPHP_VALUES_END_NATIVE_RUNTIME,
-    NPHP_VALUES_END_NUMBERS_RUNTIME, NPHP_VALUES_END_TEXTS_RUNTIME, NPHP_VALUES_END_TYPES_RUNTIME,
-    NPHP_VIEW_TEXT_ADDRESS, NPHP_WALK_SHARED_ADDRESS, NPHP_WALK_TURNS_ADDRESS,
-    NPHP_WRAP_VALUE_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS,
-    NPHP_WRITE_CHANGED_COPY_ADDRESS, NPHP_WRITE_CHANGED_NUMBER_ADDRESS,
-    NPHP_WRITE_FEW_ARGUMENTS_ADDRESS, NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_KEY_ADDRESS,
-    NPHP_WRITE_OFFSET_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_SHARED_ADDRESS,
-    NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
+    NPHP_START_TIME_LIMIT_ADDRESS, NPHP_START_WALK_ADDRESS, NPHP_STARTS_TEXT_PART_ADDRESS,
+    NPHP_STEP_VALUE_ADDRESS, NPHP_TAKE_CAPTURED_ADDRESS, NPHP_TEST_VALUE_ADDRESS,
+    NPHP_TEXT_LENGTH_PART_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS, NPHP_USE_CUT_ANY_CASE_ADDRESS,
+    NPHP_USE_CUT_AT_ANY_ADDRESS, NPHP_USE_CUT_FOUND_ADDRESS, NPHP_USE_CUT_LAST_ADDRESS,
+    NPHP_USE_CUT_TEXT_ADDRESS, NPHP_USE_POINTER_ADDRESS, NPHP_USE_SCOPE_ADDRESS,
+    NPHP_VALUES_END_ARRAYS_RUNTIME, NPHP_VALUES_END_EVAL_RUNTIME, NPHP_VALUES_END_NAMES_RUNTIME,
+    NPHP_VALUES_END_NATIVE_RUNTIME, NPHP_VALUES_END_NUMBERS_RUNTIME, NPHP_VALUES_END_TEXTS_RUNTIME,
+    NPHP_VALUES_END_TYPES_RUNTIME, NPHP_VIEW_TEXT_ADDRESS, NPHP_WALK_SHARED_ADDRESS,
+    NPHP_WALK_TURNS_ADDRESS, NPHP_WRAP_VALUE_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS,
+    NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_CHANGED_COPY_ADDRESS,
+    NPHP_WRITE_CHANGED_NUMBER_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
+    NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_KEY_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS,
+    NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_SHARED_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS,
+    NPHP_WRITE_UNMATCHED_ADDRESS,
 };
 
 /// The bits of an infinite float shifted left by one, which loses its
@@ -1114,6 +1138,22 @@ fn find_joined_compare(
         }
         _ => return None,
     };
+    find_text_compare(
+        instruction_items,
+        constant_items,
+        join_index,
+        (join_slot, part_items),
+    )
+}
+
+/// The comparison after the instruction at `join_index`, which makes the
+/// string in `join_slot`.
+fn find_text_compare(
+    instruction_items: &[CodeInstruction],
+    constant_items: &[ScriptConstant],
+    join_index: usize,
+    (join_slot, part_items): (u32, [PartOperand; JOINED_PART_COUNT]),
+) -> Option<JoinedCompare> {
     let (comparison_operator, left_operand, right_operand, jump_when, target_index, value_slot) =
         match *instruction_items.get(join_index + 1)? {
             CodeInstruction::JumpIfCompare {
@@ -1201,6 +1241,93 @@ fn find_joined_compare(
         target_index,
         value_slot,
     })
+}
+
+/// A call that cuts a string ([`is_cut_part`]) into a temporary slot that
+/// only the cast or the comparison right after reads: the runtime uses the
+/// bytes where they are, with no string made of them.
+#[derive(Clone, Copy)]
+struct UsedPart {
+    function_number: i64,
+    argument_items: [PartOperand; SHORT_ARGUMENT_COUNT],
+    argument_count: u8,
+    call_bits: u8,
+    part_slot: u32,
+    part_use: PartUse,
+}
+
+#[derive(Clone, Copy)]
+enum PartUse {
+    /// `(int)`, into this slot.
+    CastInto(u32),
+    ComparePart(JoinedCompare),
+}
+
+/// The [`UsedPart`] at `call_index`, which [`find_once_read_texts`] found
+/// read only by the instruction after it.
+fn find_used_part(
+    instruction_items: &[CodeInstruction],
+    constant_items: &[ScriptConstant],
+    call_index: usize,
+) -> Option<UsedPart> {
+    let CodeInstruction::CallArray {
+        target_slot: part_slot,
+        function_place,
+        argument_count: argument_count @ 1..=3,
+        call_bits,
+        argument_items,
+    } = *instruction_items.get(call_index)?
+    else {
+        return None;
+    };
+    let function_number = FIRST_ARRAY_FUNCTION - i64::from(function_place);
+    if !is_cut_part(function_number) {
+        return None;
+    }
+    let part_use = match *instruction_items.get(call_index + 1)? {
+        CodeInstruction::CastValue {
+            cast_kind: CastKind::IntegerNumber,
+            target_slot,
+            source_operand,
+        } if source_operand == ValueOperand::SlotValue(part_slot) => PartUse::CastInto(target_slot),
+        _ => {
+            let part_compare = find_text_compare(
+                instruction_items,
+                constant_items,
+                call_index,
+                (part_slot, [PartOperand::NO_PART; JOINED_PART_COUNT]),
+            )?;
+            // `==` may compare two strings as numbers; one written in the
+            // script that is none was looked at.
+            if matches!(
+                part_compare.comparison_operator,
+                ComparisonOperator::IsEqual | ComparisonOperator::NotEqual
+            ) && matches!(part_compare.other_operand, ValueOperand::SlotValue(_))
+            {
+                return None;
+            }
+            PartUse::ComparePart(part_compare)
+        }
+    };
+    Some(UsedPart {
+        function_number,
+        argument_items,
+        argument_count,
+        call_bits,
+        part_slot,
+        part_use,
+    })
+}
+
+/// The entry of the runtime that uses what a function cuts.
+fn find_use_entry(function_number: i64) -> u64 {
+    match find_part_number(function_number) {
+        CUT_TEXT_FUNCTION => NPHP_USE_CUT_TEXT_ADDRESS,
+        CUT_ANY_CASE_FUNCTION => NPHP_USE_CUT_ANY_CASE_ADDRESS,
+        CUT_LAST_FUNCTION => NPHP_USE_CUT_LAST_ADDRESS,
+        CUT_AT_ANY_FUNCTION => NPHP_USE_CUT_AT_ANY_ADDRESS,
+        _ => NPHP_USE_CUT_FOUND_ADDRESS,
+    }
 }
 
 /// What `nphp_compare_parts` gives when it can't tell with no join
@@ -3306,6 +3433,28 @@ impl NativeCompiler<'_> {
                         ),
                     );
                 }
+                if once_read_items[instruction_index]
+                    && self.unjumped_items[instruction_index + 1]
+                    && let Some(used_part) = find_used_part(
+                        instruction_items,
+                        &bytecode_program.constant_items,
+                        instruction_index,
+                    )
+                {
+                    let target_index = match used_part.part_use {
+                        PartUse::CastInto(_) => instruction_index + 2,
+                        PartUse::ComparePart(part_compare) => part_compare.target_index as usize,
+                    };
+                    self.emit_used_part(
+                        bytecode_program,
+                        block_index,
+                        used_part,
+                        (
+                            instruction_labels[target_index],
+                            instruction_labels[instruction_index + 2],
+                        ),
+                    );
+                }
                 if self.repeated_items[instruction_index]
                     && let Some(shared_change) =
                         find_shared_change(instruction_items, instruction_index)
@@ -3680,6 +3829,28 @@ impl NativeCompiler<'_> {
                         joined_compare,
                         (
                             copy_labels[joined_compare.target_index as usize],
+                            copy_labels[instruction_index + 2],
+                        ),
+                    );
+                }
+                if once_read_items[instruction_index]
+                    && self.unjumped_items[instruction_index + 1]
+                    && let Some(used_part) = find_used_part(
+                        instruction_items,
+                        &bytecode_program.constant_items,
+                        instruction_index,
+                    )
+                {
+                    let target_index = match used_part.part_use {
+                        PartUse::CastInto(_) => instruction_index + 2,
+                        PartUse::ComparePart(part_compare) => part_compare.target_index as usize,
+                    };
+                    self.emit_used_part(
+                        bytecode_program,
+                        block_index,
+                        used_part,
+                        (
+                            copy_labels[target_index],
                             copy_labels[instruction_index + 2],
                         ),
                     );
@@ -9023,6 +9194,15 @@ impl NativeCompiler<'_> {
         (function_number, target_slot): (i64, u32),
         (argument_items, call_bits): (&[PartOperand], u8),
     ) {
+        let length_way = if self.writes_ordinary_form {
+            None
+        } else {
+            self.emit_length_look(function_number, argument_items)
+        };
+        if let Some((general_label, _)) = length_way {
+            self.code_assembler.begin_cold_code();
+            self.code_assembler.place_label(general_label);
+        }
         let moved_slots =
             self.emit_call_operands(bytecode_program, block_index, (argument_items, call_bits));
         let mut call_facts = argument_items.len() as i32;
@@ -9034,8 +9214,13 @@ impl NativeCompiler<'_> {
         assembler.emit_bytes(&(function_number as i32).to_le_bytes());
         assembler.emit_bytes(&[0x49, 0xC7, 0xC1]); // mov r9, imm32
         assembler.emit_bytes(&call_facts.to_le_bytes());
-        assembler.emit_call_address(NPHP_CALL_TEXT_ADDRESS);
+        assembler.emit_call_address(find_text_entry(function_number));
         self.emit_result_checks(block_index, line_number);
+        if let Some((_, given_label)) = length_way {
+            self.code_assembler.emit_jump(given_label);
+            self.code_assembler.end_cold_code();
+            self.code_assembler.place_label(given_label);
+        }
         self.emit_given_value(bytecode_program, block_index, target_slot, &moved_slots);
     }
 
@@ -10214,6 +10399,75 @@ impl NativeCompiler<'_> {
         self.code_assembler
             .emit_load_effective(RDI_REGISTER, other_field);
         self.emit_compare_parts(joined_compare, record_offset, (target_label, after_label));
+    }
+
+    /// A cut string that only a cast or a comparison reads ([`UsedPart`]):
+    /// on as [`Self::emit_joined_compare`], and to the two instructions as
+    /// written when the runtime did nothing.
+    fn emit_used_part(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        block_index: usize,
+        used_part: UsedPart,
+        (target_label, after_label): (CodeLabel, CodeLabel),
+    ) {
+        let argument_items = &used_part.argument_items[..usize::from(used_part.argument_count)];
+        let moved_slots = self.emit_call_operands(
+            bytecode_program,
+            block_index,
+            (argument_items, used_part.call_bits),
+        );
+        let mut call_facts = u64::from(used_part.argument_count);
+        match used_part.part_use {
+            PartUse::CastInto(_) => call_facts |= CAST_PART_FACT,
+            PartUse::ComparePart(part_compare) => {
+                if matches!(
+                    part_compare.comparison_operator,
+                    ComparisonOperator::IsEqual | ComparisonOperator::NotEqual
+                ) {
+                    call_facts |= LOOSE_PART_FACT;
+                }
+                // One with no value is not compared, as in
+                // emit_joined_compare.
+                self.emit_operand_address(
+                    bytecode_program,
+                    RCX_REGISTER,
+                    part_compare.other_operand,
+                    block_index,
+                    0,
+                );
+            }
+        }
+        let assembler = &mut self.code_assembler;
+        let written_label = assembler.create_label();
+        assembler.emit_bytes(&[0x49, 0xC7, 0xC0]); // mov r8, imm32
+        assembler.emit_bytes(&(call_facts as i32).to_le_bytes());
+        assembler.emit_call_address(find_use_entry(used_part.function_number));
+        assembler.emit_bytes(&[0x83, 0xFA, FAILED_CALL_TAG]); // cmp edx, imm8
+        assembler.emit_jump_if(EQUAL_CONDITION, written_label);
+        for moved_slot in moved_slots {
+            // The next string written there lets go of this one.
+            if moved_slot != used_part.part_slot {
+                self.emit_array_release((moved_slot, 1), (RAX_REGISTER, RAX_REGISTER));
+            }
+        }
+        self.held_slot = None;
+        match used_part.part_use {
+            PartUse::CastInto(target_slot) => {
+                self.emit_store_slot(target_slot, RAX_REGISTER);
+                self.code_assembler.emit_jump(after_label);
+            }
+            PartUse::ComparePart(part_compare) => {
+                if matches!(
+                    part_compare.comparison_operator,
+                    ComparisonOperator::NotEqual | ComparisonOperator::NotIdentical
+                ) {
+                    self.code_assembler.emit_bytes(&[0x48, 0x83, 0xF0, 0x01]); // xor rax, 1
+                }
+                self.emit_compare_end(part_compare, (target_label, after_label));
+            }
+        }
+        self.code_assembler.place_label(written_label);
     }
 
     /// [`Self::emit_joined_compare`] for a string of a slot compared with
@@ -16771,6 +17025,46 @@ fn write_elf_file(
         file_bytes.extend_from_slice(piece_bytes);
     }
     file_bytes
+}
+
+/// The entry a function on strings has in the runtime's piece for them
+/// (`runtime/texts_runtime.rs`).
+fn find_text_entry(function_number: i64) -> u64 {
+    match find_part_number(function_number) {
+        TEXT_LENGTH_FUNCTION => NPHP_TEXT_LENGTH_PART_ADDRESS,
+        CUT_TEXT_FUNCTION => NPHP_CUT_TEXT_PART_ADDRESS,
+        FIND_TEXT_FUNCTION => NPHP_FIND_TEXT_PART_ADDRESS,
+        HOLDS_TEXT_FUNCTION => NPHP_HOLDS_TEXT_PART_ADDRESS,
+        STARTS_TEXT_FUNCTION => NPHP_STARTS_TEXT_PART_ADDRESS,
+        CUT_FOUND_FUNCTION => NPHP_CUT_FOUND_PART_ADDRESS,
+        ENDS_TEXT_FUNCTION => NPHP_ENDS_TEXT_PART_ADDRESS,
+        FIND_ANY_CASE_FUNCTION => NPHP_FIND_ANY_CASE_PART_ADDRESS,
+        FIND_LAST_FUNCTION => NPHP_FIND_LAST_PART_ADDRESS,
+        FIND_LAST_ANY_CASE_FUNCTION => NPHP_FIND_LAST_ANY_CASE_PART_ADDRESS,
+        CUT_FOUND_ALIAS_FUNCTION => NPHP_CUT_FOUND_ALIAS_PART_ADDRESS,
+        CUT_ANY_CASE_FUNCTION => NPHP_CUT_ANY_CASE_PART_ADDRESS,
+        CUT_LAST_FUNCTION => NPHP_CUT_LAST_PART_ADDRESS,
+        COMPARE_TEXTS_FUNCTION => NPHP_COMPARE_TEXTS_PART_ADDRESS,
+        COMPARE_STARTS_FUNCTION => NPHP_COMPARE_STARTS_PART_ADDRESS,
+        COMPARE_ANY_CASE_FUNCTION => NPHP_COMPARE_ANY_CASE_PART_ADDRESS,
+        COMPARE_STARTS_ANY_CASE_FUNCTION => NPHP_COMPARE_STARTS_ANY_CASE_PART_ADDRESS,
+        COLLATE_FUNCTION => NPHP_COLLATE_PART_ADDRESS,
+        COMPARE_NATURALLY_FUNCTION => NPHP_COMPARE_NATURALLY_PART_ADDRESS,
+        COMPARE_NATURALLY_ANY_CASE_FUNCTION => NPHP_COMPARE_NATURALLY_ANY_CASE_PART_ADDRESS,
+        COMPARE_PART_FUNCTION => NPHP_COMPARE_PART_PART_ADDRESS,
+        COUNT_FOUND_FUNCTION => NPHP_COUNT_FOUND_PART_ADDRESS,
+        REPLACE_PART_FUNCTION => NPHP_REPLACE_PART_PART_ADDRESS,
+        COUNT_START_IN_FUNCTION => NPHP_COUNT_START_IN_PART_ADDRESS,
+        COUNT_START_OUT_FUNCTION => NPHP_COUNT_START_OUT_PART_ADDRESS,
+        CUT_AT_ANY_FUNCTION => NPHP_CUT_AT_ANY_PART_ADDRESS,
+        READ_TOKEN_FUNCTION => NPHP_READ_TOKEN_PART_ADDRESS,
+        COUNT_WORDS_FUNCTION => NPHP_COUNT_WORDS_PART_ADDRESS,
+        COUNT_BYTES_FUNCTION => NPHP_COUNT_BYTES_PART_ADDRESS,
+        READ_BYTE_FUNCTION => NPHP_READ_BYTE_PART_ADDRESS,
+        CREATE_BYTE_FUNCTION => NPHP_CREATE_BYTE_PART_ADDRESS,
+        COMPARE_VERSIONS_FUNCTION => NPHP_COMPARE_VERSIONS_PART_ADDRESS,
+        _ => NPHP_CALL_TEXT_ADDRESS,
+    }
 }
 
 /// The entry of its own a function on arrays has in the runtime's piece for

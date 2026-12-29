@@ -13,7 +13,7 @@ use crate::text_functions::{CallOutlet, call_text_function, convert_shown_text, 
 use crate::value_cells::{
     append_frame_views, find_call_kind, keep_message_bytes, keep_notices, write_stop,
 };
-use crate::value_rules::{FunctionFailure, ValueBuffer, ValueView, find_own_name};
+use crate::value_rules::{FunctionFailure, ValueBuffer, ValueView, find_own_name, is_unshown_call};
 
 /// The program's output and the messages that wait for its code to print
 /// them: what is printed meanwhile waits behind them.
@@ -72,8 +72,8 @@ pub(crate) fn print_output(printed_bytes: &[u8]) {
     }
 }
 
-/// An error's message, with the frame of the call that gives it; its
-/// length.
+/// An error's message, with the frame of the call that gives it when PHP
+/// shows one; its length.
 #[cold]
 #[inline(never)]
 fn write_text_failure<'cell>(
@@ -85,8 +85,11 @@ fn write_text_failure<'cell>(
         find_call_kind(function_failure),
         |message_writer| function_failure.write_message(message_writer),
     );
+    if is_unshown_call(text_call.function_number) {
+        return message_length;
+    }
     // Only the first ones are shown converted.
-    let mut value_buffers = [ValueBuffer::default(); 4];
+    let mut value_buffers = [ValueBuffer::default(); 5];
     let mut buffer_items = value_buffers.iter_mut();
     let views = (0..count_shown_values(text_call, read_argument)).map(|argument_index| {
         let value_view = read_shown_value(text_call, argument_index, read_argument);

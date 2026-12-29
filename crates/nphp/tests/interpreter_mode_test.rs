@@ -430,9 +430,9 @@ fn refuse_what_is_not_on_the_list() {
         );
     }
     check_refusal(
-        "strlen",
-        &[("main.php", "<?php echo strlen(1);")],
-        "nphp: not supported: the function \"strlen()\" (only rand() and the functions the script declares are) in main.php on line 1",
+        "serialize",
+        &[("main.php", "<?php echo serialize(1);")],
+        "nphp: not supported: the function \"serialize()\" (only rand() and the functions the script declares are) in main.php on line 1",
     );
     check_refusal(
         "sin",

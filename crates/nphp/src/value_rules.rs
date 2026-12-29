@@ -1565,8 +1565,14 @@ pub fn read_first_digits(text_bytes: &[u8]) -> Option<i64> {
     let mut whole_number = 0;
     for (byte_index, &text_byte) in text_bytes.iter().enumerate() {
         if !text_byte.is_ascii_digit() {
-            return (byte_index > 0 && !matches!(text_byte, b'.' | b'e' | b'E'))
-                .then_some(whole_number);
+            // A point with no digit and no exponent after it adds nothing.
+            let is_float = match text_byte {
+                b'.' => text_bytes
+                    .get(byte_index + 1)
+                    .is_some_and(|next_byte| matches!(next_byte, b'0'..=b'9' | b'e' | b'E')),
+                _ => matches!(text_byte, b'e' | b'E'),
+            };
+            return (byte_index > 0 && !is_float).then_some(whole_number);
         }
         if byte_index == 18 {
             return None;
@@ -3725,8 +3731,57 @@ pub const SCAN_TEXT_FUNCTION: i64 = -177;
 /// they are, and gives an array of what `sscanf` gives and of what each
 /// variable gets. No name finds it.
 pub const SCAN_VARIABLES_FUNCTION: i64 = -178;
+/// PHP's functions that measure, compare, search and cut a string (epic 20,
+/// story 3), from this number down: all are in `text_parts.rs`.
+pub const FIRST_PART_FUNCTION: i64 = TEXT_LENGTH_FUNCTION;
+pub const TEXT_LENGTH_FUNCTION: i64 = -179;
+pub const CUT_TEXT_FUNCTION: i64 = -180;
+pub const FIND_TEXT_FUNCTION: i64 = -181;
+pub const HOLDS_TEXT_FUNCTION: i64 = -182;
+pub const STARTS_TEXT_FUNCTION: i64 = -183;
+pub const CUT_FOUND_FUNCTION: i64 = -184;
+pub const ENDS_TEXT_FUNCTION: i64 = -185;
+pub const FIND_ANY_CASE_FUNCTION: i64 = -186;
+pub const FIND_LAST_FUNCTION: i64 = -187;
+pub const FIND_LAST_ANY_CASE_FUNCTION: i64 = -188;
+pub const CUT_FOUND_ALIAS_FUNCTION: i64 = -189;
+pub const CUT_ANY_CASE_FUNCTION: i64 = -190;
+pub const CUT_LAST_FUNCTION: i64 = -191;
+pub const COMPARE_TEXTS_FUNCTION: i64 = -192;
+pub const COMPARE_STARTS_FUNCTION: i64 = -193;
+pub const COMPARE_ANY_CASE_FUNCTION: i64 = -194;
+pub const COMPARE_STARTS_ANY_CASE_FUNCTION: i64 = -195;
+pub const COLLATE_FUNCTION: i64 = -196;
+pub const COMPARE_NATURALLY_FUNCTION: i64 = -197;
+pub const COMPARE_NATURALLY_ANY_CASE_FUNCTION: i64 = -198;
+pub const COMPARE_PART_FUNCTION: i64 = -199;
+pub const COUNT_FOUND_FUNCTION: i64 = -200;
+pub const REPLACE_PART_FUNCTION: i64 = -201;
+pub const COUNT_START_IN_FUNCTION: i64 = -202;
+pub const COUNT_START_OUT_FUNCTION: i64 = -203;
+pub const CUT_AT_ANY_FUNCTION: i64 = -204;
+pub const READ_TOKEN_FUNCTION: i64 = -205;
+pub const COUNT_WORDS_FUNCTION: i64 = -206;
+pub const COUNT_BYTES_FUNCTION: i64 = -207;
+pub const READ_BYTE_FUNCTION: i64 = -208;
+pub const CREATE_BYTE_FUNCTION: i64 = -209;
+pub const COMPARE_VERSIONS_FUNCTION: i64 = -210;
+/// The first six where the script names the function itself, in the same
+/// order: PHP has instructions for these calls. They read a variable only
+/// once all the values are worked out, and show the values in an error as
+/// they were given; that of `strlen` shows no call. No name finds them.
+pub const NAMED_TEXT_LENGTH_FUNCTION: i64 = -211;
+pub const NAMED_CUT_TEXT_FUNCTION: i64 = -212;
+pub const NAMED_FIND_TEXT_FUNCTION: i64 = -213;
+pub const NAMED_HOLDS_TEXT_FUNCTION: i64 = -214;
+pub const NAMED_STARTS_TEXT_FUNCTION: i64 = -215;
+pub const NAMED_CUT_FOUND_FUNCTION: i64 = -216;
+/// How many those are. After them they are once more, for a call with a
+/// variable that has no value: PHP shows no call in an error then.
+const NAMED_PART_COUNT: i64 = NAMED_TEXT_LENGTH_FUNCTION - NAMED_CUT_FOUND_FUNCTION + 1;
+const LAST_PART_FUNCTION: i64 = NAMED_CUT_FOUND_FUNCTION - NAMED_PART_COUNT;
 #[cfg(not(nphp_lacks_numbers))]
-const LAST_NAMED_FUNCTION: i64 = SCAN_VARIABLES_FUNCTION;
+const LAST_NAMED_FUNCTION: i64 = LAST_PART_FUNCTION;
 /// The runtime every program carries calls no function on numbers, nor one
 /// after those: their pieces have their names.
 #[cfg(nphp_lacks_numbers)]
@@ -3910,7 +3965,7 @@ pub const EVAL_FUNCTION_BASE: i64 = 1 << 40;
 
 /// The names of nphp's own functions, in lower case, with what a call by
 /// name finds.
-pub const OWN_FUNCTION_ITEMS: [(&str, i64); 135] = [
+pub const OWN_FUNCTION_ITEMS: [(&str, i64); 167] = [
     ("rand", RAND_FUNCTION),
     ("function_exists", EXISTS_FUNCTION),
     ("is_callable", CALLABLE_FUNCTION),
@@ -4029,6 +4084,38 @@ pub const OWN_FUNCTION_ITEMS: [(&str, i64); 135] = [
     ("vsprintf", FORMAT_LIST_FUNCTION),
     ("number_format", FORMAT_NUMBER_FUNCTION),
     ("sscanf", SCAN_TEXT_FUNCTION),
+    ("strlen", TEXT_LENGTH_FUNCTION),
+    ("substr", CUT_TEXT_FUNCTION),
+    ("strpos", FIND_TEXT_FUNCTION),
+    ("str_contains", HOLDS_TEXT_FUNCTION),
+    ("str_starts_with", STARTS_TEXT_FUNCTION),
+    ("strstr", CUT_FOUND_FUNCTION),
+    ("str_ends_with", ENDS_TEXT_FUNCTION),
+    ("stripos", FIND_ANY_CASE_FUNCTION),
+    ("strrpos", FIND_LAST_FUNCTION),
+    ("strripos", FIND_LAST_ANY_CASE_FUNCTION),
+    ("strchr", CUT_FOUND_ALIAS_FUNCTION),
+    ("stristr", CUT_ANY_CASE_FUNCTION),
+    ("strrchr", CUT_LAST_FUNCTION),
+    ("strcmp", COMPARE_TEXTS_FUNCTION),
+    ("strncmp", COMPARE_STARTS_FUNCTION),
+    ("strcasecmp", COMPARE_ANY_CASE_FUNCTION),
+    ("strncasecmp", COMPARE_STARTS_ANY_CASE_FUNCTION),
+    ("strcoll", COLLATE_FUNCTION),
+    ("strnatcmp", COMPARE_NATURALLY_FUNCTION),
+    ("strnatcasecmp", COMPARE_NATURALLY_ANY_CASE_FUNCTION),
+    ("substr_compare", COMPARE_PART_FUNCTION),
+    ("substr_count", COUNT_FOUND_FUNCTION),
+    ("substr_replace", REPLACE_PART_FUNCTION),
+    ("strspn", COUNT_START_IN_FUNCTION),
+    ("strcspn", COUNT_START_OUT_FUNCTION),
+    ("strpbrk", CUT_AT_ANY_FUNCTION),
+    ("strtok", READ_TOKEN_FUNCTION),
+    ("str_word_count", COUNT_WORDS_FUNCTION),
+    ("count_chars", COUNT_BYTES_FUNCTION),
+    ("ord", READ_BYTE_FUNCTION),
+    ("chr", CREATE_BYTE_FUNCTION),
+    ("version_compare", COMPARE_VERSIONS_FUNCTION),
     ("in_array", IN_ARRAY_FUNCTION),
     ("array_search", SEARCH_FUNCTION),
     ("array_key_exists", HAS_KEY_FUNCTION),
@@ -4517,6 +4604,175 @@ pub fn list_own_parameters(function_number: i64) -> &'static [OwnParameter] {
                 ]
             }
         }
+        TEXT_LENGTH_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "string",
+                    OwnDefault::MustPass,
+                )]
+            }
+        }
+        CUT_TEXT_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("offset", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("length", OwnDefault::NullValue),
+                ]
+            }
+        }
+        FIND_TEXT_FUNCTION
+        | FIND_ANY_CASE_FUNCTION
+        | FIND_LAST_FUNCTION
+        | FIND_LAST_ANY_CASE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("haystack", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("needle", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("offset", OwnDefault::IntegerNumber(0)),
+                ]
+            }
+        }
+        HOLDS_TEXT_FUNCTION | STARTS_TEXT_FUNCTION | ENDS_TEXT_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("haystack", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("needle", OwnDefault::MustPass),
+                ]
+            }
+        }
+        CUT_FOUND_FUNCTION
+        | CUT_FOUND_ALIAS_FUNCTION
+        | CUT_ANY_CASE_FUNCTION
+        | CUT_LAST_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("haystack", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("needle", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("before_needle", OwnDefault::FalseValue),
+                ]
+            }
+        }
+        COMPARE_TEXTS_FUNCTION
+        | COMPARE_ANY_CASE_FUNCTION
+        | COLLATE_FUNCTION
+        | COMPARE_NATURALLY_FUNCTION
+        | COMPARE_NATURALLY_ANY_CASE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string1", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("string2", OwnDefault::MustPass),
+                ]
+            }
+        }
+        COMPARE_STARTS_FUNCTION | COMPARE_STARTS_ANY_CASE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string1", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("string2", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("length", OwnDefault::MustPass),
+                ]
+            }
+        }
+        COMPARE_PART_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("haystack", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("needle", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("offset", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("length", OwnDefault::NullValue),
+                    OwnParameter::create_parameter("case_insensitive", OwnDefault::FalseValue),
+                ]
+            }
+        }
+        COUNT_FOUND_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("haystack", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("needle", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("offset", OwnDefault::IntegerNumber(0)),
+                    OwnParameter::create_parameter("length", OwnDefault::NullValue),
+                ]
+            }
+        }
+        REPLACE_PART_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("replace", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("offset", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("length", OwnDefault::NullValue),
+                ]
+            }
+        }
+        COUNT_START_IN_FUNCTION | COUNT_START_OUT_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("characters", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("offset", OwnDefault::IntegerNumber(0)),
+                    OwnParameter::create_parameter("length", OwnDefault::NullValue),
+                ]
+            }
+        }
+        CUT_AT_ANY_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("characters", OwnDefault::MustPass),
+                ]
+            }
+        }
+        READ_TOKEN_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("token", OwnDefault::NullValue),
+                ]
+            }
+        }
+        COUNT_WORDS_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("format", OwnDefault::IntegerNumber(0)),
+                    OwnParameter::create_parameter("characters", OwnDefault::NullValue),
+                ]
+            }
+        }
+        COUNT_BYTES_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("mode", OwnDefault::IntegerNumber(0)),
+                ]
+            }
+        }
+        READ_BYTE_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "character",
+                    OwnDefault::MustPass,
+                )]
+            }
+        }
+        CREATE_BYTE_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "codepoint",
+                    OwnDefault::MustPass,
+                )]
+            }
+        }
+        COMPARE_VERSIONS_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("version1", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("version2", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("operator", OwnDefault::NullValue),
+                ]
+            }
+        }
         IN_ARRAY_FUNCTION | SEARCH_FUNCTION => {
             const {
                 &[
@@ -4714,6 +4970,12 @@ pub fn find_named_number(function_number: i64, argument_count: u32) -> i64 {
         (GREATEST_FUNCTION, 2) => GREATEST_PAIR_FUNCTION,
         (HAS_KEY_FUNCTION, 2) => NAMED_KEY_FUNCTION,
         (IN_ARRAY_FUNCTION, 2 | 3) => NAMED_SEARCH_FUNCTION,
+        #[cfg(not(nphp_lacks_numbers))]
+        (TEXT_LENGTH_FUNCTION, 1)
+        | (CUT_TEXT_FUNCTION | FIND_TEXT_FUNCTION | CUT_FOUND_FUNCTION, 2 | 3)
+        | (HOLDS_TEXT_FUNCTION | STARTS_TEXT_FUNCTION, 2) => {
+            NAMED_TEXT_LENGTH_FUNCTION - (FIRST_PART_FUNCTION - function_number)
+        }
         _ => function_number,
     }
 }
@@ -4726,7 +4988,7 @@ pub fn reads_values_late(function_number: i64) -> bool {
     matches!(
         function_number,
         LEAST_PAIR_FUNCTION | GREATEST_PAIR_FUNCTION | NAMED_KEY_FUNCTION | NAMED_SEARCH_FUNCTION
-    )
+    ) || is_named_part(function_number)
 }
 
 /// The number of one of nphp's own functions, by its name in lower case.
@@ -4743,14 +5005,69 @@ pub fn find_own_number(lower_name: &str) -> Option<i64> {
 pub fn is_unshown_call(function_number: i64) -> bool {
     matches!(
         function_number,
-        NAMED_KEY_FUNCTION | UNSET_KEY_FUNCTION | UNSET_SEARCH_FUNCTION
+        NAMED_KEY_FUNCTION
+            | UNSET_KEY_FUNCTION
+            | UNSET_SEARCH_FUNCTION
+            | NAMED_TEXT_LENGTH_FUNCTION
+            | LAST_PART_FUNCTION..NAMED_CUT_FOUND_FUNCTION
     )
 }
 
-/// Whether the function prints a value or formats one.
+/// Whether a function gives a part of its first string, which compiled code
+/// can cast or compare with no string made of it
+/// (`runtime/texts_runtime.rs`).
+pub fn is_cut_part(function_number: i64) -> bool {
+    matches!(
+        find_part_number(function_number),
+        CUT_TEXT_FUNCTION
+            | CUT_FOUND_FUNCTION
+            | CUT_FOUND_ALIAS_FUNCTION
+            | CUT_ANY_CASE_FUNCTION
+            | CUT_LAST_FUNCTION
+            | CUT_AT_ANY_FUNCTION
+    )
+}
+
+/// Whether the function prints a value, formats one, or is one of
+/// `text_parts.rs`.
 #[inline]
 pub fn is_text_function(function_number: i64) -> bool {
     (LAST_NAMED_FUNCTION..=FIRST_TEXT_FUNCTION).contains(&function_number)
+}
+
+/// Whether a function is one of `text_parts.rs`.
+#[inline(always)]
+pub const fn is_part_function(function_number: i64) -> bool {
+    matches!(function_number, LAST_PART_FUNCTION..=FIRST_PART_FUNCTION)
+}
+
+/// Whether it is one of them that the script names itself.
+#[inline(always)]
+pub const fn is_named_part(function_number: i64) -> bool {
+    matches!(
+        function_number,
+        LAST_PART_FUNCTION..=NAMED_TEXT_LENGTH_FUNCTION
+    )
+}
+
+/// The number of a call the script names, once a variable of it has no
+/// value.
+#[inline(always)]
+pub const fn find_unset_part(function_number: i64) -> i64 {
+    match function_number {
+        NAMED_CUT_FOUND_FUNCTION..=NAMED_TEXT_LENGTH_FUNCTION => function_number - NAMED_PART_COUNT,
+        _ => function_number,
+    }
+}
+
+/// The number of one of them that a name finds.
+#[inline(always)]
+pub const fn find_part_number(function_number: i64) -> i64 {
+    if is_named_part(function_number) {
+        FIRST_PART_FUNCTION - (NAMED_TEXT_LENGTH_FUNCTION - function_number) % NAMED_PART_COUNT
+    } else {
+        function_number
+    }
 }
 
 /// Whether a name in lower case is that of a function that checks how many
@@ -4768,8 +5085,8 @@ pub fn is_checked_name(lower_name: &str) -> bool {
 /// What [`OWN_NAME_TEXT`] and [`OWN_NAME_STARTS`] are made from: the text's
 /// length, the text and the starts. A number with no function has an empty
 /// name.
-const fn join_own_names() -> (usize, [u8; 2048], [u16; OWN_START_COUNT]) {
-    let mut joined_bytes = [0; 2048];
+const fn join_own_names() -> (usize, [u8; 4096], [u16; OWN_START_COUNT]) {
+    let mut joined_bytes = [0; 4096];
     let mut name_starts = [0; OWN_START_COUNT];
     let mut text_length = 0;
     let mut name_index = 0;
@@ -4796,6 +5113,9 @@ const fn find_listed_name(function_number: i64) -> &'static str {
         NAMED_KEY_FUNCTION | UNSET_KEY_FUNCTION => return "array_key_exists",
         NAMED_SEARCH_FUNCTION | UNSET_SEARCH_FUNCTION => return "in_array",
         SCAN_VARIABLES_FUNCTION => return "sscanf",
+        _ if is_named_part(function_number) => {
+            return find_listed_name(find_part_number(function_number));
+        }
         _ => {}
     }
     // From the last one on: the last name listed for a number is its own.
@@ -5288,6 +5608,8 @@ pub enum TextCallFailure {
     MissingValues(i64, i64),
     /// The same of an array's values.
     ShortArray(i64, i64),
+    /// An array given to `substr_replace` beside one string.
+    ArrayForText(ArgumentSpot),
 }
 
 #[cfg(not(nphp_lacks_texts))]
@@ -5309,6 +5631,11 @@ impl TextCallFailure {
                     message_writer,
                     "The arguments array must contain {needed_count} items, {given_count} given"
                 );
+            }
+            TextCallFailure::ArrayForText(argument_spot) => {
+                argument_spot.write_start(message_writer)?;
+                return message_writer
+                    .write_str(" cannot be an array when working on a single string");
             }
             TextCallFailure::UnknownLetter(wrong_letter) => {
                 ("Unknown format specifier \"", wrong_letter)
@@ -5401,6 +5728,10 @@ impl FunctionFailure<'_> {
             }
             #[cfg(not(nphp_lacks_arrays))]
             FunctionFailure::ArrayCall(_) => Some(ThrownClass::ValueError),
+            #[cfg(not(nphp_lacks_texts))]
+            FunctionFailure::TextCall(TextCallFailure::ArrayForText(_)) => {
+                Some(ThrownClass::TypeError)
+            }
             #[cfg(not(nphp_lacks_texts))]
             FunctionFailure::TextCall(TextCallFailure::MissingValues(..)) => {
                 Some(ThrownClass::ArgumentCountError)
@@ -7060,7 +7391,7 @@ mod value_rules_tests {
     /// bytes at a time as when it was made one byte at a time.
     #[test]
     fn find_every_own_name() {
-        for function_number in -200..=1 {
+        for function_number in -230..=1 {
             let listed_name = OWN_FUNCTION_ITEMS
                 .iter()
                 .rfind(|&&(_, own_number)| own_number == function_number)
@@ -7071,6 +7402,9 @@ mod value_rules_tests {
                 NAMED_KEY_FUNCTION | UNSET_KEY_FUNCTION => Some("array_key_exists"),
                 NAMED_SEARCH_FUNCTION | UNSET_SEARCH_FUNCTION => Some("in_array"),
                 SCAN_VARIABLES_FUNCTION => Some("sscanf"),
+                _ if is_named_part(function_number) => {
+                    find_own_name(find_part_number(function_number))
+                }
                 _ => listed_name,
             };
             assert_eq!(

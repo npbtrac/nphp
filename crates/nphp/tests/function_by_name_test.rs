@@ -266,11 +266,11 @@ fn stop_where_php_stops() {
         ),
         (
             "php-function",
-            "<?php\n$f = 'strlen';\necho $f('abc');",
+            "<?php\n$f = 'serialize';\necho $f('abc');",
             (
                 FAILURE_EXIT_CODE,
                 "",
-                "nphp: error: the function strlen() is not supported by nphp yet in main.php on line 3\n",
+                "nphp: error: the function serialize() is not supported by nphp yet in main.php on line 3\n",
             ),
         ),
         (

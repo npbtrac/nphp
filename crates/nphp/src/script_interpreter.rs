@@ -494,6 +494,7 @@ pub fn run_script_program(
         settled_end.1
     });
     crate::script_clock::end_time_limit();
+    drop(crate::array_items::take_token_state());
     run_result?;
     match exit_status {
         EXIT_SUCCESS => Ok(()),
@@ -15766,7 +15767,7 @@ impl<'run> ScriptInterpreter<'run> {
             })
         };
         let given_value = if is_text_function(array_call.function_number) {
-            give_text_value(
+            give_late_value(
                 array_call,
                 &read_argument,
                 &mut InterpreterOutlet {
@@ -16560,7 +16561,7 @@ impl<'run> ScriptInterpreter<'run> {
                 argument_count: argument_values.len() as u32,
                 is_strict,
             };
-            return give_text_value(
+            return give_late_value(
                 text_call,
                 &|argument_index| view_argument(&argument_values[argument_index as usize]),
                 &mut InterpreterOutlet {
@@ -27485,6 +27486,25 @@ impl CallOutlet for InterpreterOutlet<'_, '_> {
     }
 }
 
+/// [`give_text_value`], in the piece for `eval` of a compiled program, where
+/// that is late code (`runtime/late_code.rs`).
+#[cfg(nphp_runtime)]
+#[inline(never)]
+#[unsafe(link_section = ".gate_text")]
+fn give_late_value<'value>(
+    text_call: OwnCall,
+    read_argument: &dyn Fn(u32) -> ValueView<'value>,
+    interpreter_outlet: &mut InterpreterOutlet<'_, '_>,
+) -> Result<ScriptValue, InstructionFailure> {
+    if !crate::late_code::open_late_code() {
+        return Err(create_text_failure());
+    }
+    give_text_value(text_call, read_argument, interpreter_outlet)
+}
+
+#[cfg(not(nphp_runtime))]
+use give_text_value as give_late_value;
+
 /// What a function that prints or formats gives, whose values are looked at
 /// where they are.
 #[inline(never)]
@@ -27501,6 +27521,9 @@ fn give_text_value<'value>(
         Ok(given_item) => take_item(given_item).ok_or_else(|| {
             InstructionFailure::OperationFailed(crate::script_memory::find_text_failure())
         }),
+        Err(function_failure) if is_unshown_call(text_call.function_number) => {
+            Err(describe_function_failure(function_failure))
+        }
         Err(function_failure) => {
             let shown_values: Vec<ScriptValue> = (0..count_shown_values(text_call, read_argument))
                 .map(|argument_index| {
