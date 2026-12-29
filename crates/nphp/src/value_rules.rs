@@ -1570,12 +1570,38 @@ pub fn read_digit_text(text_bytes: &[u8]) -> Option<i64> {
 pub fn read_first_digits(text_bytes: &[u8]) -> Option<i64> {
     let is_negative = text_bytes.first() == Some(&b'-');
     let digit_bytes = &text_bytes[usize::from(is_negative)..];
-    let whole_number = read_plain_digits(digit_bytes)?;
+    let whole_number = match read_digit_group(digit_bytes) {
+        Some(whole_number) => whole_number,
+        None => read_plain_digits(digit_bytes)?,
+    };
     Some(if is_negative {
         -whole_number
     } else {
         whole_number
     })
+}
+
+/// The whole number 4 to 8 digits are, worked out for all of them at once;
+/// `None` for fewer or more bytes, or when one is no digit.
+#[inline(always)]
+fn read_digit_group(text_bytes: &[u8]) -> Option<i64> {
+    const EACH_BYTE: u64 = 0x0101_0101_0101_0101;
+    let byte_count = text_bytes.len();
+    if byte_count > 8 {
+        return None;
+    }
+    let first_half = u64::from(u32::from_le_bytes(*text_bytes.first_chunk()?));
+    let last_half = u64::from(u32::from_le_bytes(*text_bytes.last_chunk()?));
+    let digit_word = first_half | last_half << (8 * (byte_count - 4));
+    // The last digit is the highest byte, with zeros before the first one.
+    let digit_values = (digit_word ^ (EACH_BYTE * u64::from(b'0'))) << (8 * (8 - byte_count));
+    if (digit_values.wrapping_add(EACH_BYTE * (0x80 - 10)) | digit_values) & (EACH_BYTE << 7) != 0 {
+        return None;
+    }
+    // Two digits to a number below 100, two of those to one below 10,000.
+    let digit_pairs = (digit_values * 10 + (digit_values >> 8)) & 0x00FF_00FF_00FF_00FF;
+    let digit_fours = (digit_pairs * 100 + (digit_pairs >> 16)) & 0x0000_FFFF_0000_FFFF;
+    Some(((digit_fours * 10_000 + (digit_fours >> 32)) & 0xFFFF_FFFF) as i64)
 }
 
 /// [`read_first_digits`] of what is after the sign.

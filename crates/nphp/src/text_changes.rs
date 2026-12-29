@@ -68,6 +68,14 @@ pub(crate) fn run_short_change<'value, Place: TextPlace>(
                 return Ok(give_text(Some(trimmed_text), make_text));
             }
         }
+        (LOWER_TEXT_FUNCTION | UPPER_TEXT_FUNCTION, 1) => {
+            if let Some(text_bytes) = read_text(0)
+                && (2..=16).contains(&text_bytes.len())
+            {
+                let short_bytes = change_few_letters(text_bytes, part_number);
+                return Ok(make_text.copy_text(&short_bytes[..text_bytes.len()]));
+            }
+        }
         (REPLACE_TEXTS_FUNCTION, 3) => {
             if let (Some(searched_bytes), Some(replacing_bytes), Some(text_bytes)) =
                 (read_text(0), read_text(1), read_text(2))
@@ -123,6 +131,17 @@ pub(crate) fn run_short_change<'value, Place: TextPlace>(
     Err(make_text)
 }
 
+/// A string of 16 bytes at most as `strtolower` or `strtoupper` changes it,
+/// and zeros after it.
+#[inline(always)]
+fn change_few_letters(text_bytes: &[u8], part_number: i64) -> [u8; 16] {
+    if part_number == LOWER_TEXT_FUNCTION {
+        change_short_case::<false>(text_bytes)
+    } else {
+        change_short_case::<true>(text_bytes)
+    }
+}
+
 /// What the function gives, or the error PHP throws. `make_text` makes the
 /// string when it is a part of another; `give_notices` takes the warnings
 /// while an array's elements are converted. With a constant for the number,
@@ -164,11 +183,7 @@ pub(crate) fn run_change(
             };
             // A few letters are changed at once, then written at once.
             if (2..=16).contains(&first_text.len()) {
-                let short_bytes = if part_number == LOWER_TEXT_FUNCTION {
-                    change_short_case::<false>(first_text)
-                } else {
-                    change_short_case::<true>(first_text)
-                };
+                let short_bytes = change_few_letters(first_text, part_number);
                 return make_text
                     .copy_text(&short_bytes[..first_text.len()])
                     .ok_or_else(fail_text);

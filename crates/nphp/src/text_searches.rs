@@ -150,10 +150,6 @@ struct SearchedStart {
     first_block: __m128i,
     last_block: __m128i,
     last_offset: usize,
-    /// The first 16, with zeros after a shorter one.
-    start_block: __m128i,
-    /// A bit for each of them.
-    compared_places: u32,
 }
 
 impl SearchedStart {
@@ -168,8 +164,6 @@ impl SearchedStart {
             first_block: repeat_byte(0),
             last_block: repeat_byte(last_offset),
             last_offset,
-            start_block: read_compared::<IGNORED>(searched_bytes, 0),
-            compared_places: u32::MAX >> (32 - searched_bytes.len().clamp(1, BLOCK_SIZE)),
         }
     }
 
@@ -206,12 +200,11 @@ impl SearchedStart {
         }
     }
 
-    /// [`Self::find_likely_places`] of a whole string of at most 16 bytes:
-    /// one read is enough.
+    /// [`Self::find_likely_places`] of a whole string of at most 16 bytes,
+    /// as it is compared: one read is enough.
     #[inline(always)]
-    fn find_short_places<const IGNORED: bool>(&self, text_bytes: &[u8]) -> u32 {
-        debug_assert!(text_bytes.len() <= BLOCK_SIZE && self.last_offset < BLOCK_SIZE);
-        let text_block = read_compared::<IGNORED>(text_bytes, 0);
+    fn find_short_places(&self, text_block: __m128i) -> u32 {
+        debug_assert!(self.last_offset < BLOCK_SIZE);
         // Safety: every x86-64 processor has these.
         let find_places = |searched_block: __m128i| unsafe {
             _mm_movemask_epi8(_mm_cmpeq_epi8(text_block, searched_block)) as u32
@@ -223,7 +216,6 @@ impl SearchedStart {
     /// as many at least.
     #[inline(always)]
     fn is_found_at<const IGNORED: bool>(
-        &self,
         text_bytes: &[u8],
         place_offset: usize,
         searched_bytes: &[u8],
@@ -232,14 +224,16 @@ impl SearchedStart {
         if searched_bytes.len() <= 2 {
             return true;
         }
+        // The first 16 of them at most, and a bit for each.
+        let compared_places = u32::MAX >> (32 - searched_bytes.len().clamp(1, BLOCK_SIZE));
         // Safety: every x86-64 processor has these.
         let same_places = unsafe {
             _mm_movemask_epi8(_mm_cmpeq_epi8(
                 read_compared::<IGNORED>(text_bytes, place_offset),
-                self.start_block,
+                read_compared::<IGNORED>(searched_bytes, 0),
             )) as u32
         };
-        if same_places & self.compared_places != self.compared_places {
+        if same_places & compared_places != compared_places {
             return false;
         }
         searched_bytes.len() <= BLOCK_SIZE
@@ -273,7 +267,7 @@ fn scan_places<const IGNORED: bool, Found>(
             return None;
         }
         let found_places = if text_bytes.len() <= BLOCK_SIZE {
-            searched_start.find_short_places::<IGNORED>(text_bytes)
+            searched_start.find_short_places(read_compared::<IGNORED>(text_bytes, 0))
         } else {
             searched_start.find_likely_places::<IGNORED, false>(text_bytes, 0)
         };
@@ -317,6 +311,14 @@ pub(crate) fn find_first<const IGNORED: bool>(
     if searched_bytes.is_empty() {
         return Some(0);
     }
+    // One byte in a short string: one comparison of 16 tells all.
+    if !IGNORED
+        && let &[searched_byte] = searched_bytes
+        && let Some(short_block) = ShortBlock::create_block(text_bytes)
+    {
+        let found_places = short_block.find_byte_places(searched_byte);
+        return (found_places != 0).then(|| found_places.trailing_zeros() as usize);
+    }
     let searched_start = SearchedStart::create_start::<IGNORED>(searched_bytes);
     scan_places::<IGNORED, usize>(
         text_bytes,
@@ -325,7 +327,7 @@ pub(crate) fn find_first<const IGNORED: bool>(
         |start_offset, mut likely_places| {
             while likely_places != 0 {
                 let place_offset = start_offset + likely_places.trailing_zeros() as usize;
-                if searched_start.is_found_at::<IGNORED>(text_bytes, place_offset, searched_bytes) {
+                if SearchedStart::is_found_at::<IGNORED>(text_bytes, place_offset, searched_bytes) {
                     return Some(place_offset);
                 }
                 likely_places &= likely_places - 1;
@@ -361,7 +363,7 @@ pub(crate) fn find_last<const IGNORED: bool>(
         while likely_places != 0 {
             let place_index = likely_places.ilog2();
             let place_offset = start_offset + place_index as usize;
-            if searched_start.is_found_at::<IGNORED>(text_bytes, place_offset, searched_bytes) {
+            if SearchedStart::is_found_at::<IGNORED>(text_bytes, place_offset, searched_bytes) {
                 return Some(place_offset);
             }
             likely_places ^= 1 << place_index;
@@ -393,7 +395,7 @@ pub(crate) fn count_places(text_bytes: &[u8], searched_bytes: &[u8]) -> usize {
             while likely_places != 0 {
                 let place_offset = start_offset + likely_places.trailing_zeros() as usize;
                 if place_offset >= next_offset
-                    && searched_start.is_found_at::<false>(text_bytes, place_offset, searched_bytes)
+                    && SearchedStart::is_found_at::<false>(text_bytes, place_offset, searched_bytes)
                 {
                     found_count += 1;
                     next_offset = place_offset + searched_bytes.len();
@@ -438,12 +440,43 @@ impl ShortBlock {
     }
 }
 
+/// What [`replace_once`] does with all strings in numbers of `$word_type`,
+/// the first byte lowest and zeros after the last: the bytes made, as
+/// another. No number is moved by all its bits.
+macro_rules! replace_in_word {
+    (
+        $word_type:ty,
+        ($text_word:expr, $searched_word:expr, $replacing_word:expr),
+        ($place_offset:expr, $searched_length:expr, $replacing_length:expr)
+    ) => {{
+        let place_bits = 8 * $place_offset as u32;
+        let left_word = $text_word >> place_bits;
+        // One bit less, then one more: `$searched_length` is not 0.
+        let searched_bits = 8 * $searched_length as u32 - 1;
+        if left_word & (<$word_type>::MAX >> (<$word_type>::BITS - 1 - searched_bits))
+            != $searched_word
+        {
+            return None;
+        }
+        // Nothing is left when the last bytes were replaced, wherever the
+        // nothing goes then.
+        let rest_word = left_word >> searched_bits >> 1;
+        let rest_bits = place_bits + 8 * $replacing_length as u32;
+        $text_word & !(<$word_type>::MAX << place_bits)
+            | $replacing_word.wrapping_shl(place_bits)
+            | rest_word.wrapping_shl(rest_bits)
+    }};
+}
+
 /// Room for what [`replace_once`] makes.
 pub(crate) type ReplacedRoom = [u8; 3 * BLOCK_SIZE];
 
 /// Writes a string of at most 16 bytes with `replacing_bytes`, as few, in
 /// the place of `searched_bytes`, and gives how long it is; `None` when they
 /// are in it more than once or not at all, or a string is longer or empty.
+///
+/// Up to 16 bytes are put together as a number, with one write at the end:
+/// whoever reads them, all at once, waits for no other.
 #[inline(always)]
 pub(crate) fn replace_once(
     text_bytes: &[u8],
@@ -451,39 +484,79 @@ pub(crate) fn replace_once(
     replacing_bytes: &[u8],
     made_bytes: &mut ReplacedRoom,
 ) -> Option<usize> {
-    let (text_length, searched_length) = (text_bytes.len(), searched_bytes.len());
+    let (text_length, searched_length, replacing_length) = (
+        text_bytes.len(),
+        searched_bytes.len(),
+        replacing_bytes.len(),
+    );
     if text_length > BLOCK_SIZE
-        || replacing_bytes.len() > BLOCK_SIZE
+        || replacing_length > BLOCK_SIZE
         || searched_length == 0
         || searched_length > text_length
     {
         return None;
     }
-    let searched_start = SearchedStart::create_start::<false>(searched_bytes);
+    let made_length = text_length - searched_length + replacing_length;
+    let text_block = read_block(text_bytes, 0);
     let place_count = text_length - searched_length + 1;
-    let likely_places =
-        searched_start.find_short_places::<false>(text_bytes) & (u32::MAX >> (32 - place_count));
-    let place_offset = likely_places.trailing_zeros() as usize;
-    if !likely_places.is_power_of_two()
-        || !searched_start.is_found_at::<false>(text_bytes, place_offset, searched_bytes)
-    {
+    let likely_places = SearchedStart::create_start::<false>(searched_bytes)
+        .find_short_places(text_block)
+        & (u32::MAX >> (32 - place_count));
+    if !likely_places.is_power_of_two() {
         return None;
     }
-    // Each block over the bytes of the one before that aren't kept.
-    let rest_place = place_offset + replacing_bytes.len();
-    for (block_offset, block_bytes) in [
-        (0, read_block(text_bytes, 0)),
-        (place_offset, read_block(replacing_bytes, 0)),
-        (
-            rest_place,
-            read_block(text_bytes, place_offset + searched_length),
-        ),
-    ] {
+    let place_offset = likely_places.trailing_zeros();
+    let (searched_block, replacing_block) = (
+        read_block(searched_bytes, 0),
+        read_block(replacing_bytes, 0),
+    );
+    let mut write_block = |block_offset: usize, block_bytes: __m128i| {
         let block_place = &mut made_bytes[block_offset..block_offset + BLOCK_SIZE];
         // Safety: the place has 16 bytes.
         unsafe { _mm_storeu_si128(block_place.as_mut_ptr().cast(), block_bytes) };
+    };
+    if made_length > BLOCK_SIZE {
+        let place_offset = place_offset as usize;
+        if !SearchedStart::is_found_at::<false>(text_bytes, place_offset, searched_bytes) {
+            return None;
+        }
+        // Each block over the bytes of the one before that aren't kept.
+        write_block(0, text_block);
+        write_block(place_offset, replacing_block);
+        write_block(
+            place_offset + replacing_length,
+            read_block(text_bytes, place_offset + searched_length),
+        );
+        return Some(made_length);
     }
-    Some(text_length - searched_length + replacing_bytes.len())
+    // Safety: every x86-64 processor has these, and 16 bytes are 16 bytes.
+    let made_block = unsafe {
+        if text_length <= 8 && made_length <= 8 {
+            let made_word = replace_in_word!(
+                u64,
+                (
+                    _mm_cvtsi128_si64(text_block) as u64,
+                    _mm_cvtsi128_si64(searched_block) as u64,
+                    _mm_cvtsi128_si64(replacing_block) as u64
+                ),
+                (place_offset, searched_length, replacing_length)
+            );
+            _mm_cvtsi64_si128(made_word as i64)
+        } else {
+            let made_word = replace_in_word!(
+                u128,
+                (
+                    core::mem::transmute::<__m128i, u128>(text_block),
+                    core::mem::transmute::<__m128i, u128>(searched_block),
+                    core::mem::transmute::<__m128i, u128>(replacing_block)
+                ),
+                (place_offset, searched_length, replacing_length)
+            );
+            _mm_set_epi64x((made_word >> 64) as i64, made_word as i64)
+        }
+    };
+    write_block(0, made_block);
+    Some(made_length)
 }
 
 /// Gives `visit_place` each place of `searched_bytes`, not empty, in a
@@ -508,7 +581,7 @@ pub(crate) fn visit_places<const IGNORED: bool>(
                 let place_offset = start_offset + likely_places.trailing_zeros() as usize;
                 let is_found = is_single
                     || (place_offset >= next_offset
-                        && searched_start.is_found_at::<IGNORED>(
+                        && SearchedStart::is_found_at::<IGNORED>(
                             text_bytes,
                             place_offset,
                             searched_bytes,
