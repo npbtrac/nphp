@@ -614,3 +614,18 @@ fn change_read_lists_quickly() {
         "took {spent_time:?}"
     );
 }
+
+/// A parameter linked to itself, or to another one, and a function after
+/// one whose parameter is checked (what lets go of that one's value was in
+/// the next function's code, too).
+#[test]
+fn link_given_parameters() {
+    let run_answer = run_both_modes(
+        "linked-parameters",
+        &[(
+            "main.php",
+            "<?php\nfunction read_number(int &$given) { $copied = $given; }\nfunction give_nothing() { return; }\nfunction link_itself(&$given) { $given = &$given; return $given; }\nfunction link_given(&$first, &$second) { $first = &$second; $first = 9; return $first; }\neval('function read_there(int &$given) { $copied = $given; } function nothing_there() { return; }');\nforeach ([1, 2] as $number) {\n    $other = 5;\n    read_number($number);\n    read_there($number);\n    echo give_nothing($number, 1, 2), nothing_there($number), link_itself($number);\n    echo link_given($number, $other), $number, $other, ' ';\n}\n",
+        )],
+    );
+    assert_eq!(run_answer.output_text, "1919 2929 ", "{run_answer:?}");
+}
