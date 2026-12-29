@@ -89,6 +89,27 @@ fn read_short_word(short_bytes: &[u8]) -> u64 {
         | read_byte(byte_count - 1) << (8 * (byte_count - 1))
 }
 
+/// A string in one of `wanted_length` bytes, 8 at most and more than it
+/// has, with `pad_byte` before it (`IS_LEFT`) or after it: the bytes after
+/// the string's end are any.
+#[inline(always)]
+pub(crate) fn pad_short<const IS_LEFT: bool>(
+    text_bytes: &[u8],
+    wanted_length: usize,
+    pad_byte: u8,
+) -> [u8; 8] {
+    let text_word = read_short_word(text_bytes);
+    let pad_word = u64::from(pad_byte) * 0x0101_0101_0101_0101;
+    let made_word = if IS_LEFT {
+        let pad_bits = 8 * (wanted_length - text_bytes.len()) as u32;
+        // Only an empty string moves by all 64 bits: it stays 0.
+        pad_word >> (64 - pad_bits) | text_word.wrapping_shl(pad_bits)
+    } else {
+        text_word | pad_word << (8 * text_bytes.len())
+    };
+    made_word.to_le_bytes()
+}
+
 /// The letters from A to Z as those from a to z.
 #[inline(always)]
 fn lower_block(block_bytes: __m128i) -> __m128i {

@@ -3462,6 +3462,31 @@ unsafe fn join_number_slowly(
             write_last_digits(text_block, left_length, digit_bytes, digit_count);
             return 0;
         }
+        // Five digits to eight, with a sign or not, over the string it holds
+        // alone: written where they go.
+        let number_size = right_number.unsigned_abs();
+        if let 10_000..100_000_000 = number_size
+            && !held_block.is_null()
+        {
+            let (digit_bytes, digit_count) = value_rules::pack_long_number(number_size as u32);
+            let digit_start = left_length + usize::from(right_number < 0);
+            let joined_length = digit_start + digit_count;
+            if text_heap::resize_kept_text(find_heap_state(), held_block, joined_length as u64) {
+                let joined_bytes = text_heap::find_text_bytes(held_block);
+                runtime_support::copy_text_part(joined_bytes, left_bytes, left_length);
+                // The first digit is written over a sign that isn't there.
+                *joined_bytes.add(left_length) = b'-';
+                // The first four and the last four, which may overlap: no
+                // byte after the string's last one is written.
+                let last_digits = digit_bytes >> (8 * (digit_count - 4));
+                joined_bytes.add(digit_start).cast::<u32>().write_unaligned(digit_bytes as u32);
+                joined_bytes
+                    .add(joined_length - 4)
+                    .cast::<u32>()
+                    .write_unaligned(last_digits as u32);
+                return 0;
+            }
+        }
         let mut integer_buffer = [0; 20];
         let number_bytes = value_rules::format_integer(right_number, &mut integer_buffer);
         let text_block = take_joined_block(
@@ -3567,6 +3592,31 @@ unsafe fn write_joined_text(
     joined_length: usize,
     is_target_read: bool,
 ) -> u64 {
+    // Safety: the caller's promise; the bytes are as many as the block has
+    // room for.
+    unsafe {
+        fill_target_text(target_cell, joined_length, is_target_read, |mut joined_bytes| {
+            for text_bytes in text_items {
+                runtime_support::copy_text_part(joined_bytes, text_bytes.as_ptr(), text_bytes.len());
+                joined_bytes = joined_bytes.add(text_bytes.len());
+            }
+        })
+    }
+}
+
+/// [`write_joined_text`] of a text that `write_bytes` writes at the place it
+/// gets. A block's size is a multiple of 8, so there is room after the text
+/// up to the next multiple.
+///
+/// # Safety
+/// As [`write_joined_text`]; `write_bytes` writes nothing past that room.
+#[inline(always)]
+unsafe fn fill_target_text(
+    target_cell: *mut ValueCell,
+    joined_length: usize,
+    is_target_read: bool,
+    write_bytes: impl FnOnce(*mut u8),
+) -> u64 {
     let heap_state = find_heap_state();
     // Safety: the tag says whether the payload is a live block. Two or more
     // strings of at most 1 GiB each can't overflow the sum, and the heap
@@ -3588,11 +3638,7 @@ unsafe fn write_joined_text(
                 return write_failure(crate::script_memory::find_text_failure());
             }
         }
-        let mut joined_bytes = text_heap::find_text_bytes(text_block);
-        for text_bytes in text_items {
-            runtime_support::copy_text_part(joined_bytes, text_bytes.as_ptr(), text_bytes.len());
-            joined_bytes = joined_bytes.add(text_bytes.len());
-        }
+        write_bytes(text_heap::find_text_bytes(text_block));
         if !is_reused {
             release_value(target_cell);
             (*target_cell) = ValueCell {
@@ -3627,8 +3673,8 @@ const GATHERED_TEXT_SIZE: usize = 256;
 /// than the text, as [`runtime_support::copy_next_part`] writes them.
 type GatheredText = core::mem::MaybeUninit<[u8; GATHERED_TEXT_SIZE + 32]>;
 
-/// A part of [`gather_parts`] that is no string and no short number: the
-/// length of its text, or `None`, as there.
+/// A part of [`gather_parts`] that is no string and no number below
+/// 100,000,000: the length of its text, or `None`, as there.
 ///
 /// # Safety
 /// `value_cell` is a cell, and `gathered_bytes` has room for the longest
@@ -3642,26 +3688,6 @@ unsafe fn gather_other_part(
     // Safety: a cell.
     let cell_payload = unsafe { (*value_cell).cell_payload };
     let part_tag = value_cells::read_tag(value_cell);
-    let number_size = (cell_payload as i64).unsigned_abs();
-    // Up to eight digits right where they go, in one write.
-    if part_tag == INTEGER_TAG
-        && number_size < 100_000_000
-        && gathered_length <= GATHERED_TEXT_SIZE - 9
-    {
-        let sign_count = usize::from((cell_payload as i64) < 0);
-        let (digit_bytes, digit_count) = value_rules::pack_long_number(number_size as u32);
-        // Safety: there is room for a sign and eight digits. The first digit
-        // is written over a sign that isn't there.
-        unsafe {
-            let part_bytes = gathered_bytes.add(gathered_length);
-            *part_bytes = b'-';
-            part_bytes
-                .add(sign_count)
-                .cast::<u64>()
-                .write_unaligned(digit_bytes);
-        }
-        return Some(sign_count + digit_count);
-    }
     let mut number_buffer = value_rules::ValueBuffer::default();
     let number_bytes: &[u8] = match part_tag {
         INTEGER_TAG => {
@@ -3752,6 +3778,20 @@ unsafe fn gather_parts(
                         .write_unaligned(digit_bytes);
                     gathered_length += sign_count + digit_count;
                     continue;
+                } else if cell_tag == INTEGER_TAG
+                    && let number_size = (cell_payload as i64).unsigned_abs()
+                    && number_size < 100_000_000
+                    && gathered_length <= GATHERED_TEXT_SIZE - 9
+                {
+                    // Up to eight digits, in one write as well.
+                    let sign_count = usize::from((cell_payload as i64) < 0);
+                    let (digit_bytes, digit_count) =
+                        value_rules::pack_long_number(number_size as u32);
+                    let number_bytes = gathered_bytes.add(gathered_length);
+                    *number_bytes = b'-';
+                    number_bytes.add(sign_count).cast::<u64>().write_unaligned(digit_bytes);
+                    gathered_length += sign_count + digit_count;
+                    continue;
                 } else {
                     gathered_length +=
                         gather_other_part(value_cell, gathered_bytes, gathered_length)?;
@@ -3798,13 +3838,47 @@ pub unsafe extern "C" fn nphp_join_parts(
     // The text is apart from the target, whatever parts it was made of.
     unsafe {
         if let Some(gathered_length) = gather_parts(first_slot, joined_parts, &mut gathered_text) {
-            let gathered_bytes = core::slice::from_raw_parts(
-                gathered_text.as_ptr().cast::<u8>(),
-                gathered_length,
-            );
-            return write_joined_text(target_cell, &[gathered_bytes], gathered_length, false);
+            let gathered_bytes = gathered_text.as_ptr().cast::<u8>();
+            return fill_target_text(target_cell, gathered_length, false, |joined_bytes| {
+                copy_gathered_text(joined_bytes, gathered_bytes, gathered_length);
+            });
         }
         join_long_parts(target_cell, first_slot, part_record, joined_parts)
+    }
+}
+
+/// Copies a text [`gather_parts`] made to its block: 16 bytes at most in one
+/// write, so that whoever reads them next, both ends at once, waits for no
+/// second one.
+///
+/// # Safety
+/// `gathered_bytes` are a [`GatheredText`]'s, and `joined_bytes` have room
+/// for as many up to the next multiple of 8.
+#[inline(always)]
+unsafe fn copy_gathered_text(
+    joined_bytes: *mut u8,
+    gathered_bytes: *const u8,
+    gathered_length: usize,
+) {
+    // Bytes past the text may never have been written: they are copied as
+    // they are, and nobody reads them.
+    type EightBytes = core::mem::MaybeUninit<u64>;
+    type SixteenBytes = core::mem::MaybeUninit<core::arch::x86_64::__m128i>;
+    // Safety: the gathered text has room for more than 16 bytes; the block
+    // for 8 when there is one byte, for 16 when there are nine.
+    unsafe {
+        match gathered_length {
+            0 => {}
+            1..=8 => {
+                let text_bytes = gathered_bytes.cast::<EightBytes>().read_unaligned();
+                joined_bytes.cast::<EightBytes>().write_unaligned(text_bytes);
+            }
+            9..=16 => {
+                let text_bytes = gathered_bytes.cast::<SixteenBytes>().read_unaligned();
+                joined_bytes.cast::<SixteenBytes>().write_unaligned(text_bytes);
+            }
+            _ => runtime_support::copy_text_part(joined_bytes, gathered_bytes, gathered_length),
+        }
     }
 }
 

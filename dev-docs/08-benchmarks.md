@@ -3721,24 +3721,29 @@ these functions.
 
 | Script | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| Ends and letters: `trim`, `strtoupper`, `ucwords` and the like (`trimmed-texts.php`) | 289.8 ms, 23,408 KiB | 146.3 ms (**50.5%**), 3,084 KiB (13.2%) | 89.2 ms (**30.8%**), 688 KiB (2.9%) |
-| Replacing: `str_replace`, `str_ireplace`, `strtr` (`replaced-texts.php`) | 396.3 ms, 23,376 KiB | 291.9 ms (**73.7%**), 3,528 KiB (15.1%) | 159.1 ms (**40.2%**), 864 KiB (3.7%) |
-| Lists: `implode`, `explode`, `str_split`, `str_getcsv` (`joined-lists.php`) | 558.4 ms, 23,504 KiB | 221.6 ms (39.7%), 3,332 KiB (14.2%) | 130.8 ms (23.4%), 868 KiB (3.7%) |
-| `str_pad`, `str_repeat`, `wordwrap`, `nl2br`, `str_shuffle` and the like (`padded-texts.php`) | 325.5 ms, 23,464 KiB | 186.7 ms (**57.3%**), 3,416 KiB (14.6%) | 110.3 ms (**33.9%**), 756 KiB (3.2%) |
-| `similar_text`, `levenshtein`, `soundex`, `metaphone`, `strip_tags`, `hebrev` (`alike-texts.php`) | 178.6 ms, 23,492 KiB | 78.4 ms (43.9%), 3,268 KiB (13.9%) | 53.2 ms (**29.8%**), 696 KiB (3.0%) |
-| `script-epic-20.php` with them | 1,922.5 ms, 23,768 KiB | 833.0 ms (43.3%), 3,628 KiB (15.3%) | 458.5 ms (23.9%), 960 KiB (4.0%) |
-| `script-overall.php` with them | 4,639.2 ms, 23,684 KiB | 1,972.3 ms (42.5%), 3,980 KiB (16.8%) | 1,038.4 ms (22.4%), 1,484 KiB (6.3%) |
+| Ends and letters: `trim`, `strtoupper`, `ucwords` and the like (`trimmed-texts.php`) | 329.4 ms, 24,096 KiB | 143.8 ms (43.6%), 3,228 KiB (13.4%) | 87.8 ms (**26.7%**), 636 KiB (2.6%) |
+| Replacing: `str_replace`, `str_ireplace`, `strtr` (`replaced-texts.php`) | 413.2 ms, 24,016 KiB | 255.1 ms (**61.7%**), 3,544 KiB (14.8%) | 164.8 ms (**39.9%**), 800 KiB (3.3%) |
+| Lists: `implode`, `explode`, `str_split`, `str_getcsv` (`joined-lists.php`) | 575.6 ms, 24,104 KiB | 234.0 ms (40.7%), 3,220 KiB (13.4%) | 112.0 ms (19.5%), 932 KiB (3.9%) |
+| `str_pad`, `str_repeat`, `wordwrap`, `nl2br`, `str_shuffle` and the like (`padded-texts.php`) | 336.2 ms, 24,128 KiB | 163.5 ms (48.6%), 3,432 KiB (14.2%) | 115.6 ms (**34.4%**), 768 KiB (3.2%) |
+| `similar_text`, `levenshtein`, `soundex`, `metaphone`, `strip_tags`, `hebrev` (`alike-texts.php`) | 186.6 ms, 24,052 KiB | 83.6 ms (44.8%), 3,284 KiB (13.7%) | 54.9 ms (**29.4%**), 632 KiB (2.6%) |
+| `script-epic-20.php` with them | 1,881.5 ms, 24,336 KiB | 856.1 ms (45.5%), 3,644 KiB (15.0%) | 457.9 ms (24.3%), 896 KiB (3.7%) |
+| `script-overall.php` with them | 4,901.6 ms, 24,240 KiB | 2,160.3 ms (44.1%), 3,932 KiB (16.2%) | 1,020.9 ms (20.8%), 1,484 KiB (6.1%) |
 
-Seven times are over their goal (50% interpreted, 25% compiled), all in the
+Five times are over their goal (50% interpreted, 25% compiled), all in the
 new parts; every part keeps to its memory goals. `script-epic-20.php`
 compiled is at its goal, not safely under it: the comparison test, which
-takes the average of three rounds, gave 26.8% on this machine right after
-(482.6 ms of 1,803.0 ms), so there it is over.
+takes the average of three rounds, gave 25.9% on GitHub's machine before the
+last changes below (422.8 ms of 1,632.2 ms).
 
-Short calls of `str_replace`, `explode` and `trim` take a way of their own,
-and an element read only to be made a number is let go of at once: the
-compiled `script-epic-20.php` runs 5.9% fewer instructions (6,180 to 5,816
-million).
+Short calls of `str_replace`, `explode`, `trim` and `str_pad` take a way of
+their own, and an element read only to be made a number is let go of at once.
+Numbers of five to eight digits are written into a joined string at once, and
+`(int)` reads a string with a minus as quickly as one without: together the
+compiled `script-epic-20.php` runs 8.0% fewer instructions (6,180 to 5,685
+million). The last of these changes made it 2% to 3% faster (40 rounds in
+turn: 374 to 367 ms the fastest, 458 to 444 ms the middle one). Putting short
+results of `str_replace` and `str_pad` together in 128-bit numbers was tried
+and left out: it took longer.
 
 Scripts that don't use them, before and with them, 7 rounds, the middle value:
 

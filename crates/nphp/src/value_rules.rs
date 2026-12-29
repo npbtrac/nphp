@@ -1559,9 +1559,23 @@ pub fn read_digit_text(text_bytes: &[u8]) -> Option<i64> {
 }
 
 /// The whole number a string starts with, when it starts with 1 to 18
-/// digits and nothing that would make it a float.
+/// digits, a minus before them or not, and nothing that would make it a
+/// float.
 #[inline(always)]
 pub fn read_first_digits(text_bytes: &[u8]) -> Option<i64> {
+    let is_negative = text_bytes.first() == Some(&b'-');
+    let digit_bytes = &text_bytes[usize::from(is_negative)..];
+    let whole_number = read_plain_digits(digit_bytes)?;
+    Some(if is_negative {
+        -whole_number
+    } else {
+        whole_number
+    })
+}
+
+/// [`read_first_digits`] of what is after the sign.
+#[inline(always)]
+fn read_plain_digits(text_bytes: &[u8]) -> Option<i64> {
     let mut whole_number = 0;
     for (byte_index, &text_byte) in text_bytes.iter().enumerate() {
         if !text_byte.is_ascii_digit() {
@@ -7971,7 +7985,7 @@ mod value_rules_tests {
     }
 
     /// The digits a string starts with, as `(int)` reads them; `None` for
-    /// what the long way must read: a sign, a space, a float, 19 digits.
+    /// what the long way must read: a plus, a space, a float, 19 digits.
     #[test]
     fn reads_first_digits_alone() {
         for (read_text, expected_number) in [
@@ -7987,7 +8001,17 @@ mod value_rules_tests {
             ("1.5", None),
             ("1e3", None),
             ("1E3", None),
-            ("-5", None),
+            ("-5", Some(-5)),
+            ("-0", Some(0)),
+            ("-12 pieces", Some(-12)),
+            ("-999999999999999999", Some(-999_999_999_999_999_999)),
+            ("-1000000000000000000", None),
+            ("-1.5", None),
+            ("-1e3", None),
+            ("-", None),
+            ("--5", None),
+            ("- 5", None),
+            ("+5", None),
             (" 7", None),
             ("abc", None),
             ("", None),

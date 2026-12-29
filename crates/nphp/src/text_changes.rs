@@ -80,6 +80,36 @@ pub(crate) fn run_short_change<'value, Place: TextPlace>(
                 }
             }
         }
+        (PAD_TEXT_FUNCTION, 2..=4) => {
+            let pad_text = match argument_count {
+                2 => Some(&b" "[..]),
+                _ => read_text(2),
+            };
+            let pad_side = match argument_count {
+                4 => read_argument(3),
+                _ => ValueView::IntegerNumber(PAD_RIGHT),
+            };
+            if let (
+                Some(text_bytes),
+                ValueView::IntegerNumber(wanted_length),
+                Some(&[pad_byte]),
+                ValueView::IntegerNumber(pad_side @ (PAD_LEFT | PAD_RIGHT)),
+            ) = (read_text(0), read_argument(1), pad_text, pad_side)
+            {
+                if wanted_length <= text_bytes.len() as i64 {
+                    return Ok(give_text(Some(text_bytes), make_text));
+                }
+                if wanted_length <= 8 {
+                    let wanted_length = wanted_length as usize;
+                    let made_bytes = if pad_side == PAD_LEFT {
+                        pad_short::<true>(text_bytes, wanted_length, pad_byte)
+                    } else {
+                        pad_short::<false>(text_bytes, wanted_length, pad_byte)
+                    };
+                    return Ok(give_text(Some(&made_bytes[..wanted_length]), make_text));
+                }
+            }
+        }
         (SPLIT_TEXT_FUNCTION, 2) => {
             if let (Some(&[separator_byte]), Some(text_bytes)) = (read_text(0), read_text(1))
                 && let Some(short_block) = ShortBlock::create_block(text_bytes)
