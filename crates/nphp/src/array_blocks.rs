@@ -4351,6 +4351,24 @@ impl ArrayValue {
         Ok(())
     }
 
+    /// [`Self::add_keyed_item`] in an array that may have references.
+    #[cold]
+    #[inline(never)]
+    fn replace_keyed_item(
+        &mut self,
+        array_key: ArrayKey<'_>,
+        key_text: Option<KeyText>,
+        item_value: ItemValue,
+    ) -> Result<(), ArrayFailure> {
+        match self.find_own_place(array_key)? {
+            Some(own_place) => self.write_element(own_place, item_value),
+            None => {
+                self.insert_item(array_key, key_text, item_value)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Puts an element at a place, in the place of the one it had: a
     /// reference stays one.
     fn write_element(&mut self, place_index: usize, item_value: ItemValue) {
@@ -4410,6 +4428,22 @@ impl ArrayValue {
         } else {
             self.copy_block(wanted_room as u32)
         }
+    }
+
+    /// `[..., <key> => <value>]`: [`Self::set_item`] in an array that is
+    /// being made, where a reference the key has already is replaced, not
+    /// written through.
+    #[inline(always)]
+    pub fn add_keyed_item(
+        &mut self,
+        array_key: ArrayKey<'_>,
+        create_text: impl FnOnce() -> Option<KeyText>,
+        item_value: ItemValue,
+    ) -> Result<(), ArrayFailure> {
+        if self.find_view().has_references() {
+            return self.replace_keyed_item(array_key, create_text(), item_value);
+        }
+        self.set_item(array_key, create_text, item_value)
     }
 
     /// Writes an element, new or not.

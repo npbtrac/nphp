@@ -1768,7 +1768,7 @@ unsafe extern "C" fn add_any_element(
             keep_notices(&notice_list);
             found_key.and_then(|array_key| {
                 array_value
-                    .set_item(
+                    .add_keyed_item(
                         array_key,
                         || {
                             if value_cells::read_tag(key_cell) == TEXT_TAG {

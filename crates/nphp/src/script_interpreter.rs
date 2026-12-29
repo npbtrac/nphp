@@ -12615,7 +12615,7 @@ impl<'run> ScriptInterpreter<'run> {
                             }
                         };
                         array_value
-                            .set_item(array_key, create_text, element_item)
+                            .add_keyed_item(array_key, create_text, element_item)
                             .map_err(OperationFailure::from)
                     },
                 )

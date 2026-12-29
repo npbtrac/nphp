@@ -1109,6 +1109,7 @@ pub(super) fn write_keyed_item(
         constant_values,
         (container_slot, key_operand),
         (stored_operand, is_moved),
+        false,
     )
 }
 
@@ -2376,6 +2377,7 @@ pub(super) fn run_item_quickly(
             constant_values,
             (container_slot, character_key.find_operand()),
             (stored_operand.find_operand(), is_moved),
+            false,
         ),
         // From the loop of numbers only: the copy of an array written in
         // the script whose values that are worked out follow, when it
@@ -2441,6 +2443,7 @@ pub(super) fn run_item_quickly(
                 constant_values,
                 (container_slot, key_operand),
                 (stored_operand.find_operand(), is_moved),
+                false,
             ),
             CodeInstruction::AddElement {
                 target_slot,
@@ -2453,6 +2456,7 @@ pub(super) fn run_item_quickly(
                     constant_values,
                     (target_slot, key_operand),
                     (source_operand, is_moved),
+                    true,
                 ),
                 None => append_item_to(
                     slot_cells,
@@ -2800,7 +2804,7 @@ fn make_array(
                                     else {
                                         break;
                                     };
-                                    array_value.set_item(
+                                    array_value.add_keyed_item(
                                         array_key,
                                         || {
                                             create_step_text(
@@ -3163,13 +3167,16 @@ pub(super) fn read_path_at(
     true
 }
 
-/// `$container[<key>] = <stored>`, with no use for the result.
+/// `$container[<key>] = <stored>`, with no use for the result; the element
+/// of an array that is being made when `is_literal`, which takes the place
+/// of a reference.
 #[inline(always)]
 fn write_item_at(
     slot_cells: &mut [ScriptValue],
     constant_values: ConstantValues<'_>,
     (container_slot, key_operand): (u32, ValueOperand),
     (stored_operand, is_moved): (ValueOperand, bool),
+    is_literal: bool,
 ) -> bool {
     if !matches!(
         slot_cells[container_slot as usize],
@@ -3212,7 +3219,11 @@ fn write_item_at(
                 (_, ArrayKey::TextKey(key_bytes)) => create_text_key(key_bytes),
                 _ => None,
             };
-            array_value.set_item(array_key, create_text, stored_item)
+            if is_literal {
+                array_value.add_keyed_item(array_key, create_text, stored_item)
+            } else {
+                array_value.set_item(array_key, create_text, stored_item)
+            }
         }
     );
     if write_result.is_err() {
