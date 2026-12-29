@@ -11,8 +11,12 @@
 #[allow(unused_imports)]
 use crate::array_blocks::RUN_STEP;
 use crate::array_blocks::{ArrayKey, ArrayValue, ArrayView, ListFiller};
-use crate::array_builders::{CopyItem, build_array, change_copy};
+use crate::array_builders::CopyItem;
+#[cfg(not(nphp_borrows_lists))]
+use crate::array_builders::{build_array, change_copy};
 use crate::array_items::{ItemValue, create_text_key};
+#[cfg(nphp_borrows_lists)]
+use crate::late_code::{build_late_array as build_array, change_late_copy as change_copy};
 use crate::own_arguments::{ANY_COUNT, ArgumentReader, OwnCall, OwnFunction};
 use crate::php_messages::{ArrayNotice, NoticeList, ValueNotice};
 use crate::random_source::RandomSource;

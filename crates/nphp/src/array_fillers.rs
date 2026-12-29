@@ -364,6 +364,28 @@ impl ArrayValue {
         ArrayValue { header_address }
     }
 
+    /// The list a value is, with the values it has, as one just made, when
+    /// it is full with `item_count` of them and nothing else uses it: the
+    /// value is then none.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn take_full_list(spare_item: &mut ItemValue, item_count: usize) -> Option<ArrayValue> {
+        let array_view = spare_item.find_array_mut()?.find_view();
+        let array_header = array_view.find_header();
+        if array_header.use_count != 1
+            || array_header.block_form != LIST_FORM
+            || array_header.room_count as usize != item_count
+            || array_header.used_count as usize != item_count
+        {
+            return None;
+        }
+        let header_address = array_view.header_address;
+        // Its use of the block is the new list's.
+        core::mem::forget(core::mem::replace(spare_item, ItemValue::NO_VALUE));
+        // Safety: the block has as many values.
+        Some(unsafe { ArrayValue::write_list_header(header_address, item_count) })
+    }
+
     /// A list of `item_count` values, one at least, each written over the
     /// one at its place in the list it takes the place of, when that one is
     /// as long and used once. `None` when it isn't, with nothing changed,

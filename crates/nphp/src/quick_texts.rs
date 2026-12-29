@@ -10,7 +10,7 @@ use crate::array_items::{ItemValue, KeyBlock};
 use crate::number_functions::round_places;
 use crate::own_arguments::OwnCall;
 use crate::text_formats::{TEN_WHOLE_POWERS, scale_exactly};
-use crate::text_maker::copy_short_bytes;
+use crate::text_maker::{TextPlace, copy_short_bytes};
 use crate::text_scans::{ByteReader, has_byte, is_space, read_byte_set};
 use crate::value_rules::*;
 use core::mem::MaybeUninit;
@@ -34,7 +34,7 @@ const EXACT_LIMIT: f64 = 4_503_599_627_370_496.0;
 pub(crate) fn call_quick_text<'value>(
     text_call: OwnCall,
     read_argument: impl Fn(u32) -> ValueView<'value>,
-    make_text: impl FnOnce(&[u8]) -> Option<ItemValue>,
+    make_text: impl TextPlace,
 ) -> Option<ItemValue> {
     if is_part_function(text_call.function_number) {
         // A compiled program tried its own entry of the function already
@@ -306,7 +306,7 @@ unsafe fn write_repeated(start_place: *mut u8, repeated_byte: u8, byte_count: us
 fn format_quickly<'value>(
     argument_count: u32,
     read_argument: impl Fn(u32) -> ValueView<'value>,
-    make_text: impl FnOnce(&[u8]) -> Option<ItemValue>,
+    make_text: impl TextPlace,
 ) -> Option<ItemValue> {
     let ValueView::TextBytes(format_bytes) = read_argument(0) else {
         return None;
@@ -423,7 +423,7 @@ fn format_quickly<'value>(
             _ => return None,
         }
     }
-    make_text(quick_text.find_bytes())
+    make_text.copy_text(quick_text.find_bytes())
 }
 
 /// `number_format` with up to 15 digits after the point.
@@ -431,7 +431,7 @@ fn format_quickly<'value>(
 fn format_number_quickly<'value>(
     argument_count: u32,
     read_argument: impl Fn(u32) -> ValueView<'value>,
-    make_text: impl FnOnce(&[u8]) -> Option<ItemValue>,
+    make_text: impl TextPlace,
 ) -> Option<ItemValue> {
     let decimal_count = if argument_count > 1 {
         match read_argument(1) {
@@ -501,7 +501,7 @@ fn format_number_quickly<'value>(
         // Safety: there is room for them.
         unsafe { write_digits(start_place, fraction_number, decimal_count) };
     }
-    make_text(quick_text.find_bytes())
+    make_text.copy_text(quick_text.find_bytes())
 }
 
 /// `print_r` or `var_export` of a number or a string, given as a string.
@@ -509,7 +509,7 @@ fn format_number_quickly<'value>(
 fn print_quickly(
     value_view: ValueView<'_>,
     is_export: bool,
-    make_text: impl FnOnce(&[u8]) -> Option<ItemValue>,
+    make_text: impl TextPlace,
 ) -> Option<ItemValue> {
     let mut quick_text = QuickText::create_text();
     match value_view {
@@ -534,7 +534,7 @@ fn print_quickly(
         }
         _ => return None,
     }
-    make_text(quick_text.find_bytes())
+    make_text.copy_text(quick_text.find_bytes())
 }
 
 /// `sscanf` of a string that has all the format asks for, with `%d`, `%s`

@@ -144,8 +144,8 @@ skips and one that never ends.
 
 ## The counts
 
-After epic 21, story 2 (2026-12-29), which made 172 more pass: 142 of
-the functions on arrays in `ext/standard/tests/array`, 15 in `Zend/tests`,
+After epic 21, story 2 (2026-12-29), which made 174 more pass: 142 of
+the functions on arrays in `ext/standard/tests/array`, 17 in `Zend/tests`,
 13 in `tests` and 2 in `ext/opcache/tests`. Six of these, in
 `Zend/tests/foreach`, check that a `foreach` by reference goes on at the
 element PHP goes on at when `array_shift`, `array_splice` or another of
@@ -155,9 +155,9 @@ doesn't have yet: their messages are PHP's.
 
 | Folder | Tests | PHP passes | nphp passes | Differs | Refused | Left out |
 |---|---:|---:|---:|---:|---:|---:|
-| `Zend/tests` | 5427 | 5287 | 506 | 249 | 4532 | 140 |
+| `Zend/tests` | 5427 | 5287 | 519 | 251 | 4517 | 140 |
 | `tests` | 895 | 758 | 179 | 15 | 564 | 137 |
-| `ext/standard/tests` | 3900 | 3211 | 617 | 27 | 2567 | 689 |
+| `ext/standard/tests` | 3900 | 3211 | 757 | 43 | 2411 | 689 |
 | `ext/spl/tests` | 801 | 796 | 0 | 0 | 796 | 5 |
 | `ext/reflection/tests` | 540 | 534 | 0 | 0 | 534 | 6 |
 | `ext/pcre/tests` | 174 | 166 | 0 | 0 | 166 | 8 |
@@ -168,7 +168,7 @@ doesn't have yet: their messages are PHP's.
 | `ext/uri/tests` | 335 | 329 | 0 | 0 | 329 | 6 |
 | `ext/opcache/tests` | 998 | 952 | 56 | 5 | 891 | 46 |
 | `ext/ctype/tests` | 49 | 48 | 2 | 0 | 46 | 1 |
-| **All** | 14078 | 13019 | 1369 | 298 | 11352 | 1059 |
+| **All** | 14078 | 13019 | 1522 | 316 | 11181 | 1059 |
 
 With `var_dump` and `print_r` swapped for a function of the script's own,
 89 of PHP's tests that call one of epic 21's functions of story 1 print in

@@ -344,8 +344,11 @@ fn watch_source_files(source_list_path: &Path, output_folder: &Path) {
 }
 
 /// The parts of the names of the functions that only PHP's functions on
-/// strings take: late code of the piece for `eval` ([`create_late_section`]).
-const LATE_NAMES: [&str; 9] = [
+/// strings take, and those that build or change an array: late code of the
+/// piece for `eval` ([`create_late_section`]).
+const LATE_NAMES: [&str; 14] = [
+    "14array_builders",
+    "11value_sorts",
     "14text_functions",
     "12text_formats",
     "10text_scans",
@@ -353,6 +356,9 @@ const LATE_NAMES: [&str; 9] = [
     "10text_maker",
     "10text_cells",
     "10text_parts",
+    "12text_changes",
+    "10text_codes",
+    "10text_lists",
     "13text_searches",
     "15give_text_value",
 ];

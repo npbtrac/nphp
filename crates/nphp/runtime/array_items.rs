@@ -51,6 +51,34 @@ static BYTE_TEXTS: [ByteText; 256] = {
     byte_texts
 };
 
+/// The strings of no or of several bytes that a parameter of nphp's own
+/// functions holds when a call leaves it out (`list_own_parameters`).
+static DEFAULT_TEXTS: [ByteText; 4] = [
+    ByteText::create_text(b""),
+    ByteText::create_text(b" \n\r\t\x0B\0"),
+    ByteText::create_text(b" \t\r\n\x0C\x0B"),
+    ByteText::create_text(b"\r\n"),
+];
+
+impl ByteText {
+    const fn create_text(given_bytes: &[u8]) -> ByteText {
+        let mut text_bytes = [0; 8];
+        let mut byte_index = 0;
+        while byte_index < given_bytes.len() {
+            text_bytes[byte_index] = given_bytes[byte_index];
+            byte_index += 1;
+        }
+        ByteText {
+            text_block: TextBlock {
+                reference_count: STATIC_COUNT,
+                text_length: given_bytes.len() as u32,
+                block_size: 0,
+            },
+            text_bytes,
+        }
+    }
+}
+
 /// More than all of [`BYTE_TEXTS`] take, as a power of two. A string at an
 /// address less than this past the first one is one of them, or another
 /// of this piece's own data.
@@ -639,6 +667,20 @@ impl ItemValue {
         }
     }
 
+    /// A string of `text_length` bytes, all of which `write_bytes` writes;
+    /// `None` past a memory limit.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn create_exact(
+        text_length: usize,
+        write_bytes: impl FnOnce(&mut [u8]),
+    ) -> Option<ItemValue> {
+        ItemValue::create_filled(text_length, |text_bytes| {
+            write_bytes(text_bytes);
+            text_length
+        })
+    }
+
     /// A string of one byte: the program's own of that byte, which is
     /// never counted ([`BYTE_TEXTS`]).
     #[allow(dead_code)]
@@ -648,6 +690,65 @@ impl ItemValue {
             cell_payload: &raw const BYTE_TEXTS[usize::from(text_byte)] as u64,
             cell_tag: u64::from(TEXT_TAG),
         }))
+    }
+
+    /// Takes the place of the value: a string of its own, written over the
+    /// value's when nothing else uses that one and it has the room; `false`
+    /// past a memory limit.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn rewrite_text(&mut self, text_bytes: &[u8]) -> bool {
+        if let &[text_byte] = text_bytes {
+            // Shared by all: nothing is made.
+            let Some(byte_item) = ItemValue::create_character(text_byte) else {
+                return false;
+            };
+            *self = byte_item;
+            return true;
+        }
+        if read_tag(&self.0) == TEXT_TAG {
+            // Safety: the tag says the payload is a live block; it is this
+            // value's alone when it is given back, with room for the bytes,
+            // which are none of its own: whoever reads a string counts.
+            unsafe {
+                let text_block = text_heap::reuse_text(
+                    find_heap_state(),
+                    self.0.cell_payload as *mut TextBlock,
+                    text_bytes.len() as u64,
+                );
+                if !text_block.is_null() {
+                    crate::runtime_support::copy_whole_text(
+                        text_heap::find_text_bytes(text_block),
+                        text_bytes.as_ptr(),
+                        text_bytes.len(),
+                    );
+                    return true;
+                }
+            }
+        }
+        KeyBlock::copy_bytes(text_bytes)
+            .map(|text_block| *self = ItemValue::create_text(text_block))
+            .is_some()
+    }
+
+    /// The string a parameter holds that a call left out, which is never
+    /// counted: one of a single byte, or of [`DEFAULT_TEXTS`].
+    #[allow(dead_code)]
+    pub fn create_default_text(text_bytes: &[u8]) -> ItemValue {
+        let text_block = match text_bytes {
+            &[text_byte] => &BYTE_TEXTS[usize::from(text_byte)],
+            _ => DEFAULT_TEXTS
+                .iter()
+                .find(|default_text| {
+                    let text_length = default_text.text_block.text_length as usize;
+                    &default_text.text_bytes[..text_length] == text_bytes
+                })
+                .unwrap_or(&DEFAULT_TEXTS[0]),
+        };
+        ItemValue(ValueCell {
+            cell_payload: &raw const *text_block as u64,
+            cell_tag: u64::from(TEXT_TAG),
+        })
     }
 
     /// The strings of `byte_count` bytes, each `byte_step` more than the
@@ -956,6 +1057,16 @@ impl KeyBlock {
         KeyBlock(text_block)
     }
 
+    /// The one use of a block that was just made.
+    ///
+    /// # Safety
+    /// The block is live, and nothing else holds it.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub unsafe fn hold_block(text_block: *mut TextBlock) -> KeyBlock {
+        KeyBlock(text_block)
+    }
+
     /// A string of its own; `None` past a memory limit.
     #[inline(always)]
     pub fn copy_bytes(text_bytes: &[u8]) -> Option<KeyBlock> {
@@ -967,7 +1078,7 @@ impl KeyBlock {
             if text_block.is_null() {
                 return None;
             }
-            crate::runtime_support::copy_text_part(
+            crate::runtime_support::copy_whole_text(
                 text_heap::find_text_bytes(text_block),
                 text_bytes.as_ptr(),
                 text_bytes.len(),
