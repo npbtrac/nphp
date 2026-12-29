@@ -5984,7 +5984,7 @@ impl ArrayValue {
         if self.is_walked() {
             move_walk_records(
                 (old_address, self.find_view().find_address(), false),
-                &|place_index| place_index,
+                &|place_index, _is_last| place_index,
             );
         }
         // Safety: the block is ours, and as large as the new room takes.
@@ -6014,7 +6014,7 @@ impl ArrayValue {
         if self.is_walked() {
             move_walk_records(
                 (old_address, self.find_view().find_address(), false),
-                &|place_index| place_index,
+                &|place_index, _is_last| place_index,
             );
         }
         // Safety: the block is ours, and as large as the new room takes;
@@ -6082,7 +6082,7 @@ fn move_walks(
     unsafe { (*new_view.header_address.as_ptr()).collector_marks |= WALKED_MARK };
     move_walk_records(
         (old_view.find_address(), new_view.find_address(), is_copy),
-        &find_new_place,
+        &|place_index, _is_last| find_new_place(place_index),
     );
 }
 

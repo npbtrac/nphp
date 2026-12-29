@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::item_scans::move_item_bytes;
+use crate::walk_records::NO_PLACE;
 
 /// The elements [`ArrayValue::replace_run`] takes out, after PHP's rules
 /// for `offset` and `length`.
@@ -43,6 +44,22 @@ impl ElementRun {
     }
 }
 
+/// Where an element is once `new_count` values are in the place of a run;
+/// [`NO_PLACE`] for one of the run.
+fn find_kept_place(element_run: ElementRun, new_count: usize, element_index: usize) -> usize {
+    let ElementRun {
+        first_element,
+        element_count: run_count,
+    } = element_run;
+    if element_index < first_element {
+        element_index
+    } else if element_index < first_element + run_count {
+        NO_PLACE
+    } else {
+        element_index - run_count + new_count
+    }
+}
+
 impl<'array> ArrayView<'array> {
     /// The place of the element with this many before it.
     #[inline(always)]
@@ -69,6 +86,71 @@ impl<'array> ArrayView<'array> {
             self.count_elements_before(place_index)
         } else {
             place_index
+        }
+    }
+
+    /// Whether a place is that of an element taken out.
+    fn is_emptied_place(self, place_index: usize) -> bool {
+        place_index < self.count_places() && self.find_place_value(place_index).is_none()
+    }
+
+    /// Where a loop by reference goes on after `array_splice` puts
+    /// `new_count` values in the place of `element_run`, when the next
+    /// place it was to look at is `walked_place`. The array is as before.
+    ///
+    /// PHP moves the loop once for each element it copies, so one is moved
+    /// again when it meets an element after it: it leaves elements out when
+    /// the array grows. And it counts the elements taken out twice when the
+    /// call's result is used (`php_splice` in PHP's `ext/standard/array.c`).
+    #[cold]
+    #[inline(never)]
+    fn find_spliced_place(
+        self,
+        element_run: ElementRun,
+        (new_count, wants_removed): (usize, bool),
+        mut walked_place: usize,
+    ) -> usize {
+        let ElementRun {
+            first_element,
+            element_count: run_count,
+        } = element_run;
+        let end_element = first_element + run_count;
+        let has_later = self.count_elements() > end_element;
+        let mut new_place = first_element + new_count;
+        if wants_removed {
+            new_place += run_count;
+        }
+        // One past the last element that stays before the run.
+        let mut kept_end = 0;
+        let mut is_taken = false;
+        for (element_index, place_index) in self.walk_places(0).enumerate() {
+            if element_index < first_element {
+                if walked_place == place_index {
+                    return element_index;
+                }
+                kept_end = place_index + 1;
+            } else if element_index < end_element {
+                is_taken |= walked_place == place_index && self.is_list();
+            } else {
+                if core::mem::take(&mut is_taken) {
+                    walked_place = end_element;
+                }
+                if walked_place == place_index {
+                    walked_place = new_place;
+                }
+                new_place += 1;
+            }
+        }
+        if is_taken {
+            walked_place = end_element;
+        }
+        // PHP's array ends at the last element left then, and so does a loop
+        // past it, but for one whose element was the only one taken out.
+        let is_cut = !has_later && run_count > 0 && !(is_taken && run_count == 1);
+        if is_cut {
+            walked_place.min(kept_end)
+        } else {
+            walked_place
         }
     }
 
@@ -283,8 +365,14 @@ impl ArrayValue {
             let array_header = self.header_address.as_ptr();
             let item_start = self.find_view().find_items();
             let first_item = item_start.add(first_place).replace(ItemValue::NO_VALUE);
+            // PHP moves no loop that is at the place of an element taken out
+            // before.
             self.move_walked_places(|walked_place| {
-                self.find_view().find_closed_place(walked_place)
+                if walked_place != first_place && array_view.is_emptied_place(walked_place) {
+                    walked_place
+                } else {
+                    array_view.find_closed_place(walked_place)
+                }
             });
             let new_count = (*array_header).element_count - 1;
             if new_count as usize == old_count - 1 {
@@ -323,19 +411,23 @@ impl ArrayValue {
             first_element,
             element_count: run_count,
         } = element_run;
-        let end_element = first_element + run_count;
         let array_view = self.find_view();
-        let place_count = array_view.count_places();
         let has_references = array_view.has_references();
-        self.move_walked_places(|walked_place| {
-            if (first_element..end_element).contains(&walked_place) {
-                end_element
-            } else if walked_place < first_element || walked_place >= place_count {
-                walked_place
-            } else {
-                walked_place - run_count + new_count
-            }
-        });
+        if self.is_walked() {
+            move_walk_records(
+                (array_view.find_address(), array_view.find_address(), false),
+                &|walked_place, is_last| {
+                    if is_last {
+                        return find_kept_place(element_run, new_count, walked_place);
+                    }
+                    array_view.find_spliced_place(
+                        element_run,
+                        (new_count, removed_list.is_some()),
+                        walked_place,
+                    )
+                },
+            );
+        }
         // Safety: the elements of the run, each taken once.
         unsafe {
             let run_start = array_view.find_items().add(first_element);
@@ -482,7 +574,9 @@ impl ArrayValue {
             new_array.append_item(give_value(value_index).ok_or(ArrayFailure::MemoryShortage)?)?;
         }
         new_array.add_kept_places(array_view, 0..array_view.count_places(), is_shared)?;
-        self.take_changed(new_array, |_, walked_place| walked_place + new_count);
+        *self = self.move_loops_to(new_array, &|walked_place, _is_last| {
+            walked_place + new_count
+        });
         Ok(())
     }
 
@@ -493,29 +587,35 @@ impl ArrayValue {
         move_walks(array_view, (array_view, false), find_new_place);
     }
 
-    /// Puts an array made of this one's elements in its place, for the
-    /// variable that has it: `find_new_place` gives a place of the new one
-    /// for one of the old.
-    fn take_changed(
-        &mut self,
+    /// The array made of this one's elements that is to take its place, for
+    /// the variable that has it, once the loops know of it:
+    /// `find_new_place` gives a place of the new one for one of the old, as
+    /// that of [`move_walk_records`].
+    fn move_loops_to(
+        &self,
         mut new_array: ArrayValue,
-        find_new_place: impl Fn(ArrayView<'_>, usize) -> usize,
-    ) {
+        find_new_place: &dyn Fn(usize, bool) -> usize,
+    ) -> ArrayValue {
         if self.is_walked() {
-            if new_array.is_unshared() {
-                let old_view = self.find_view();
-                move_walks(
-                    old_view,
-                    (new_array.find_view(), !self.is_unshared()),
-                    |walked_place| find_new_place(old_view, walked_place),
-                );
-            } else if let Some(own_empty) = ArrayValue::create_first_room(false) {
+            if !new_array.is_unshared()
+                && let Some(own_empty) = ArrayValue::create_first_room(false)
+            {
                 // The one empty array of all can't be told of a walk.
                 new_array = own_empty;
-                return self.take_changed(new_array, find_new_place);
+            }
+            if new_array.is_unshared() {
+                new_array.mark_walked(true);
+                move_walk_records(
+                    (
+                        self.find_view().find_address(),
+                        new_array.find_view().find_address(),
+                        !self.is_unshared(),
+                    ),
+                    find_new_place,
+                );
             }
         }
-        *self = new_array;
+        new_array
     }
 
     /// Adds the elements at places of the array this one is made of, for
@@ -643,19 +743,12 @@ impl ArrayValue {
         } else {
             None
         };
-        self.take_changed(new_array, |old_view, walked_place| {
-            if walked_place >= place_count {
-                walked_place
-            } else if is_list && (first_place..end_place).contains(&walked_place) {
-                end_element
-            } else {
-                let elements_before = old_view.count_elements_before(walked_place);
-                if elements_before < first_element {
-                    elements_before
-                } else {
-                    elements_before.max(end_element) - run_count + new_count
-                }
+        *self = self.move_loops_to(new_array, &|walked_place, is_last| {
+            if is_last {
+                let last_element = array_view.count_elements_before(walked_place);
+                return find_kept_place(element_run, new_count, last_element);
             }
+            array_view.find_spliced_place(element_run, (new_count, wants_removed), walked_place)
         });
         Ok(removed_array)
     }

@@ -29,7 +29,8 @@ pub struct WalkRecord {
 }
 
 const RECORD_SIZE: usize = size_of::<WalkRecord>();
-const NO_PLACE: usize = usize::MAX;
+/// The place of a last element the array has no more.
+pub const NO_PLACE: usize = usize::MAX;
 
 /// Why a loop has no next turn.
 pub enum WalkEnd {
@@ -296,12 +297,14 @@ pub fn forget_walks() {
 
 /// Tells the loops that walk the array at `old_address` that it is at
 /// `new_address` now, or that a copy of it is (`is_copy`), and that each
-/// of its places is where `find_new_place` says.
+/// of its places is where `find_new_place` says: of the place a loop looks
+/// at next, or, given `true`, of that of the element it is at. (It is one
+/// function, as the runtime every program carries has a table for each.)
 #[cold]
 #[inline(never)]
 pub fn move_walk_records(
     (old_address, new_address, is_copy): (u64, u64, bool),
-    find_new_place: &dyn Fn(usize) -> usize,
+    find_new_place: &dyn Fn(usize, bool) -> usize,
 ) {
     let mut next_record = read_walk_record();
     while !next_record.is_null() {
@@ -320,9 +323,9 @@ pub fn move_walk_records(
         } else {
             walk_record.copy_address = new_address;
         }
-        walk_record.next_place = find_new_place(walk_record.next_place);
+        walk_record.next_place = find_new_place(walk_record.next_place, false);
         if walk_record.last_place != NO_PLACE {
-            walk_record.last_place = find_new_place(walk_record.last_place);
+            walk_record.last_place = find_new_place(walk_record.last_place, true);
         }
     }
 }
