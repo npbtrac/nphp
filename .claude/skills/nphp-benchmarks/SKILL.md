@@ -78,6 +78,9 @@ how much memory, when it is emptied or looks again, and what it saves.
   process, the same way for PHP and nphp.
 - The parts: `PHP_BINARY=/usr/bin/php8.5 python3 comparison/compare_parts.py comparison/parts-epic-N/*.php`.
 - The whole scripts: `cargo test --release --test php_comparison_test -- --ignored --nocapture`.
+  It gives PHP a buffer for its output (`-d output_buffering=65536`): with
+  none, PHP writes each `echo` with its own system call, and into a pipe a
+  script that prints a lot takes it up to 9 times as long.
 - nphp is built with a profile of itself
   (`crates/nphp/build_profile.profdata`): after a change to the code
   interpreter mode spends its time in, run

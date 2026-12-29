@@ -903,9 +903,13 @@ The numbers that count come from the test of story 8
 (`crates/nphp/tests/php_comparison_test.rs`), which CI runs in the
 [comparison image](01-comparison-image.md) on every pull request: 3
 rounds per script and mode, PHP then nphp in each round, on the same
-machine. It prints every round's time and memory for PHP and nphp, the
-averages, and whether each limit is met. By hand, on any Linux machine
-with PHP:
+machine. PHP runs with its output buffered (`-d output_buffering=65536`),
+as nphp buffers its own: with none, PHP writes each `echo` with a system
+call of its own, and its time says how often a script prints
+([08-benchmarks.md](08-benchmarks.md#phps-output-buffered-dec-29-2026), with
+the two scripts that miss their time limits since). It prints every round's
+time and memory for PHP and nphp, the averages, and whether each limit is
+met. By hand, on any Linux machine with PHP:
 
 ```bash
 cargo test --release --test php_comparison_test -- --ignored --nocapture
