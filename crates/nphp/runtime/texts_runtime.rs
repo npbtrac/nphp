@@ -400,7 +400,14 @@ fn use_part(
     match unsafe { view_cell(other_cell) } {
         ValueView::TextBytes(other_bytes) => Some(ItemValue::create_integer(i64::from(
             part_bytes.len() == other_bytes.len()
-                && text_searches::find_difference::<false>(part_bytes, other_bytes).is_none(),
+                // Safety: both have as many bytes.
+                && unsafe {
+                    crate::runtime_support::is_same_text(
+                        part_bytes.as_ptr(),
+                        other_bytes.as_ptr(),
+                        part_bytes.len(),
+                    )
+                },
         ))),
         _ => None,
     }

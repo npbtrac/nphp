@@ -11,8 +11,13 @@
 #[allow(unused_imports)]
 use crate::array_blocks::RUN_STEP;
 use crate::array_blocks::{ArrayKey, ArrayValue, ArrayView, ListFiller};
+use crate::array_builders::CopyItem;
+#[cfg(not(nphp_borrows_lists))]
+use crate::array_builders::{build_array, change_copy};
 use crate::array_items::{ItemValue, create_text_key};
-use crate::own_arguments::{ArgumentReader, OwnCall, OwnFunction};
+#[cfg(nphp_borrows_lists)]
+use crate::late_code::{build_late_array as build_array, change_late_copy as change_copy};
+use crate::own_arguments::{ANY_COUNT, ArgumentReader, OwnCall, OwnFunction};
 use crate::php_messages::{ArrayNotice, NoticeList, ValueNotice};
 use crate::random_source::RandomSource;
 use crate::seeded_source::{is_seeded, pick_within, use_seeded};
@@ -28,7 +33,7 @@ const NULL_KEY_NOTICE: &str = "Using null as the key parameter for array_key_exi
 
 /// The functions, in the order of their numbers down from
 /// [`FIRST_ARRAY_FUNCTION`].
-const ARRAY_FUNCTION_ITEMS: [OwnFunction; 17] = [
+const ARRAY_FUNCTION_ITEMS: [OwnFunction; 36] = [
     OwnFunction::create_item("in_array", 2, 3, &["needle", "haystack", "strict"]),
     OwnFunction::create_item("array_search", 2, 3, &["needle", "haystack", "strict"]),
     OwnFunction::create_item("array_key_exists", 2, 2, &["key", "array"]),
@@ -46,12 +51,41 @@ const ARRAY_FUNCTION_ITEMS: [OwnFunction; 17] = [
     OwnFunction::create_item("array_column", 2, 3, &["array", "column_key", "index_key"]),
     OwnFunction::create_item("array_rand", 1, 2, &["array", "num"]),
     OwnFunction::create_item("range", 2, 3, &["start", "end", "step"]),
+    OwnFunction::create_item("array_merge", 0, ANY_COUNT, &[]),
+    OwnFunction::create_item("array_merge_recursive", 0, ANY_COUNT, &[]),
+    OwnFunction::create_item("array_replace", 1, ANY_COUNT, &["array"]),
+    OwnFunction::create_item("array_replace_recursive", 1, ANY_COUNT, &["array"]),
+    OwnFunction::create_item("array_combine", 2, 2, &["keys", "values"]),
+    OwnFunction::create_item("array_fill", 3, 3, &["start_index", "count", "value"]),
+    OwnFunction::create_item("array_fill_keys", 2, 2, &["keys", "value"]),
+    OwnFunction::create_item("array_pad", 3, 3, &["array", "length", "value"]),
+    OwnFunction::create_item("array_flip", 1, 1, &["array"]),
+    OwnFunction::create_item(
+        "array_slice",
+        2,
+        4,
+        &["array", "offset", "length", "preserve_keys"],
+    ),
+    OwnFunction::create_item("array_chunk", 2, 3, &["array", "length", "preserve_keys"]),
+    OwnFunction::create_item("array_reverse", 1, 2, &["array", "preserve_keys"]),
+    OwnFunction::create_item("array_unique", 1, 2, &["array", "flags"]),
+    OwnFunction::create_item("array_change_key_case", 1, 2, &["array", "case"]),
+    OwnFunction::create_item("array_push", 1, ANY_COUNT, &["array"]),
+    OwnFunction::create_item("array_pop", 1, 1, &["array"]),
+    OwnFunction::create_item("array_shift", 1, 1, &["array"]),
+    OwnFunction::create_item("array_unshift", 1, ANY_COUNT, &["array"]),
+    OwnFunction::create_item(
+        "array_splice",
+        2,
+        4,
+        &["array", "offset", "length", "replacement"],
+    ),
 ];
 
 /// A call of an array function.
 pub type ArrayCall = OwnCall;
 
-type GivenItem = Result<ItemValue, FunctionFailure<'static>>;
+pub type GivenItem = Result<ItemValue, FunctionFailure<'static>>;
 
 /// What an end of `range` can be taken as.
 #[derive(Clone, Copy, PartialEq)]
@@ -101,6 +135,7 @@ impl RangeEnd {
 pub fn call_array_function<'value>(
     array_call: ArrayCall,
     read_argument: &dyn Fn(u32) -> ValueView<'value>,
+    copy_item: CopyItem<'_>,
     random_source: &mut RandomSource,
     give_notices: &mut dyn FnMut(&NoticeList),
 ) -> GivenItem {
@@ -114,9 +149,13 @@ pub fn call_array_function<'value>(
         read_argument,
         notice_list: &notice_list,
     };
+    if is_changing_function(array_call.function_number) {
+        return change_copy(array_call, read_argument, copy_item, give_notices);
+    }
     let given_item = run_array_function(
         array_call.function_number,
         &argument_reader,
+        copy_item,
         random_source,
         give_notices,
     );
@@ -126,12 +165,19 @@ pub fn call_array_function<'value>(
     given_item
 }
 
-/// Whether a function on arrays takes `argument_count` values; `false`
-/// for any other function.
+/// The most values of a call that looks at them where they are.
+#[allow(dead_code)]
+pub const MOST_LOOKED_COUNT: u32 = 4;
+
+/// Whether a function on arrays takes `argument_count` values, few enough
+/// to look at them where they are; `false` for any other function, and for
+/// one that changes its first.
 #[allow(dead_code)]
 pub fn takes_count(function_number: i64, argument_count: u32) -> bool {
     is_array_look(function_number)
         || is_array_function(function_number)
+            && !is_changing_function(function_number)
+            && argument_count <= MOST_LOOKED_COUNT
             && find_function_item(function_number)
                 .check_count(argument_count)
                 .is_ok()
@@ -139,7 +185,7 @@ pub fn takes_count(function_number: i64, argument_count: u32) -> bool {
 
 /// How a function's name, its parameters and how many values it takes are
 /// written.
-fn find_function_item(function_number: i64) -> &'static OwnFunction {
+pub fn find_function_item(function_number: i64) -> &'static OwnFunction {
     let listed_number = match function_number {
         NAMED_KEY_FUNCTION | UNSET_KEY_FUNCTION => HAS_KEY_FUNCTION,
         NAMED_SEARCH_FUNCTION | UNSET_SEARCH_FUNCTION => IN_ARRAY_FUNCTION,
@@ -152,6 +198,7 @@ fn find_function_item(function_number: i64) -> &'static OwnFunction {
 fn run_array_function<'value, ReadArgument: Fn(u32) -> ValueView<'value>>(
     function_number: i64,
     reader: &ArgumentReader<'_, ReadArgument>,
+    copy_item: CopyItem<'_>,
     random_source: &mut RandomSource,
     give_notices: &mut dyn FnMut(&NoticeList),
 ) -> GivenItem {
@@ -223,12 +270,12 @@ fn run_array_function<'value, ReadArgument: Fn(u32) -> ValueView<'value>>(
         COLUMN_FUNCTION => collect_column(reader, give_notices)?,
         PICK_KEYS_FUNCTION => pick_keys(reader, random_source)?,
         RANGE_FUNCTION => create_range(reader)?,
-        _ => unreachable!("an array function"),
+        _ => return build_array(function_number, reader, copy_item, give_notices),
     })
 }
 
 #[cold]
-fn fail_memory() -> FunctionFailure<'static> {
+pub fn fail_memory() -> FunctionFailure<'static> {
     FunctionFailure::OperationFailed(crate::script_memory::find_text_failure())
 }
 
@@ -315,7 +362,7 @@ fn create_list(
 /// The key at a place that has an element, as a value.
 #[cfg_attr(nphp_borrows_lists, inline(never))]
 #[cfg_attr(not(nphp_borrows_lists), inline(always))]
-fn create_key_item(array_view: ArrayView<'_>, place_index: usize) -> GivenItem {
+pub fn create_key_item(array_view: ArrayView<'_>, place_index: usize) -> GivenItem {
     if let ArrayKey::WholeNumber(key_number) = array_view.find_place_key(place_index) {
         return Ok(create_whole(key_number));
     }
@@ -328,7 +375,7 @@ fn create_key_item(array_view: ArrayView<'_>, place_index: usize) -> GivenItem {
 }
 
 #[inline(always)]
-fn create_whole(whole_number: i64) -> ItemValue {
+pub fn create_whole(whole_number: i64) -> ItemValue {
     ItemValue::create_number(NumberValue::IntegerNumber(whole_number))
 }
 
@@ -1049,7 +1096,7 @@ fn create_range<'value, ReadArgument: Fn(u32) -> ValueView<'value>>(
     };
     if float_step == 0.0 {
         return Err(FunctionFailure::ArrayCall(
-            ArrayCallFailure::ForbiddenValue(reader.find_spot(2), "be 0"),
+            ArrayCallFailure::RefusedArgument(reader.find_spot(2), "cannot be 0"),
         ));
     }
     let start_end = find_range_end(reader, 0, start_view)?;

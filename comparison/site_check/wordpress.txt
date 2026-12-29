@@ -1,4 +1,4 @@
-Missing in nphp: 378 functions, 53 classes, 177 constants, 2 settings
+Missing in nphp: 360 functions, 53 classes, 170 constants, 2 settings
 Core:
   function class_alias: 36 files, first wp-includes/Requests/src/Autoload.php:181
   function class_exists: 173 files, first wp-admin/includes/ajax-actions.php:1611
@@ -55,33 +55,15 @@ Core:
 standard:
   function addcslashes: 7 files, first wp-admin/setup-config.php:380
   function addslashes: 10 files, first wp-admin/includes/upgrade.php:1060
-  function array_change_key_case: 3 files, first wp-includes/class-wpdb.php:966
-  function array_chunk: 1 file, first wp-admin/includes/export.php:415
-  function array_combine: 7 files, first wp-includes/blocks/template-part.php:235
   function array_diff: 43 files, first wp-admin/includes/ajax-actions.php:1846
   function array_diff_assoc: 1 file, first wp-admin/includes/upgrade.php:2017
   function array_diff_key: 13 files, first wp-admin/includes/ajax-actions.php:4878
-  function array_fill: 16 files, first wp-admin/edit-form-advanced.php:203
-  function array_fill_keys: 16 files, first wp-admin/includes/class-wp-plugin-install-list-table.php:266
   function array_filter: 102 files, first wp-admin/edit.php:409
-  function array_flip: 21 files, first wp-admin/includes/ajax-actions.php:3090
   function array_intersect: 42 files, first wp-admin/includes/ajax-actions.php:5659
   function array_intersect_assoc: 1 file, first wp-signup.php:932
   function array_intersect_key: 24 files, first wp-admin/includes/ajax-actions.php:3090
   function array_map: 127 files, first wp-admin/customize.php:90
-  function array_merge: 187 files, first wp-admin/admin-ajax.php:158
-  function array_merge_recursive: 4 files, first wp-admin/includes/media.php:1489
-  function array_pop: 51 files, first wp-admin/includes/ajax-actions.php:2531
-  function array_push: 22 files, first wp-admin/includes/class-ftp.php:899
   function array_reduce: 11 files, first wp-includes/block-editor.php:738
-  function array_replace: 4 files, first wp-admin/edit-form-blocks.php:219
-  function array_replace_recursive: 8 files, first wp-admin/includes/nav-menu.php:1569
-  function array_reverse: 28 files, first wp-admin/edit-form-comment.php:240
-  function array_shift: 48 files, first wp-admin/includes/class-ftp.php:507
-  function array_slice: 48 files, first wp-admin/includes/class-core-upgrader.php:282
-  function array_splice: 18 files, first wp-admin/includes/export.php:155
-  function array_unique: 86 files, first wp-admin/includes/ajax-actions.php:5655
-  function array_unshift: 24 files, first wp-admin/includes/dashboard.php:1219
   function array_walk: 9 files, first wp-admin/includes/credits.php:135
   function array_walk_recursive: 1 file, first wp-includes/class-wp-query.php:5087
   function arsort: 2 files, first wp-includes/ms-deprecated.php:235
@@ -246,8 +228,6 @@ standard:
   function usleep: 1 file, first wp-admin/includes/file.php:2135
   function usort: 13 files, first wp-admin/includes/menu.php:343
   constant ARRAY_FILTER_USE_BOTH: 1 file, first wp-includes/script-loader.php:2550
-  constant CASE_LOWER: 1 file, first wp-includes/rss.php:114
-  constant CASE_UPPER: 1 file, first wp-includes/class-wpdb.php:966
   constant CRYPT_BLOWFISH: 1 file, first wp-includes/class-phpass.php:222
   constant DIRECTORY_SEPARATOR: 10 files, first wp-includes/ID3/getid3.lib.php:1839
   constant ENT_COMPAT: 8 files, first wp-admin/setup-config.php:434
@@ -289,11 +269,6 @@ standard:
   constant SEEK_CUR: 9 files, first wp-includes/ID3/getid3.php:2290
   constant SEEK_END: 5 files, first wp-includes/ID3/getid3.php:626
   constant SEEK_SET: 5 files, first wp-includes/ID3/getid3.php:2283
-  constant SORT_FLAG_CASE: 2 files, first wp-includes/update.php:98
-  constant SORT_NATURAL: 1 file, first wp-includes/view-config.php:396
-  constant SORT_NUMERIC: 6 files, first wp-includes/ID3/module.audio.mp3.php:1405
-  constant SORT_REGULAR: 3 files, first wp-admin/includes/export.php:433
-  constant SORT_STRING: 2 files, first wp-includes/ID3/module.audio.mp3.php:1407
   constant STREAM_CLIENT_CONNECT: 3 files, first wp-includes/PHPMailer/SMTP.php:428
   constant STREAM_CRYPTO_METHOD_TLS_CLIENT: 1 file, first wp-includes/PHPMailer/SMTP.php:493
   constant STREAM_CRYPTO_METHOD_TLSv1_1_CLIENT: 1 file, first wp-includes/PHPMailer/SMTP.php:501

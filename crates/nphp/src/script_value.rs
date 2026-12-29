@@ -690,6 +690,14 @@ impl Clone for TextValue {
 }
 
 impl TextValue {
+    /// So many uses more, or less, of the string: one stays at least.
+    #[inline(always)]
+    pub fn count_uses(&self, added_count: i32) {
+        // Safety: the block is live while this uses it.
+        let use_count = unsafe { &self.0.as_ref().use_count };
+        use_count.set(use_count.get().wrapping_add_signed(added_count));
+    }
+
     /// Ends this use of the string when it is not the last one: `false`,
     /// with nothing done, when it is. This is then no string any more, and
     /// is not dropped.
@@ -1095,6 +1103,15 @@ impl PackedText {
     #[inline(always)]
     pub fn read_bytes(self) -> ([u8; PackedText::MOST_BYTES], usize) {
         (self.packed_bytes.to_le_bytes(), self.text_length)
+    }
+
+    /// Its word as a key a table keeps in itself, when it is a short string
+    /// that begins as no whole number does.
+    #[inline(always)]
+    pub fn find_key_word(self) -> Option<u64> {
+        let first_word = self.packed_bytes as u64;
+        (self.text_length <= crate::key_texts::MOST_PACKED_KEY && first_word as u8 > b'9')
+            .then(|| crate::key_texts::join_key_word(first_word, self.text_length))
     }
 
     /// The string as one of its own; `None` past a memory limit.

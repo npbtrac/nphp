@@ -247,6 +247,9 @@ fn build_runtime_piece(
     ) {
         library_command.args(SMALL_PIECE_FLAGS);
     }
+    if piece_name == "native_runtime" {
+        library_command.arg(FEWER_TABLES_FLAG);
+    }
     library_builds::add_linked_libraries(&mut library_command, linked_items);
     run_tool(&mut library_command);
     watch_source_files(&source_list_path, output_folder);
@@ -341,8 +344,11 @@ fn watch_source_files(source_list_path: &Path, output_folder: &Path) {
 }
 
 /// The parts of the names of the functions that only PHP's functions on
-/// strings take: late code of the piece for `eval` ([`create_late_section`]).
-const LATE_NAMES: [&str; 12] = [
+/// strings take, and those that build or change an array: late code of the
+/// piece for `eval` ([`create_late_section`]).
+const LATE_NAMES: [&str; 14] = [
+    "14array_builders",
+    "11value_sorts",
     "14text_functions",
     "12text_formats",
     "10text_scans",
@@ -407,6 +413,11 @@ const SMALL_PIECE_FLAGS: [&str; 4] = [
     "-Cllvm-args=-inline-cold-callsite-threshold=0",
     "-Cllvm-args=-align-loops=1",
 ];
+
+/// For the piece every program has: a choice of four ways is made with
+/// compares, and no table of 32 bytes in the program's constant data, of
+/// which there were 25.
+const FEWER_TABLES_FLAG: &str = "-Cllvm-args=-min-jump-table-entries=5";
 
 /// The most a rare function may cost, as the compiler counts it, to be
 /// copied into another function of the piece for `eval`: its own limit where

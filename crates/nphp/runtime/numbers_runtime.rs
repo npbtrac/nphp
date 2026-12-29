@@ -234,6 +234,44 @@ create_digit_entries! {
     extern "C" fn nphp_call_convert_base(CONVERT_BASE_FUNCTION);
 }
 
+/// An entry of its own for each function that writes a whole number in a
+/// base, for a number the compiled code has in a register: nothing says
+/// what its argument is, as it can be nothing else.
+macro_rules! create_whole_entries {
+    ($(extern "C" fn $entry_name:ident($function_number:ident, $base_shift:literal);)*) => {
+        $(
+            /// The digits of `shown_number`, as [`nphp_call_write_hex`]'s.
+            ///
+            /// # Safety
+            /// `target_cell` is null, or the call's target.
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn $entry_name(
+                shown_number: u64,
+                target_cell: *mut ValueCell,
+            ) -> NumberPair {
+                // Safety: as this function's contract.
+                unsafe {
+                    write_shifted_text::<$base_shift>(shown_number, target_cell).unwrap_or_else(
+                        || {
+                            let argument_cell = ValueCell {
+                                cell_payload: shown_number,
+                                cell_tag: u64::from(INTEGER_TAG),
+                            };
+                            call_other_way(&argument_cell, 1, value_rules::$function_number)
+                        },
+                    )
+                }
+            }
+        )*
+    };
+}
+
+create_whole_entries! {
+    extern "C" fn nphp_write_whole_binary(WRITE_BINARY_FUNCTION, 1);
+    extern "C" fn nphp_write_whole_octal(WRITE_OCTAL_FUNCTION, 3);
+    extern "C" fn nphp_write_whole_hex(WRITE_HEX_FUNCTION, 4);
+}
+
 /// An entry for each function that gives a float for floats alone, with no
 /// warning and no error: its numbers come in xmm0 and xmm1, and what it
 /// gives goes back in xmm0.

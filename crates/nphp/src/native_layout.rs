@@ -47,6 +47,16 @@ pub const TEXTS_RUNTIME_ADDRESS: u64 = ARRAYS_RUNTIME_ADDRESS - 0x20_0000;
 /// file has `strict_types`.
 #[allow(dead_code)]
 pub const STRICT_CALL_FACT: u64 = 1 << 8;
+/// What `nphp_change_array` is told of a call, above the count of its
+/// values: that its file has `strict_types`, that the values are those of
+/// an array, and that something looks at what the function gives.
+pub const CHANGE_STRICT_FACT: u64 = 1 << 32;
+/// Where the facts of a join with elements written in the call have the bits
+/// of its keys in two parts.
+#[allow(dead_code)]
+pub const KEY_PARTS_SHIFT: u32 = 16;
+pub const CHANGE_SPREAD_FACT: u64 = 1 << 33;
+pub const CHANGE_RESULT_FACT: u64 = 1 << 34;
 /// Where the facts of a call that gives a string hold the address of its
 /// target's cell, whose string it may write over; 0 for none.
 #[allow(dead_code)]

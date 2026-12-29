@@ -237,7 +237,17 @@ pub unsafe extern "C" fn nphp_release_cell(value_cell: *mut ValueCell) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nphp_copy_value(target_cell: *mut ValueCell, source_cell: *const ValueCell) {
     // Safety: the code's promise is copy_cell's.
-    unsafe { copy_cell(target_cell, source_cell) }
+    unsafe {
+        // An array where nothing is to be let go of: most often one that a
+        // call is given.
+        if value_cells::read_tag(source_cell) == ARRAY_TAG && value_cells::read_tag(target_cell) < TEXT_TAG {
+            let array_view = ArrayView::from_address((*source_cell).cell_payload);
+            (*target_cell).cell_payload = array_view.share_array().into_address();
+            (*target_cell).cell_tag = u64::from(ARRAY_TAG);
+            return;
+        }
+        copy_cell(target_cell, source_cell);
+    }
 }
 
 /// `target = source`, where an array is moved, and the source has `[]`.
@@ -1353,7 +1363,8 @@ pub unsafe extern "C" fn nphp_read_path(
 }
 
 /// `target = [...]`: an empty array, with room for as many elements as
-/// are written in it (`has_keys`: a table, for a key that is a string). 0,
+/// are written in it (`has_keys`: a table, for a key that is a string), or
+/// for none, when the first element makes the block (`[key => value]`). 0,
 /// or the length of the message of why it fails. `kept_cell`: the variable
 /// an array with keys goes to, whose own array's block it may take, or null.
 ///
@@ -1370,8 +1381,8 @@ pub unsafe extern "C" fn nphp_start_array(
     // Safety: the caller's promise; a cell is an item's.
     let kept_item = unsafe { (kept_cell as *mut ItemValue).as_mut() };
     let new_array = kept_item
-        .and_then(|kept_item| ArrayValue::create_over(kept_item, (true, room_count)))
-        .or_else(|| ArrayValue::create_with_room(has_keys != 0, room_count));
+        .and_then(|kept_item| ArrayValue::create_over(kept_item, (true, room_count.max(1))))
+        .or_else(|| ArrayValue::create_started((has_keys != 0, room_count)));
     match new_array {
         Some(array_value) => {
             // Safety: the caller's promise.
@@ -1438,10 +1449,8 @@ pub unsafe extern "C" fn nphp_use_pointer(
 /// `next(<value>)` of what is no variable: the length of PHP's message.
 #[cold]
 #[unsafe(no_mangle)]
-pub extern "C" fn nphp_refuse_reference(use_number: u64) -> u64 {
-    PointerUse::find_number(use_number as u8).map_or(0, |pointer_use| {
-        write_failure(OperationFailure::ValueByReference(pointer_use.find_spot()))
-    })
+pub extern "C" fn nphp_refuse_reference(function_number: i64) -> u64 {
+    write_failure(value_rules::refuse_plain_value(function_number))
 }
 
 /// PHP's warning for a `foreach` over a value that is no array; a closure
@@ -1841,6 +1850,27 @@ pub unsafe extern "C" fn nphp_set_place(
         array_value
             .replace_item(place_index as usize, ItemValue::copy_from(source_cell))
             .map_or_else(|array_failure| write_failure(array_failure.into()), |_| 0)
+    }
+}
+
+/// Moves the array at a place of the one in `kept_cell` to `target_cell`
+/// ([`ArrayValue::take_inner_array`]); `null` there when it can't.
+///
+/// # Safety
+/// Both are cells.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_take_inner_array(
+    target_cell: *mut ValueCell,
+    kept_cell: *mut ValueCell,
+    place_index: u64,
+) {
+    // Safety: the caller's promise; a cell is an item's.
+    unsafe {
+        let inner_item = (*(kept_cell as *mut ItemValue))
+            .find_array_mut()
+            .and_then(|kept_array| kept_array.take_inner_array(place_index as usize))
+            .map_or(ItemValue::NULL_VALUE, ItemValue::create_array);
+        (*(target_cell as *mut ItemValue)).write_over(inner_item);
     }
 }
 

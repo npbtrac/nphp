@@ -21,7 +21,7 @@
 
 #[path = "native_arrays.rs"]
 mod native_arrays;
-use native_arrays::{JoinedItems, JoinedKeyRead, ListTurns, WalkTurns};
+use native_arrays::{JoinedItems, JoinedKeyRead, JoinedKeyWrite, ListTurns, WalkTurns};
 #[path = "native_server.rs"]
 mod native_server;
 
@@ -37,14 +37,15 @@ use crate::extension_registry::{FunctionIndex, find_lower_function};
 use crate::key_texts::{is_packed_word, pack_key_bytes};
 use crate::native_layout::{
     ARRAY_CALL_FIELD, ARRAY_TAG, ARRAYS_RUNTIME_ADDRESS, BUILT_IN_MEMORY_LIMIT, CALL_RULE_FIELD,
-    CALL_TRACE_SIZE, CALLED_CLOSURE_FIELD, CAST_PART_FACT, CELL_SIZE, CELL_TAG_OFFSET, CLOSURE_TAG,
-    CODE_ADDRESS, CODE_END_ADDRESS, DATA_ADDRESS, ERROR_LEVEL_FIELD, EVAL_LINKS_FIELD,
-    EVAL_LINKS_SIZE, EVAL_RUNTIME_ADDRESS, EXIT_STATUS_FIELD, EXTENSION_NAME_INDEX,
-    EXTENSION_RECORD_LINE, EXTENSION_TABLE_FIELD, FAILED_CALL_TAG, FALSE_TAG, FLOAT_TAG,
-    FUNCTION_ENTRIES_START, FUNCTION_ENTRY_SIZE, FUNCTION_FILTER_SIZE, GIVEN_COUNT_SLOT,
-    GLOBAL_BASE_FIELD, GLOBAL_TABLE_FIELD, GLOBAL_USE_FIELD, HANDLER_CALL_FIELD, HEAP_STATE_FIELD,
-    HEAP_STATE_SIZE, HIDDEN_NAME_LENGTH, INCLUDE_COUNT_FIELD, INCLUDE_MARKS_FIELD,
-    INCLUDE_TABLE_FIELD, INCLUDE_TOP_FIELD, INTEGER_TAG, INTERNAL_PLACE_FLAG, LINKS_GLOBALS_USE,
+    CALL_TRACE_SIZE, CALLED_CLOSURE_FIELD, CAST_PART_FACT, CELL_SIZE, CELL_TAG_OFFSET,
+    CHANGE_RESULT_FACT, CHANGE_SPREAD_FACT, CHANGE_STRICT_FACT, CLOSURE_TAG, CODE_ADDRESS,
+    CODE_END_ADDRESS, DATA_ADDRESS, ERROR_LEVEL_FIELD, EVAL_LINKS_FIELD, EVAL_LINKS_SIZE,
+    EVAL_RUNTIME_ADDRESS, EXIT_STATUS_FIELD, EXTENSION_NAME_INDEX, EXTENSION_RECORD_LINE,
+    EXTENSION_TABLE_FIELD, FAILED_CALL_TAG, FALSE_TAG, FLOAT_TAG, FUNCTION_ENTRIES_START,
+    FUNCTION_ENTRY_SIZE, FUNCTION_FILTER_SIZE, GIVEN_COUNT_SLOT, GLOBAL_BASE_FIELD,
+    GLOBAL_TABLE_FIELD, GLOBAL_USE_FIELD, HANDLER_CALL_FIELD, HEAP_STATE_FIELD, HEAP_STATE_SIZE,
+    HIDDEN_NAME_LENGTH, INCLUDE_COUNT_FIELD, INCLUDE_MARKS_FIELD, INCLUDE_TABLE_FIELD,
+    INCLUDE_TOP_FIELD, INTEGER_TAG, INTERNAL_PLACE_FLAG, KEY_PARTS_SHIFT, LINKS_GLOBALS_USE,
     LOOSE_PART_FACT, MAKES_REFERENCES_USE, MEMORY_LIMIT_FIELD, MESSAGE_FIELD,
     NAMES_RUNTIME_ADDRESS, NULL_TAG, NUMBER_CALL_FIELD, NUMBERS_RUNTIME_ADDRESS, OUTPUT_LINK_FIELD,
     PENDING_FIELD, PLACE_PATH_OFFSET, POWER_PATH_FIELD, REACHES_GLOBALS_USE, RETURN_CELL_FIELD,
@@ -62,12 +63,13 @@ use crate::request_protocol::find_script_name;
 use crate::scope_names::ScopeNames;
 use crate::script_bytecode::{
     AskedPlace, BytecodeProgram, CallFailure, ChangedCopy, ClosureStep, CodeInstruction,
-    FRAME_MEMORY_SIZE, FrameLayout, GLOBAL_FRAME, InlineSite, InstructionPlace, JOINED_PART_COUNT,
-    MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand, PlaceItem, SHORT_ARGUMENT_COUNT, STRICT_CALL_BIT,
-    SetVariableMap, SharingSource, StoredOperand, ValueOperand, WholeCast, compile_bytecode,
-    find_added_slot, find_array_refill, find_changed_copy, find_character_jump, find_jump_target,
-    find_once_read_texts, find_remade_array, find_set_variables, find_whole_cast,
-    find_written_slot, list_operands, list_shown_slots, replace_operand, view_constant,
+    FRAME_MEMORY_SIZE, FrameLayout, GLOBAL_FRAME, INNER_PLACE_SHIFT, InlineSite, InstructionPlace,
+    JOINED_PART_COUNT, MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand, PlaceItem,
+    SHORT_ARGUMENT_COUNT, SPREAD_CHANGE_BIT, STRICT_CALL_BIT, SetVariableMap, SharingSource,
+    StoredOperand, ValueOperand, WholeCast, compile_bytecode, find_added_slot, find_array_refill,
+    find_changed_copy, find_character_jump, find_jump_target, find_once_read_texts,
+    find_remade_array, find_set_variables, find_whole_cast, find_written_slot, list_operands,
+    list_shown_slots, replace_operand, view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{NameMap, ScriptConstant, ScriptProgram, describe_shared_argument};
@@ -79,7 +81,8 @@ use crate::value_rules::CLOSURE_NUMBER_BASE;
 use crate::value_rules::float_power::PATH_FUSED;
 use crate::value_rules::{
     ABSOLUTE_FUNCTION, ARRAY_CALL_FUNCTION, ArithmeticOperator, BREAK_LINES_FUNCTION,
-    COLLATE_FUNCTION, COLUMN_FUNCTION, COMMON_LOG_FUNCTION, COMPARE_ANY_CASE_FUNCTION,
+    CHANGE_CASE_FUNCTION, CHUNK_ARRAY_FUNCTION, COLLATE_FUNCTION, COLUMN_FUNCTION,
+    COMBINE_FUNCTION, COMMON_LOG_FUNCTION, COMPARE_ANY_CASE_FUNCTION,
     COMPARE_NATURALLY_ANY_CASE_FUNCTION, COMPARE_NATURALLY_FUNCTION, COMPARE_PART_FUNCTION,
     COMPARE_STARTS_ANY_CASE_FUNCTION, COMPARE_STARTS_FUNCTION, COMPARE_TEXTS_FUNCTION,
     COMPARE_VERSIONS_FUNCTION, CONSTANT_FUNCTION, CONVERT_BASE_FUNCTION, COUNT_ALIKE_FUNCTION,
@@ -89,41 +92,44 @@ use crate::value_rules::{
     CREATE_BYTE_FUNCTION, CUT_ANY_CASE_FUNCTION, CUT_AT_ANY_FUNCTION, CUT_FOUND_ALIAS_FUNCTION,
     CUT_FOUND_FUNCTION, CUT_LAST_FUNCTION, CUT_TEXT_FUNCTION, CastKind, ComparisonOperator,
     DECREMENT_TEXT_FUNCTION, DEFINED_FUNCTION, DIVIDE_FLOAT_FUNCTION, DIVIDE_WHOLE_FUNCTION,
-    ENDS_TEXT_FUNCTION, ERROR_REPORTING_FUNCTION, EXPONENTIAL_FUNCTION, FIND_ANY_CASE_FUNCTION,
-    FIND_LAST_ANY_CASE_FUNCTION, FIND_LAST_FUNCTION, FIND_TEXT_FUNCTION, FIRST_ARRAY_FUNCTION,
-    FIRST_KEY_FUNCTION, FIRST_VALUE_FUNCTION, FindKind, FunctionFailure, GET_HANDLER_FUNCTION,
-    GIVEN_VALUE, GREATEST_FUNCTION, GREATEST_PAIR_FUNCTION, HOLDS_TEXT_FUNCTION,
-    HYPOTENUSE_FUNCTION, INCLUDED_FILES_FUNCTION, INCREMENT_TEXT_FUNCTION, INI_GET_FUNCTION,
-    INI_RESTORE_FUNCTION, INI_SET_FUNCTION, INTEGER_VALUE_FUNCTION, IS_FINITE_FUNCTION,
-    IS_INFINITE_FUNCTION, IS_LIST_FUNCTION, IS_NAN_FUNCTION, JOIN_ITEMS_ALIAS_FUNCTION,
-    JOIN_ITEMS_FUNCTION, JOINED_KEY_LOOK, KEEP_ARRAY_LOOK, KEY_EXISTS_FUNCTION, LAST_KEY_FUNCTION,
-    LAST_VALUE_FUNCTION, LEAST_FUNCTION, LEAST_PAIR_FUNCTION, LIST_ARGUMENTS_FUNCTION,
-    LIST_KEYS_FUNCTION, LIST_PIECES_FUNCTION, LIST_VALUES_FUNCTION, LOWER_FIRST_FUNCTION,
-    LOWER_TEXT_FUNCTION, MEASURE_ALIKE_FUNCTION, MEASURE_DISTANCE_FUNCTION, MERSENNE_RAND_FUNCTION,
-    MERSENNE_SEED_FUNCTION, NAME_TABLE_ENTRY_SIZE, NAME_TABLE_HEADER_SIZE, NAMED_KEY_FUNCTION,
-    NAMED_SEARCH_FUNCTION, NATURAL_LOG_FUNCTION, NameFailure, NameFilter, NumberValue,
-    OffsetReadKind, PAD_TEXT_FUNCTION, PARSE_QUANTITY_FUNCTION, PHONE_CODE_FUNCTION,
-    PICK_KEYS_FUNCTION, PLAN_COLUMN_LOOK, PLAN_COUNTS_LOOK, PLAN_FLOATS_LOOK, PLAN_KEYS_LOOK,
-    PLAN_MATCHES_LOOK, PLAN_RANGE_LOOK, PLAN_ROWS_LOOK, PLAN_VALUES_LOOK, PRODUCT_FUNCTION,
-    PointerUse, RAISE_FLOAT_FUNCTION, RAISE_FUNCTION, RAND_FUNCTION, RANGE_FUNCTION,
-    READ_ARGUMENT_FUNCTION, READ_BINARY_FUNCTION, READ_BYTE_FUNCTION, READ_COLUMN_LOOK,
-    READ_COUNTS_LOOK, READ_FIELDS_FUNCTION, READ_FLOATS_LOOK, READ_HEX_FUNCTION, READ_KEYS_LOOK,
-    READ_OCTAL_FUNCTION, READ_RANGE_LOOK, READ_ROWS_LOOK, READ_TOKEN_FUNCTION, READ_VALUES_LOOK,
-    REGISTER_SHUTDOWN_FUNCTION, REMAINDER_FUNCTION, REORDER_HEBREW_FUNCTION, REPEAT_TEXT_FUNCTION,
-    REPLACE_ANY_CASE_FUNCTION, REPLACE_PART_FUNCTION, REPLACE_TEXTS_FUNCTION,
-    REQUIRED_FILES_FUNCTION, RESTORE_HANDLER_FUNCTION, REVERSE_TEXT_FUNCTION,
+    ENDS_TEXT_FUNCTION, ERROR_REPORTING_FUNCTION, EXPONENTIAL_FUNCTION, FILL_KEYS_FUNCTION,
+    FILL_LIST_FUNCTION, FIND_ANY_CASE_FUNCTION, FIND_LAST_ANY_CASE_FUNCTION, FIND_LAST_FUNCTION,
+    FIND_TEXT_FUNCTION, FIRST_ARRAY_FUNCTION, FIRST_KEY_FUNCTION, FIRST_VALUE_FUNCTION,
+    FLIP_ARRAY_FUNCTION, FindKind, FunctionFailure, GET_HANDLER_FUNCTION, GIVEN_VALUE,
+    GREATEST_FUNCTION, GREATEST_PAIR_FUNCTION, HOLDS_TEXT_FUNCTION, HYPOTENUSE_FUNCTION,
+    INCLUDED_FILES_FUNCTION, INCREMENT_TEXT_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION,
+    INI_SET_FUNCTION, INTEGER_VALUE_FUNCTION, IS_FINITE_FUNCTION, IS_INFINITE_FUNCTION,
+    IS_LIST_FUNCTION, IS_NAN_FUNCTION, JOIN_ITEMS_ALIAS_FUNCTION, JOIN_ITEMS_FUNCTION,
+    JOINED_KEY_LOOK, KEEP_ARRAY_LOOK, KEY_EXISTS_FUNCTION, LAST_KEY_FUNCTION, LAST_VALUE_FUNCTION,
+    LEAST_FUNCTION, LEAST_PAIR_FUNCTION, LIST_ARGUMENTS_FUNCTION, LIST_KEYS_FUNCTION,
+    LIST_PIECES_FUNCTION, LIST_VALUES_FUNCTION, LOWER_FIRST_FUNCTION, LOWER_TEXT_FUNCTION,
+    MEASURE_ALIKE_FUNCTION, MEASURE_DISTANCE_FUNCTION, MERGE_DEEP_FUNCTION, MERGE_FUNCTION,
+    MERSENNE_RAND_FUNCTION, MERSENNE_SEED_FUNCTION, NAME_TABLE_ENTRY_SIZE, NAME_TABLE_HEADER_SIZE,
+    NAMED_KEY_FUNCTION, NAMED_SEARCH_FUNCTION, NATURAL_LOG_FUNCTION, NameFailure, NameFilter,
+    NumberValue, OffsetReadKind, PAD_ARRAY_FUNCTION, PAD_TEXT_FUNCTION, PARSE_QUANTITY_FUNCTION,
+    PHONE_CODE_FUNCTION, PICK_KEYS_FUNCTION, PLAN_COLUMN_LOOK, PLAN_COUNTS_LOOK, PLAN_FLOATS_LOOK,
+    PLAN_KEYS_LOOK, PLAN_MATCHES_LOOK, PLAN_RANGE_LOOK, PLAN_ROWS_LOOK, PLAN_VALUES_LOOK,
+    PRODUCT_FUNCTION, PointerUse, RAISE_FLOAT_FUNCTION, RAISE_FUNCTION, RAND_FUNCTION,
+    RANGE_FUNCTION, READ_ARGUMENT_FUNCTION, READ_BINARY_FUNCTION, READ_BYTE_FUNCTION,
+    READ_COLUMN_LOOK, READ_COUNTS_LOOK, READ_FIELDS_FUNCTION, READ_FLOATS_LOOK, READ_HEX_FUNCTION,
+    READ_KEYS_LOOK, READ_OCTAL_FUNCTION, READ_RANGE_LOOK, READ_ROWS_LOOK, READ_TOKEN_FUNCTION,
+    READ_VALUES_LOOK, REGISTER_SHUTDOWN_FUNCTION, REMAINDER_FUNCTION, REORDER_HEBREW_FUNCTION,
+    REPEAT_TEXT_FUNCTION, REPLACE_ANY_CASE_FUNCTION, REPLACE_DEEP_FUNCTION, REPLACE_ITEMS_FUNCTION,
+    REPLACE_PART_FUNCTION, REPLACE_TEXTS_FUNCTION, REQUIRED_FILES_FUNCTION,
+    RESTORE_HANDLER_FUNCTION, REVERSE_ARRAY_FUNCTION, REVERSE_TEXT_FUNCTION,
     ROTATE_LETTERS_FUNCTION, ROUND_DOWN_FUNCTION, ROUND_FUNCTION, ROUND_UP_FUNCTION,
     SEARCH_FUNCTION, SEED_FUNCTION, SET_HANDLER_FUNCTION, SHUFFLE_TEXT_FUNCTION,
-    SOUND_CODE_FUNCTION, SPECIAL_NAME_FLAG, SPLIT_CHUNKS_FUNCTION, SPLIT_TEXT_FUNCTION,
-    SPREAD_ARRAY_CALL, SPREAD_CALL, SQUARE_ROOT_FUNCTION, STARTS_TEXT_FUNCTION,
-    STRIP_TAGS_FUNCTION, SUM_COUNTS_LOOK, SUM_FUNCTION, ScopeUse, StepDirection,
-    TEXT_LENGTH_FUNCTION, TIME_LIMIT_FUNCTION, TRANSLATE_TEXT_FUNCTION, TRIGGER_ERROR_FUNCTION,
-    TRIM_BOTH_FUNCTION, TRIM_END_ALIAS_FUNCTION, TRIM_END_FUNCTION, TRIM_START_FUNCTION,
-    UPPER_FIRST_FUNCTION, UPPER_TEXT_FUNCTION, UPPER_WORDS_FUNCTION, USER_CALL_FUNCTION,
-    USER_ERROR_FUNCTION, ValueBuffer, ValueView, WRAP_WORDS_FUNCTION, WRITE_BINARY_FUNCTION,
-    WRITE_HEX_FUNCTION, WRITE_OCTAL_FUNCTION, find_own_name, find_part_number, format_value,
-    gives_new_array, is_array_function, is_cut_part, is_number_function, is_text_function,
-    is_text_operation, is_unshown_call, read_plain_number, write_missing_argument,
+    SLICE_ARRAY_FUNCTION, SOUND_CODE_FUNCTION, SPECIAL_NAME_FLAG, SPLIT_CHUNKS_FUNCTION,
+    SPLIT_TEXT_FUNCTION, SPREAD_ARRAY_CALL, SPREAD_CALL, SQUARE_ROOT_FUNCTION,
+    STARTS_TEXT_FUNCTION, STRIP_TAGS_FUNCTION, SUM_COUNTS_LOOK, SUM_FUNCTION, ScopeUse,
+    StepDirection, TEXT_LENGTH_FUNCTION, TIME_LIMIT_FUNCTION, TRANSLATE_TEXT_FUNCTION,
+    TRIGGER_ERROR_FUNCTION, TRIM_BOTH_FUNCTION, TRIM_END_ALIAS_FUNCTION, TRIM_END_FUNCTION,
+    TRIM_START_FUNCTION, UNIQUE_VALUES_FUNCTION, UPPER_FIRST_FUNCTION, UPPER_TEXT_FUNCTION,
+    UPPER_WORDS_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView,
+    WRAP_WORDS_FUNCTION, WRITE_BINARY_FUNCTION, WRITE_HEX_FUNCTION, WRITE_OCTAL_FUNCTION,
+    find_own_name, find_part_number, format_value, gives_new_array, is_array_function, is_cut_part,
+    is_number_function, is_text_function, is_text_operation, is_unshown_call, read_plain_number,
+    write_missing_argument,
 };
 use crate::value_types::{CallRule, RefusedValue, StrictRule, TypeSet, write_type_refusal};
 use crate::whole_loops::{
@@ -187,15 +193,15 @@ use native_runtime_symbols::{
     NPHP_CALL_RESTORE_SETTING_ADDRESS, NPHP_CALL_ROUND_ADDRESS, NPHP_CALL_SET_HANDLER_ADDRESS,
     NPHP_CALL_SET_SETTING_ADDRESS, NPHP_CALL_TEXT_ADDRESS, NPHP_CALL_TEXT_LIST_ADDRESS,
     NPHP_CALL_TRIGGER_ERROR_ADDRESS, NPHP_CALL_WRITE_BINARY_ADDRESS, NPHP_CALL_WRITE_HEX_ADDRESS,
-    NPHP_CALL_WRITE_OCTAL_ADDRESS, NPHP_CAST_VALUE_ADDRESS, NPHP_CHANGE_PATH_ADDRESS,
-    NPHP_CHECK_ARRAY_LIST_ADDRESS, NPHP_CHECK_JOINED_NAME_ADDRESS, NPHP_CHECK_NAME_ADDRESS,
-    NPHP_CHECK_OFFSET_ADDRESS, NPHP_CHECK_TYPE_ADDRESS, NPHP_CODE_START_ARRAYS_RUNTIME,
-    NPHP_CODE_START_EVAL_RUNTIME, NPHP_CODE_START_NAMES_RUNTIME, NPHP_CODE_START_NATIVE_RUNTIME,
-    NPHP_CODE_START_NUMBERS_RUNTIME, NPHP_CODE_START_TEXTS_RUNTIME, NPHP_CODE_START_TYPES_RUNTIME,
-    NPHP_COLLATE_PART_ADDRESS, NPHP_COLLECT_ARRAY_COLUMN_ADDRESS, NPHP_COMPACT_SLOT_ADDRESS,
-    NPHP_COMPARE_ANY_CASE_PART_ADDRESS, NPHP_COMPARE_NATURALLY_ANY_CASE_PART_ADDRESS,
-    NPHP_COMPARE_NATURALLY_PART_ADDRESS, NPHP_COMPARE_NUMBER_JOIN_ADDRESS,
-    NPHP_COMPARE_PART_PART_ADDRESS, NPHP_COMPARE_PARTS_ADDRESS,
+    NPHP_CALL_WRITE_OCTAL_ADDRESS, NPHP_CAST_VALUE_ADDRESS, NPHP_CHANGE_KEY_CASE_ADDRESS,
+    NPHP_CHANGE_PATH_ADDRESS, NPHP_CHECK_ARRAY_LIST_ADDRESS, NPHP_CHECK_JOINED_NAME_ADDRESS,
+    NPHP_CHECK_NAME_ADDRESS, NPHP_CHECK_OFFSET_ADDRESS, NPHP_CHECK_TYPE_ADDRESS,
+    NPHP_CODE_START_ARRAYS_RUNTIME, NPHP_CODE_START_EVAL_RUNTIME, NPHP_CODE_START_NAMES_RUNTIME,
+    NPHP_CODE_START_NATIVE_RUNTIME, NPHP_CODE_START_NUMBERS_RUNTIME, NPHP_CODE_START_TEXTS_RUNTIME,
+    NPHP_CODE_START_TYPES_RUNTIME, NPHP_COLLATE_PART_ADDRESS, NPHP_COLLECT_ARRAY_COLUMN_ADDRESS,
+    NPHP_COMBINE_ARRAYS_ADDRESS, NPHP_COMPACT_SLOT_ADDRESS, NPHP_COMPARE_ANY_CASE_PART_ADDRESS,
+    NPHP_COMPARE_NATURALLY_ANY_CASE_PART_ADDRESS, NPHP_COMPARE_NATURALLY_PART_ADDRESS,
+    NPHP_COMPARE_NUMBER_JOIN_ADDRESS, NPHP_COMPARE_PART_PART_ADDRESS, NPHP_COMPARE_PARTS_ADDRESS,
     NPHP_COMPARE_STARTS_ANY_CASE_PART_ADDRESS, NPHP_COMPARE_STARTS_PART_ADDRESS,
     NPHP_COMPARE_TEXTS_PART_ADDRESS, NPHP_COMPARE_VALUES_ADDRESS,
     NPHP_COMPARE_VERSIONS_PART_ADDRESS, NPHP_COMPARE_WITH_ADDRESS, NPHP_COMPUTE_ARITHMETIC_ADDRESS,
@@ -210,31 +216,35 @@ use native_runtime_symbols::{
     NPHP_CUT_FOUND_ALIAS_PART_ADDRESS, NPHP_CUT_FOUND_PART_ADDRESS, NPHP_CUT_LAST_PART_ADDRESS,
     NPHP_CUT_TEXT_PART_ADDRESS, NPHP_DECLARE_FUNCTION_ADDRESS, NPHP_DECREMENT_TEXT_PART_ADDRESS,
     NPHP_EMPTY_LIST_ADDRESS, NPHP_END_PLAIN_WALK_ADDRESS, NPHP_END_SHARED_WALK_ADDRESS,
-    NPHP_ENDS_TEXT_PART_ADDRESS, NPHP_EXTRACT_SLOT_ADDRESS, NPHP_FIND_ANY_CASE_PART_ADDRESS,
-    NPHP_FIND_ARRAY_KEY_ADDRESS, NPHP_FIND_COMMON_LOG_ADDRESS, NPHP_FIND_EXPONENTIAL_ADDRESS,
-    NPHP_FIND_FIRST_KEY_ADDRESS, NPHP_FIND_FIRST_VALUE_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS,
-    NPHP_FIND_HYPOTENUSE_ADDRESS, NPHP_FIND_JOINED_FUNCTION_ADDRESS, NPHP_FIND_JOINED_ITEM_ADDRESS,
+    NPHP_ENDS_TEXT_PART_ADDRESS, NPHP_EXTRACT_SLOT_ADDRESS, NPHP_FILL_ARRAY_KEYS_ADDRESS,
+    NPHP_FILL_NEW_ARRAY_ADDRESS, NPHP_FIND_ANY_CASE_PART_ADDRESS, NPHP_FIND_ARRAY_KEY_ADDRESS,
+    NPHP_FIND_COMMON_LOG_ADDRESS, NPHP_FIND_EXPONENTIAL_ADDRESS, NPHP_FIND_FIRST_KEY_ADDRESS,
+    NPHP_FIND_FIRST_VALUE_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS, NPHP_FIND_HYPOTENUSE_ADDRESS,
+    NPHP_FIND_JOINED_FUNCTION_ADDRESS, NPHP_FIND_JOINED_ITEM_ADDRESS,
     NPHP_FIND_LAST_ANY_CASE_PART_ADDRESS, NPHP_FIND_LAST_KEY_ADDRESS, NPHP_FIND_LAST_PART_ADDRESS,
     NPHP_FIND_LAST_VALUE_ADDRESS, NPHP_FIND_NATURAL_LOG_ADDRESS, NPHP_FIND_NUMBER_ITEM_ADDRESS,
     NPHP_FIND_REMAINDER_ADDRESS, NPHP_FIND_SHARING_ADDRESS, NPHP_FIND_SITE_ROOT_ADDRESS,
-    NPHP_FIND_TEXT_ITEM_ADDRESS, NPHP_FIND_TEXT_PART_ADDRESS, NPHP_FIND_WRITTEN_ITEM_ADDRESS,
-    NPHP_GIVE_FUNCTION_ADDRESS, NPHP_GIVE_NOTICE_ADDRESS, NPHP_HAS_ARRAY_KEY_ADDRESS,
-    NPHP_HAS_JOINED_KEY_ADDRESS, NPHP_HAS_NAMED_KEY_ADDRESS, NPHP_HAS_NUMBER_KEY_ADDRESS,
-    NPHP_HAS_TEXT_KEY_ADDRESS, NPHP_HOLDS_TEXT_PART_ADDRESS, NPHP_INCREMENT_TEXT_PART_ADDRESS,
-    NPHP_IS_EQUAL_ADDRESS, NPHP_IS_IDENTICAL_ADDRESS, NPHP_JOIN_ITEMS_ALIAS_PART_ADDRESS,
-    NPHP_JOIN_ITEMS_PART_ADDRESS, NPHP_JOIN_NUMBER_ADDRESS, NPHP_JOIN_PARTS_ADDRESS,
-    NPHP_JOIN_VALUES_ADDRESS, NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_KEEP_MADE_ARRAY_ADDRESS,
-    NPHP_LINK_BY_NAME_ADDRESS, NPHP_LINK_PLAIN_NAME_ADDRESS, NPHP_LIST_ARGUMENTS_ADDRESS,
-    NPHP_LIST_ARRAY_KEYS_ADDRESS, NPHP_LIST_ARRAY_VALUES_ADDRESS, NPHP_LIST_GLOBALS_ADDRESS,
-    NPHP_LIST_PIECES_PART_ADDRESS, NPHP_LOWER_FIRST_PART_ADDRESS, NPHP_LOWER_TEXT_PART_ADDRESS,
-    NPHP_MAKE_LIST_ROOM_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS, NPHP_MARK_USER_CALL_ADDRESS,
-    NPHP_MEASURE_ALIKE_PART_ADDRESS, NPHP_MEASURE_DISTANCE_PART_ADDRESS,
-    NPHP_MULTIPLY_ARRAY_VALUES_ADDRESS, NPHP_OPEN_ITEM_ADDRESS, NPHP_PAD_TEXT_PART_ADDRESS,
-    NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_PHONE_CODE_PART_ADDRESS, NPHP_PICK_ARRAY_KEYS_ADDRESS,
-    NPHP_PICK_EVAL_SEEDED_ADDRESS, NPHP_PICK_SEEDED_ADDRESS, NPHP_PLACE_ARGUMENTS_ADDRESS,
-    NPHP_PLAN_FLOAT_RANGE_ADDRESS, NPHP_PLAN_INDEXED_ROWS_ADDRESS, NPHP_PLAN_LISTED_KEYS_ADDRESS,
-    NPHP_PLAN_LISTED_VALUES_ADDRESS, NPHP_PLAN_NUMBER_RANGE_ADDRESS, NPHP_PLAN_ROW_COLUMN_ADDRESS,
-    NPHP_PLAN_VALUE_COUNTS_ADDRESS, NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS,
+    NPHP_FIND_TEXT_ITEM_ADDRESS, NPHP_FIND_TEXT_PART_ADDRESS, NPHP_FIND_UNIQUE_VALUES_ADDRESS,
+    NPHP_FIND_WRITTEN_ITEM_ADDRESS, NPHP_FLIP_ARRAY_ADDRESS, NPHP_GIVE_FUNCTION_ADDRESS,
+    NPHP_GIVE_NOTICE_ADDRESS, NPHP_HAS_ARRAY_KEY_ADDRESS, NPHP_HAS_JOINED_KEY_ADDRESS,
+    NPHP_HAS_NAMED_KEY_ADDRESS, NPHP_HAS_NUMBER_KEY_ADDRESS, NPHP_HAS_TEXT_KEY_ADDRESS,
+    NPHP_HOLDS_TEXT_PART_ADDRESS, NPHP_INCREMENT_TEXT_PART_ADDRESS, NPHP_IS_EQUAL_ADDRESS,
+    NPHP_IS_IDENTICAL_ADDRESS, NPHP_JOIN_ITEMS_ALIAS_PART_ADDRESS, NPHP_JOIN_ITEMS_PART_ADDRESS,
+    NPHP_JOIN_NUMBER_ADDRESS, NPHP_JOIN_OWN_LIST_ADDRESS, NPHP_JOIN_PARTS_ADDRESS,
+    NPHP_JOIN_VALUES_ADDRESS, NPHP_JOIN_WRITTEN_ITEMS_ADDRESS, NPHP_KEEP_ARGUMENT_ADDRESS,
+    NPHP_KEEP_MADE_ARRAY_ADDRESS, NPHP_LINK_BY_NAME_ADDRESS, NPHP_LINK_PLAIN_NAME_ADDRESS,
+    NPHP_LIST_ARGUMENTS_ADDRESS, NPHP_LIST_ARRAY_KEYS_ADDRESS, NPHP_LIST_ARRAY_VALUES_ADDRESS,
+    NPHP_LIST_GLOBALS_ADDRESS, NPHP_LIST_PIECES_PART_ADDRESS, NPHP_LOWER_FIRST_PART_ADDRESS,
+    NPHP_LOWER_TEXT_PART_ADDRESS, NPHP_MAKE_LIST_ROOM_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS,
+    NPHP_MARK_USER_CALL_ADDRESS, NPHP_MEASURE_ALIKE_PART_ADDRESS,
+    NPHP_MEASURE_DISTANCE_PART_ADDRESS, NPHP_MERGE_ARRAYS_ADDRESS, NPHP_MERGE_DEEP_ARRAYS_ADDRESS,
+    NPHP_MULTIPLY_ARRAY_VALUES_ADDRESS, NPHP_OPEN_ITEM_ADDRESS, NPHP_PAD_ARRAY_ADDRESS,
+    NPHP_PAD_TEXT_PART_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_PHONE_CODE_PART_ADDRESS,
+    NPHP_PICK_ARRAY_KEYS_ADDRESS, NPHP_PICK_EVAL_SEEDED_ADDRESS, NPHP_PICK_SEEDED_ADDRESS,
+    NPHP_PLACE_ARGUMENTS_ADDRESS, NPHP_PLAN_FLOAT_RANGE_ADDRESS, NPHP_PLAN_INDEXED_ROWS_ADDRESS,
+    NPHP_PLAN_LISTED_KEYS_ADDRESS, NPHP_PLAN_LISTED_VALUES_ADDRESS, NPHP_PLAN_NUMBER_RANGE_ADDRESS,
+    NPHP_PLAN_ROW_COLUMN_ADDRESS, NPHP_PLAN_VALUE_COUNTS_ADDRESS, NPHP_POP_ARRAY_VALUE_ADDRESS,
+    NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS, NPHP_PUSH_ARRAY_VALUES_ADDRESS,
     NPHP_RAISE_FLOAT_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS,
     NPHP_READ_BY_JOINED_NAME_ADDRESS, NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_BYTE_PART_ADDRESS,
     NPHP_READ_CALLEE_ADDRESS, NPHP_READ_CONSTANT_ADDRESS, NPHP_READ_CONSTANT_NAMED_ADDRESS,
@@ -246,34 +256,39 @@ use native_runtime_symbols::{
     NPHP_REFUSE_FEW_ADDRESS, NPHP_REFUSE_REFERENCE_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS,
     NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_PLACES_ADDRESS, NPHP_RELEASE_STORE_ADDRESS,
     NPHP_REMOVE_OWN_ITEM_ADDRESS, NPHP_REORDER_HEBREW_PART_ADDRESS, NPHP_REPEAT_TEXT_PART_ADDRESS,
-    NPHP_REPLACE_ANY_CASE_PART_ADDRESS, NPHP_REPLACE_PART_PART_ADDRESS, NPHP_REPLACE_TEXT_ADDRESS,
+    NPHP_REPLACE_ANY_CASE_PART_ADDRESS, NPHP_REPLACE_ARRAY_ITEMS_ADDRESS,
+    NPHP_REPLACE_DEEP_ITEMS_ADDRESS, NPHP_REPLACE_PART_PART_ADDRESS, NPHP_REPLACE_TEXT_ADDRESS,
     NPHP_REPLACE_TEXTS_PART_ADDRESS, NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS,
-    NPHP_REVERSE_TEXT_PART_ADDRESS, NPHP_ROTATE_LETTERS_PART_ADDRESS, NPHP_ROUND_DOWN_ADDRESS,
-    NPHP_ROUND_FLOAT_ADDRESS, NPHP_ROUND_UP_ADDRESS, NPHP_RUN_EVAL_ADDRESS,
-    NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SEARCH_ARRAY_ADDRESS, NPHP_SET_PLACE_ADDRESS,
-    NPHP_SHARE_SPREAD_ADDRESS, NPHP_SHARE_VALUE_ADDRESS, NPHP_SHUFFLE_TEXT_PART_ADDRESS,
-    NPHP_SOUND_CODE_PART_ADDRESS, NPHP_SPLIT_CHUNKS_PART_ADDRESS, NPHP_SPLIT_TEXT_PART_ADDRESS,
-    NPHP_SPREAD_ARRAY_ADDRESS, NPHP_START_ARRAY_ADDRESS, NPHP_START_PLAIN_WALK_ADDRESS,
-    NPHP_START_SHARED_WALK_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS, NPHP_START_WALK_ADDRESS,
-    NPHP_STARTS_TEXT_PART_ADDRESS, NPHP_STEP_VALUE_ADDRESS, NPHP_STRIP_TAGS_PART_ADDRESS,
-    NPHP_TAKE_CAPTURED_ADDRESS, NPHP_TEST_VALUE_ADDRESS, NPHP_TEXT_LENGTH_PART_ADDRESS,
+    NPHP_REVERSE_ARRAY_ADDRESS, NPHP_REVERSE_TEXT_PART_ADDRESS, NPHP_ROTATE_LETTERS_PART_ADDRESS,
+    NPHP_ROUND_DOWN_ADDRESS, NPHP_ROUND_FLOAT_ADDRESS, NPHP_ROUND_UP_ADDRESS,
+    NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SEARCH_ARRAY_ADDRESS,
+    NPHP_SET_PLACE_ADDRESS, NPHP_SHARE_SPREAD_ADDRESS, NPHP_SHARE_VALUE_ADDRESS,
+    NPHP_SHIFT_ARRAY_VALUE_ADDRESS, NPHP_SHUFFLE_TEXT_PART_ADDRESS, NPHP_SLICE_ARRAY_ADDRESS,
+    NPHP_SOUND_CODE_PART_ADDRESS, NPHP_SPLICE_ARRAY_ADDRESS, NPHP_SPLIT_ARRAY_ADDRESS,
+    NPHP_SPLIT_CHUNKS_PART_ADDRESS, NPHP_SPLIT_TEXT_PART_ADDRESS, NPHP_SPREAD_ARRAY_ADDRESS,
+    NPHP_START_ARRAY_ADDRESS, NPHP_START_PLAIN_WALK_ADDRESS, NPHP_START_SHARED_WALK_ADDRESS,
+    NPHP_START_TIME_LIMIT_ADDRESS, NPHP_START_WALK_ADDRESS, NPHP_STARTS_TEXT_PART_ADDRESS,
+    NPHP_STEP_VALUE_ADDRESS, NPHP_STRIP_TAGS_PART_ADDRESS, NPHP_TAKE_CAPTURED_ADDRESS,
+    NPHP_TAKE_INNER_ARRAY_ADDRESS, NPHP_TEST_VALUE_ADDRESS, NPHP_TEXT_LENGTH_PART_ADDRESS,
     NPHP_TRANSLATE_TEXT_PART_ADDRESS, NPHP_TRIM_BOTH_PART_ADDRESS,
     NPHP_TRIM_END_ALIAS_PART_ADDRESS, NPHP_TRIM_END_PART_ADDRESS, NPHP_TRIM_START_PART_ADDRESS,
-    NPHP_UNSET_BY_NAME_ADDRESS, NPHP_UPPER_FIRST_PART_ADDRESS, NPHP_UPPER_TEXT_PART_ADDRESS,
-    NPHP_UPPER_WORDS_PART_ADDRESS, NPHP_USE_CUT_ANY_CASE_ADDRESS, NPHP_USE_CUT_AT_ANY_ADDRESS,
-    NPHP_USE_CUT_FOUND_ADDRESS, NPHP_USE_CUT_LAST_ADDRESS, NPHP_USE_CUT_TEXT_ADDRESS,
-    NPHP_USE_LOWER_TEXT_ADDRESS, NPHP_USE_PAD_TEXT_ADDRESS, NPHP_USE_POINTER_ADDRESS,
-    NPHP_USE_REPLACE_TEXTS_ADDRESS, NPHP_USE_SCOPE_ADDRESS, NPHP_USE_TRIM_BOTH_ADDRESS,
-    NPHP_USE_TRIM_END_ADDRESS, NPHP_USE_TRIM_END_ALIAS_ADDRESS, NPHP_USE_TRIM_START_ADDRESS,
-    NPHP_USE_UPPER_TEXT_ADDRESS, NPHP_VALUES_END_ARRAYS_RUNTIME, NPHP_VALUES_END_EVAL_RUNTIME,
-    NPHP_VALUES_END_NAMES_RUNTIME, NPHP_VALUES_END_NATIVE_RUNTIME, NPHP_VALUES_END_NUMBERS_RUNTIME,
-    NPHP_VALUES_END_TEXTS_RUNTIME, NPHP_VALUES_END_TYPES_RUNTIME, NPHP_VIEW_TEXT_ADDRESS,
-    NPHP_WALK_SHARED_ADDRESS, NPHP_WALK_TURNS_ADDRESS, NPHP_WRAP_VALUE_ADDRESS,
-    NPHP_WRAP_WORDS_PART_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS,
-    NPHP_WRITE_CHANGED_COPY_ADDRESS, NPHP_WRITE_CHANGED_NUMBER_ADDRESS,
-    NPHP_WRITE_FEW_ARGUMENTS_ADDRESS, NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_KEY_ADDRESS,
-    NPHP_WRITE_OFFSET_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_SHARED_ADDRESS,
-    NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
+    NPHP_UNSET_BY_NAME_ADDRESS, NPHP_UNSHIFT_ARRAY_VALUES_ADDRESS, NPHP_UPPER_FIRST_PART_ADDRESS,
+    NPHP_UPPER_TEXT_PART_ADDRESS, NPHP_UPPER_WORDS_PART_ADDRESS, NPHP_USE_CUT_ANY_CASE_ADDRESS,
+    NPHP_USE_CUT_AT_ANY_ADDRESS, NPHP_USE_CUT_FOUND_ADDRESS, NPHP_USE_CUT_LAST_ADDRESS,
+    NPHP_USE_CUT_TEXT_ADDRESS, NPHP_USE_LOWER_TEXT_ADDRESS, NPHP_USE_PAD_TEXT_ADDRESS,
+    NPHP_USE_POINTER_ADDRESS, NPHP_USE_REPLACE_TEXTS_ADDRESS, NPHP_USE_SCOPE_ADDRESS,
+    NPHP_USE_TRIM_BOTH_ADDRESS, NPHP_USE_TRIM_END_ADDRESS, NPHP_USE_TRIM_END_ALIAS_ADDRESS,
+    NPHP_USE_TRIM_START_ADDRESS, NPHP_USE_UPPER_TEXT_ADDRESS, NPHP_VALUES_END_ARRAYS_RUNTIME,
+    NPHP_VALUES_END_EVAL_RUNTIME, NPHP_VALUES_END_NAMES_RUNTIME, NPHP_VALUES_END_NATIVE_RUNTIME,
+    NPHP_VALUES_END_NUMBERS_RUNTIME, NPHP_VALUES_END_TEXTS_RUNTIME, NPHP_VALUES_END_TYPES_RUNTIME,
+    NPHP_VIEW_TEXT_ADDRESS, NPHP_WALK_SHARED_ADDRESS, NPHP_WALK_TURNS_ADDRESS,
+    NPHP_WRAP_VALUE_ADDRESS, NPHP_WRAP_WORDS_PART_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS,
+    NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_CHANGED_COPY_ADDRESS,
+    NPHP_WRITE_CHANGED_NUMBER_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
+    NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_KEY_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS,
+    NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_SHARED_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS,
+    NPHP_WRITE_UNMATCHED_ADDRESS, NPHP_WRITE_WHOLE_BINARY_ADDRESS, NPHP_WRITE_WHOLE_HEX_ADDRESS,
+    NPHP_WRITE_WHOLE_OCTAL_ADDRESS,
 };
 
 /// The bits of an infinite float shifted left by one, which loses its
@@ -812,6 +827,17 @@ fn find_number_use(bytecode_program: &BytecodeProgram) -> NumberUse {
                 CodeInstruction::EvalCode { .. } | CodeInstruction::IncludePath { .. } => {
                     number_use.runs_code = true;
                     true
+                }
+                // In the piece every program has.
+                CodeInstruction::ChangeArray { function_place, .. }
+                    if FIRST_ARRAY_FUNCTION - i64::from(function_place)
+                        == crate::value_rules::TAKE_INNER_FUNCTION =>
+                {
+                    false
+                }
+                CodeInstruction::ChangeArray { .. } => {
+                    number_use.calls_array_functions = true;
+                    false
                 }
                 CodeInstruction::CallArray { function_place, .. } => {
                     if is_text_function(FIRST_ARRAY_FUNCTION - i64::from(function_place)) {
@@ -1633,6 +1659,7 @@ pub fn compile_native_program(
         slot_types: SlotTypes::default(),
         fixed_tag_items: Vec::new(),
         unstored_float: None,
+        handed_facts: Vec::new(),
         allows_handing: false,
         block_index: 0,
         instruction_index: None,
@@ -2166,6 +2193,10 @@ struct NativeCompiler<'program> {
     /// The slot whose float the instruction just written left in xmm0
     /// alone, for the next one: nothing else reads it.
     unstored_float: Option<u32>,
+    /// While a call is written: the variables it reads in place of its
+    /// arguments ([`NativeCompiler::find_handed_source`]), with what is
+    /// known of their values, which is kept for what reads them by name.
+    handed_facts: Vec<(u32, SlotFact)>,
     /// Whether an instruction may leave its float only in xmm0
     /// ([`Self::is_float_handed`]): in the block's own instructions, once
     /// each, not in a loop's second copy.
@@ -2312,8 +2343,8 @@ struct NativeCompiler<'program> {
     name_site_field: u32,
     name_site_count: u32,
     /// Where the places found last are ([`native_arrays`]), how many there
-    /// is room for, and how many keys have one: those past the room (in the
-    /// second copy of a loop) share the last.
+    /// is room for, and how many keys have one: those past the room share the
+    /// last.
     place_hint_field: u32,
     place_hint_count: u32,
     used_hint_count: u32,
@@ -3357,7 +3388,11 @@ impl NativeCompiler<'_> {
                 continue;
             }
             let passed_labels = core::mem::take(&mut self.passed_labels);
+            let is_handed = self
+                .find_handed_source(bytecode_program, instruction_index)
+                .is_some();
             if let Some(held_value) = self.held_value.take()
+                && !is_handed
                 && self.has_held_form(code_instruction, held_value, instruction_index)
             {
                 self.inline_site = instruction_place.inline_site;
@@ -3432,7 +3467,7 @@ impl NativeCompiler<'_> {
             self.current_line = instruction_place.instruction_line;
             self.next_label = instruction_labels[instruction_index + 1];
             self.instruction_index = Some(instruction_index);
-            if self.is_unread_callee(instruction_items, instruction_index) {
+            if is_handed || self.is_unread_callee(instruction_items, instruction_index) {
                 // Nothing is written, so xmm0 is as it was.
                 self.held_float = self
                     .find_held_float()
@@ -3562,6 +3597,20 @@ impl NativeCompiler<'_> {
                     self.emit_joined_key_read(
                         bytecode_program,
                         &key_read,
+                        instruction_labels[instruction_index + 2],
+                    );
+                }
+                if once_read_items[instruction_index]
+                    && self.unjumped_items[instruction_index + 1]
+                    && let Some(key_write) = JoinedKeyWrite::find_write(
+                        bytecode_program,
+                        instruction_items,
+                        instruction_index,
+                    )
+                {
+                    self.emit_joined_key_write(
+                        bytecode_program,
+                        &key_write,
                         instruction_labels[instruction_index + 2],
                     );
                 }
@@ -3804,7 +3853,10 @@ impl NativeCompiler<'_> {
             self.current_line = instruction_place.instruction_line;
             self.next_label = copy_labels[instruction_index + 1];
             self.instruction_index = Some(instruction_index);
-            if self.is_unread_callee(instruction_items, instruction_index) {
+            let is_handed = self
+                .find_handed_source(bytecode_program, instruction_index)
+                .is_some();
+            if is_handed || self.is_unread_callee(instruction_items, instruction_index) {
                 self.held_float = self
                     .find_held_float()
                     .map(|held_slot| (held_slot, instruction_index + 1));
@@ -3956,6 +4008,20 @@ impl NativeCompiler<'_> {
                     self.emit_joined_key_read(
                         bytecode_program,
                         &key_read,
+                        copy_labels[instruction_index + 2],
+                    );
+                }
+                if once_read_items[instruction_index]
+                    && self.unjumped_items[instruction_index + 1]
+                    && let Some(key_write) = JoinedKeyWrite::find_write(
+                        bytecode_program,
+                        instruction_items,
+                        instruction_index,
+                    )
+                {
+                    self.emit_joined_key_write(
+                        bytecode_program,
+                        &key_write,
                         copy_labels[instruction_index + 2],
                     );
                 }
@@ -4540,6 +4606,84 @@ impl NativeCompiler<'_> {
         .then_some(held_slot)
     }
 
+    /// The variable whose number the copy at `copy_index` puts in a slot
+    /// that only a call after it reads, one that has all of its code here
+    /// ([`Self::is_exact_call`]): the call reads the variable itself, and the
+    /// copy writes nothing. `None` for any other instruction.
+    fn find_handed_source(
+        &self,
+        bytecode_program: &BytecodeProgram,
+        copy_index: usize,
+    ) -> Option<u32> {
+        let instruction_items = &bytecode_program.block_items[self.block_index].instruction_items;
+        let Some(&CodeInstruction::CopyValue {
+            target_slot,
+            source_operand: ValueOperand::SlotValue(source_slot),
+        }) = instruction_items.get(copy_index)
+        else {
+            return None;
+        };
+        // Copies are all that runs in between, none of them to the variable.
+        let copy_count = instruction_items[copy_index + 1..]
+            .iter()
+            .take_while(|code_instruction| {
+                matches!(code_instruction, CodeInstruction::CopyValue { target_slot, .. }
+                    if *target_slot != source_slot)
+            })
+            .count();
+        let call_index = copy_index + 1 + copy_count;
+        let Some(&CodeInstruction::CallFound {
+            argument_slot,
+            argument_count,
+            ..
+        }) = instruction_items.get(call_index)
+        else {
+            return None;
+        };
+        let value_fact = self.slot_types.find_slot_fact(call_index, target_slot);
+        ((argument_slot..argument_slot + argument_count).contains(&target_slot)
+            && value_fact.is_number()
+            && self.is_text_free(target_slot)
+            && !matches!(
+                find_own_callee(instruction_items, call_index),
+                Some(IS_NAN_FUNCTION | IS_INFINITE_FUNCTION | IS_FINITE_FUNCTION)
+            )
+            && self.is_exact_call(instruction_items, call_index)
+            && self.slot_types.find_sole_reader(
+                bytecode_program,
+                (instruction_items, &self.unjumped_items),
+                copy_index,
+                target_slot,
+            ) == Some(call_index))
+        .then_some(source_slot)
+    }
+
+    /// The variable the call being written reads in place of its argument in
+    /// `argument_slot` ([`Self::find_handed_source`]), with what is known of
+    /// its value.
+    fn find_handed_argument(
+        &self,
+        bytecode_program: &BytecodeProgram,
+        argument_slot: u32,
+    ) -> Option<(u32, SlotFact)> {
+        let call_index = self.instruction_index?;
+        let instruction_items = &bytecode_program.block_items[self.block_index].instruction_items;
+        let copy_index = (0..call_index)
+            .rev()
+            .map_while(|copy_index| match instruction_items[copy_index] {
+                CodeInstruction::CopyValue { target_slot, .. } => Some((copy_index, target_slot)),
+                _ => None,
+            })
+            .find_map(|(copy_index, target_slot)| {
+                (target_slot == argument_slot).then_some(copy_index)
+            })?;
+        let source_slot = self.find_handed_source(bytecode_program, copy_index)?;
+        Some((
+            source_slot,
+            self.slot_types.find_slot_fact(call_index, argument_slot),
+        ))
+    }
+
     /// Whether an instruction copies the number of a function on numbers
     /// into the slot of the call right after it, which names the function
     /// itself: nothing reads the slot.
@@ -4608,6 +4752,13 @@ impl NativeCompiler<'_> {
             ) => find_fact(0).is_number() && find_fact(1).is_number(),
             (LEAST_PAIR_FUNCTION | GREATEST_PAIR_FUNCTION, 2) => {
                 find_fact(0).is_whole() && find_fact(1).is_whole()
+            }
+            // (More values than this are left to the runtime's loop.)
+            (LEAST_FUNCTION | GREATEST_FUNCTION, 3..=8) => {
+                (0..argument_count).all(|argument_index| find_fact(argument_index).is_whole())
+            }
+            (WRITE_BINARY_FUNCTION | WRITE_OCTAL_FUNCTION | WRITE_HEX_FUNCTION, 1) => {
+                find_fact(0).is_whole()
             }
             (ABSOLUTE_FUNCTION, 1) => find_fact(0).is_within(i64::MIN + 1, i64::MAX),
             (DIVIDE_WHOLE_FUNCTION, 2) => {
@@ -4870,6 +5021,7 @@ impl NativeCompiler<'_> {
                 | CodeInstruction::RandomInto { .. }
                 | CodeInstruction::CallExtension { .. }
                 | CodeInstruction::CallExtensionSlots { .. }
+                | CodeInstruction::ChangeArray { .. }
         ) || matches!(
             code_instruction,
             CodeInstruction::CallArray { function_place, .. }
@@ -4914,6 +5066,19 @@ impl NativeCompiler<'_> {
                 (block_index, instruction_line),
                 (function_index, target_slot, is_strict),
                 (argument_slot, argument_count),
+            ),
+            CodeInstruction::ChangeArray {
+                target_slot,
+                changed_slot,
+                argument_slot,
+                argument_count,
+                function_place,
+                call_bits,
+            } => self.emit_array_change(
+                (block_index, instruction_line),
+                (target_slot, changed_slot),
+                (argument_slot, argument_count),
+                (function_place, call_bits),
             ),
             CodeInstruction::SilenceStart { saved_slot } => {
                 // The field holds the level xor E_ALL; `@` leaves on only
@@ -5759,9 +5924,9 @@ impl NativeCompiler<'_> {
                     self.code_assembler.place_label(done_label);
                 }
             }
-            CodeInstruction::RefuseReference { pointer_use } => {
+            CodeInstruction::RefuseReference { function_number } => {
                 self.code_assembler
-                    .emit_load_constant(RDI_REGISTER, pointer_use as i64);
+                    .emit_load_constant(RDI_REGISTER, i64::from(function_number));
                 self.emit_stopping_routine(
                     NPHP_REFUSE_REFERENCE_ADDRESS,
                     block_index,
@@ -7719,7 +7884,38 @@ impl NativeCompiler<'_> {
             let is_exact = self
                 .instruction_index
                 .is_some_and(|call_index| self.is_exact_call(instruction_items, call_index));
-            if !self.emit_quick_number(own_number, (argument_slot, argument_count), general_label) {
+            // Where each value is: in the variable it is a copy of, for some.
+            let mut value_operands = Vec::new();
+            for value_slot in argument_slot..argument_slot + argument_count {
+                let handed_fact = self.find_handed_argument(bytecode_program, value_slot);
+                value_operands.push(ValueOperand::SlotValue(
+                    handed_fact.map_or(value_slot, |(source_slot, _)| source_slot),
+                ));
+                self.handed_facts.extend(handed_fact);
+            }
+            assert!(
+                is_exact || self.handed_facts.is_empty(),
+                "a copy that wasn't written is read nowhere else"
+            );
+            if is_exact
+                && matches!(
+                    own_number,
+                    WRITE_BINARY_FUNCTION | WRITE_OCTAL_FUNCTION | WRITE_HEX_FUNCTION
+                )
+            {
+                self.emit_whole_digits(block_index, own_number, target_slot, value_operands[0]);
+                self.handed_facts.clear();
+                self.emit_failure_check(block_index, line_number);
+                return self.emit_pair_store(target_slot);
+            }
+            if is_exact && matches!(own_number, LEAST_FUNCTION | GREATEST_FUNCTION) {
+                self.emit_extreme_integer(own_number == LEAST_FUNCTION, &value_operands);
+                self.handed_facts.clear();
+                return self.emit_store_slot(target_slot, RAX_REGISTER);
+            }
+            let has_quick_code = self.emit_quick_number(own_number, &value_operands, general_label);
+            self.handed_facts.clear();
+            if !has_quick_code {
                 self.code_assembler.place_label(general_label);
                 self.emit_number_call(
                     block_index,
@@ -7853,36 +8049,52 @@ impl NativeCompiler<'_> {
     fn emit_quick_number(
         &mut self,
         own_number: i64,
-        (argument_slot, argument_count): (u32, u32),
+        value_operands: &[ValueOperand],
         general_label: CodeLabel,
     ) -> bool {
-        let first_operand = ValueOperand::SlotValue(argument_slot);
-        let second_operand = ValueOperand::SlotValue(argument_slot + 1);
-        if (0..argument_count)
-            .any(|index| self.is_boolean_operand(ValueOperand::SlotValue(argument_slot + index)))
+        if value_operands
+            .iter()
+            .any(|&value_operand| self.is_boolean_operand(value_operand))
         {
             return false;
         }
-        match (own_number, argument_count) {
+        match (own_number, value_operands) {
             (
                 DIVIDE_WHOLE_FUNCTION
                 | LEAST_PAIR_FUNCTION
                 | GREATEST_PAIR_FUNCTION
                 | MERSENNE_RAND_FUNCTION,
-                2,
+                &[first_operand, second_operand],
             ) => {
+                let value_facts =
+                    [first_operand, second_operand].map(|operand| self.find_operand_fact(operand));
+                if matches!(own_number, LEAST_PAIR_FUNCTION | GREATEST_PAIR_FUNCTION)
+                    && value_facts.iter().all(|value_fact| value_fact.is_number())
+                    && !value_facts.iter().all(|value_fact| value_fact.is_whole())
+                {
+                    self.emit_extreme_number(
+                        own_number == LEAST_PAIR_FUNCTION,
+                        [first_operand, second_operand],
+                        general_label,
+                    );
+                    return true;
+                }
                 self.emit_integer_check(first_operand, general_label);
                 self.emit_integer_check(second_operand, general_label);
-                self.emit_quick_integers(own_number, argument_slot, general_label);
+                self.emit_quick_integers(
+                    own_number,
+                    [first_operand, second_operand],
+                    general_label,
+                );
                 return true;
             }
-            (ABSOLUTE_FUNCTION, 1) => {
-                self.emit_quick_absolute(argument_slot, general_label);
+            (ABSOLUTE_FUNCTION, &[ValueOperand::SlotValue(value_slot)]) => {
+                self.emit_quick_absolute(value_slot, general_label);
                 return true;
             }
             _ => {}
         }
-        let entry_address = match (own_number, argument_count) {
+        let entry_address = match (own_number, value_operands.len()) {
             (ROUND_FUNCTION, 1) => NPHP_ROUND_FLOAT_ADDRESS,
             (ROUND_DOWN_FUNCTION, 1) => NPHP_ROUND_DOWN_ADDRESS,
             (ROUND_UP_FUNCTION, 1) => NPHP_ROUND_UP_ADDRESS,
@@ -7900,12 +8112,14 @@ impl NativeCompiler<'_> {
             _ => return false,
         };
         // The last value may still be in xmm0, a float for certain.
-        let last_slot = argument_slot + argument_count - 1;
+        let Some(&ValueOperand::SlotValue(last_slot)) = value_operands.last() else {
+            return false;
+        };
         if matches!(
             own_number,
             IS_NAN_FUNCTION | IS_INFINITE_FUNCTION | IS_FINITE_FUNCTION
         ) {
-            let condition_code = self.emit_kind_compare(own_number, argument_slot, general_label);
+            let condition_code = self.emit_kind_compare(own_number, last_slot, general_label);
             let assembler = &mut self.code_assembler;
             assembler.emit_set_if(condition_code);
             assembler.emit_register_operation(MOV_OPCODE, RDX_REGISTER, RAX_REGISTER);
@@ -7919,17 +8133,16 @@ impl NativeCompiler<'_> {
             .is_float();
         if own_number == RAISE_FUNCTION && !holds_last && !has_float_power {
             // Two whole numbers have rules of their own, and so has 0.
-            let tag_field = find_tag_field(self.slot_base, argument_slot + 1);
+            let tag_field = find_tag_field(self.slot_base, last_slot);
             let assembler = &mut self.code_assembler;
             assembler.emit_compare_byte(tag_field, FLOAT_TAG);
             assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
         }
-        if holds_last && argument_count == 2 {
+        if holds_last && value_operands.len() == 2 {
             self.code_assembler.emit_copy_float();
         }
-        let loaded_count = argument_count - u32::from(holds_last);
-        for (float_register, value_slot) in (0..).zip(argument_slot..argument_slot + loaded_count) {
-            let value_operand = ValueOperand::SlotValue(value_slot);
+        let loaded_count = value_operands.len() - usize::from(holds_last);
+        for (float_register, &value_operand) in (0..).zip(&value_operands[..loaded_count]) {
             self.emit_load_number(float_register, value_operand, general_label);
         }
         let assembler = &mut self.code_assembler;
@@ -7981,16 +8194,122 @@ impl NativeCompiler<'_> {
         true
     }
 
+    /// rax = the least or the greatest of several values, each a whole
+    /// number for certain.
+    fn emit_extreme_integer(&mut self, finds_least: bool, value_operands: &[ValueOperand]) {
+        self.emit_load_integer(RAX_REGISTER, value_operands[0]);
+        for &value_operand in &value_operands[1..] {
+            self.emit_load_integer(RCX_REGISTER, value_operand);
+            self.emit_extreme_pick(finds_least);
+        }
+    }
+
+    /// rax = the least or the greatest of the whole numbers in rax and rcx.
+    fn emit_extreme_pick(&mut self, finds_least: bool) {
+        let assembler = &mut self.code_assembler;
+        assembler.emit_register_operation(CMP_OPCODE, RCX_REGISTER, RAX_REGISTER);
+        // cmovl or cmovg rax, rcx
+        let move_opcode = if finds_least { 0x4C } else { 0x4F };
+        assembler.emit_bytes(&[0x48, 0x0F, move_opcode, 0xC1]);
+    }
+
+    /// rax and rdx = the least or the greatest of two numbers, of which at
+    /// least one may be a float: compared as floats, as PHP does. Which of
+    /// them are floats, and which is less, is picked with no jump, as
+    /// neither can be guessed. Two that are the same as floats, and NAN, go
+    /// to `general_label`.
+    fn emit_extreme_number(
+        &mut self,
+        finds_least: bool,
+        [first_operand, second_operand]: [ValueOperand; 2],
+        general_label: CodeLabel,
+    ) {
+        self.emit_load_tagged(0, (RAX_REGISTER, RDX_REGISTER), first_operand);
+        self.emit_load_tagged(1, (RCX_REGISTER, RSI_REGISTER), second_operand);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_bytes(&[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd xmm0, xmm1
+        assembler.emit_jump_if(EQUAL_CONDITION, general_label);
+        // cmova or cmovb rax, rcx; then rdx, rsi
+        let move_opcode = if finds_least { 0x47 } else { 0x42 };
+        assembler.emit_bytes(&[0x48, 0x0F, move_opcode, 0xC1]);
+        assembler.emit_bytes(&[0x48, 0x0F, move_opcode, 0xD6]);
+    }
+
+    /// The payload and the tag of what is a number for certain in two
+    /// registers, and the float it is in `float_register`, with no jump; rdi
+    /// changes.
+    fn emit_load_tagged(
+        &mut self,
+        float_register: u8,
+        (payload_register, tag_register): (RegisterCode, RegisterCode),
+        value_operand: ValueOperand,
+    ) {
+        let value_fact = self.find_operand_fact(value_operand);
+        let ValueOperand::SlotValue(slot_index) = value_operand else {
+            unreachable!("the values of a call are in its slots");
+        };
+        let (cell_field, tag_field) = (
+            find_cell_field(self.slot_base, slot_index),
+            find_tag_field(self.slot_base, slot_index),
+        );
+        if value_fact.is_whole() {
+            self.emit_load_integer(payload_register, value_operand);
+            let assembler = &mut self.code_assembler;
+            assembler.emit_load_constant(tag_register, i64::from(INTEGER_TAG));
+            assembler.emit_float_from_register(float_register, payload_register);
+            return;
+        }
+        let assembler = &mut self.code_assembler;
+        assembler.emit_load_memory(payload_register, cell_field);
+        if value_fact.is_float() {
+            assembler.emit_load_constant(tag_register, i64::from(FLOAT_TAG));
+            assembler.emit_float_from_bits(float_register, payload_register);
+            return;
+        }
+        assembler.emit_load_byte(tag_register, tag_field);
+        assembler.emit_float_from_register(float_register, payload_register);
+        // movq rdi, xmm; the float itself where it is one.
+        assembler.emit_bytes(&[0x66, 0x48, 0x0F, 0x7E, 0xC7 | (float_register << 3)]);
+        assembler.emit_compare_constant(tag_register, i32::from(FLOAT_TAG));
+        assembler.emit_bytes(&[0x48, 0x0F, 0x44, 0xF8 | payload_register]); // cmove rdi, payload
+        assembler.emit_float_from_bits(float_register, RDI_REGISTER);
+    }
+
+    /// The call of `decbin`, `decoct` or `dechex` on what is a whole number
+    /// for certain, which goes in a register: rax and rdx are the string.
+    fn emit_whole_digits(
+        &mut self,
+        block_index: usize,
+        own_number: i64,
+        target_slot: u32,
+        value_operand: ValueOperand,
+    ) {
+        self.emit_call_rule(block_index);
+        self.emit_load_integer(RDI_REGISTER, value_operand);
+        // The string that this one may be written over.
+        let holds_no_text = self.holds_no_text(target_slot);
+        let assembler = &mut self.code_assembler;
+        if holds_no_text {
+            assembler.emit_load_constant(RSI_REGISTER, 0);
+        } else {
+            assembler
+                .emit_load_effective(RSI_REGISTER, find_cell_field(self.slot_base, target_slot));
+        }
+        assembler.emit_call_address(match own_number {
+            WRITE_BINARY_FUNCTION => NPHP_WRITE_WHOLE_BINARY_ADDRESS,
+            WRITE_OCTAL_FUNCTION => NPHP_WRITE_WHOLE_OCTAL_ADDRESS,
+            _ => NPHP_WRITE_WHOLE_HEX_ADDRESS,
+        });
+    }
+
     /// [`Self::emit_quick_number`] of two whole numbers.
     fn emit_quick_integers(
         &mut self,
         own_number: i64,
-        argument_slot: u32,
+        [first_operand, second_operand]: [ValueOperand; 2],
         general_label: CodeLabel,
     ) {
         let pick_label = self.find_label(self.runtime_labels.pick_number);
-        let [first_operand, second_operand] =
-            [0, 1].map(|index| ValueOperand::SlotValue(argument_slot + index));
         let (first_register, second_register) = match own_number {
             MERSENNE_RAND_FUNCTION => (RDI_REGISTER, RSI_REGISTER),
             _ => (RAX_REGISTER, RCX_REGISTER),
@@ -8016,14 +8335,7 @@ impl NativeCompiler<'_> {
                 self.emit_whole_division(first_fact, second_fact);
             }
             _ => {
-                assembler.emit_register_operation(CMP_OPCODE, RCX_REGISTER, RAX_REGISTER);
-                // cmovl or cmovg rax, rcx
-                let move_opcode = if own_number == LEAST_PAIR_FUNCTION {
-                    0x4C
-                } else {
-                    0x4F
-                };
-                assembler.emit_bytes(&[0x48, 0x0F, move_opcode, 0xC1]);
+                self.emit_extreme_pick(own_number == LEAST_PAIR_FUNCTION);
             }
         }
         self.code_assembler
@@ -8175,6 +8487,12 @@ impl NativeCompiler<'_> {
     /// its error (rdx = [`FAILED_CALL_TAG`]).
     fn emit_result_checks(&mut self, block_index: usize, line_number: u32) {
         self.emit_notice_check(block_index);
+        self.emit_failure_check(block_index, line_number);
+    }
+
+    /// [`Self::emit_result_checks`] of a function that has no warning to
+    /// give for the values it gets.
+    fn emit_failure_check(&mut self, block_index: usize, line_number: u32) {
         let stub_label = self.add_runtime_stub(block_index, line_number);
         let assembler = &mut self.code_assembler;
         assembler.emit_bytes(&[0x83, 0xFA, FAILED_CALL_TAG]); // cmp edx, imm8
@@ -9229,11 +9547,18 @@ impl NativeCompiler<'_> {
         }
         // The new array may take the block of the one in the target, when
         // the function does not look at that one.
-        if gives_new_array(function_number)
-            && !self.holds_no_text(target_slot)
-            && !argument_items.iter().any(|part_operand| {
+        let own_count = argument_items
+            .iter()
+            .filter(|part_operand| {
                 part_operand.find_operand() == Some(ValueOperand::SlotValue(target_slot))
             })
+            .count();
+        // A list may take the other's values in its own block.
+        let joins_own =
+            function_number == MERGE_FUNCTION && argument_items.len() == 2 && own_count == 1;
+        if gives_new_array(function_number)
+            && !self.holds_no_text(target_slot)
+            && (own_count == 0 || joins_own)
         {
             let target_field = find_cell_field(self.slot_base, target_slot);
             self.code_assembler
@@ -9242,8 +9567,17 @@ impl NativeCompiler<'_> {
                 .emit_store_memory(SPARE_CELL_FIELD, RAX_REGISTER);
         }
         let assembler = &mut self.code_assembler;
+        let has_fourth = argument_items.len() == SHORT_ARGUMENT_COUNT;
+        if has_fourth {
+            assembler.emit_bytes(&[0x49, 0x89, 0xC9]); // mov r9, rcx
+        }
         assembler.emit_load_constant(RCX_REGISTER, call_facts as i64);
-        match find_array_entry(function_number) {
+        let entry_address = if joins_own {
+            Some(NPHP_JOIN_OWN_LIST_ADDRESS)
+        } else {
+            find_array_entry(function_number)
+        };
+        match entry_address {
             Some(entry_address) => assembler.emit_call_address(entry_address),
             None => {
                 assembler.emit_bytes(&[0x49, 0xC7, 0xC0]); // mov r8, imm32
@@ -9258,6 +9592,55 @@ impl NativeCompiler<'_> {
             self.code_assembler.place_label(given_label);
         }
         self.emit_given_value(bytecode_program, block_index, target_slot, &moved_slots);
+    }
+
+    /// A call of a function that changes the array of a variable, in the
+    /// piece of the runtime for arrays, which lets go of the values.
+    fn emit_array_change(
+        &mut self,
+        (block_index, line_number): (usize, u32),
+        (target_slot, changed_slot): (u32, u32),
+        (argument_slot, argument_count): (u32, u32),
+        (function_place, call_bits): (u8, u8),
+    ) {
+        let mut call_facts = u64::from(argument_count);
+        for (is_so, call_fact) in [
+            (call_bits & STRICT_CALL_BIT != 0, CHANGE_STRICT_FACT),
+            (call_bits & SPREAD_CHANGE_BIT != 0, CHANGE_SPREAD_FACT),
+            (target_slot != NO_RESULT_SLOT, CHANGE_RESULT_FACT),
+        ] {
+            if is_so {
+                call_facts |= call_fact;
+            }
+        }
+        let changed_field = find_cell_field(self.slot_base, changed_slot);
+        let argument_field = find_cell_field(self.slot_base, argument_slot);
+        let function_number = FIRST_ARRAY_FUNCTION - i64::from(function_place);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_load_effective(RDI_REGISTER, changed_field);
+        assembler.emit_load_effective(RSI_REGISTER, argument_field);
+        if function_number == crate::value_rules::TAKE_INNER_FUNCTION {
+            assembler.emit_load_constant(RDX_REGISTER, i64::from(call_bits >> INNER_PLACE_SHIFT));
+            assembler.emit_call_address(NPHP_TAKE_INNER_ARRAY_ADDRESS);
+            return;
+        }
+        if crate::value_rules::is_written_join(function_number) {
+            call_facts = u64::from(argument_count) | u64::from(call_bits) << KEY_PARTS_SHIFT;
+        }
+        assembler.emit_load_constant(RDX_REGISTER, call_facts as i64);
+        assembler.emit_load_constant(RCX_REGISTER, function_number);
+        assembler.emit_call_address(match function_number {
+            crate::value_rules::PUSH_VALUES_FUNCTION => NPHP_PUSH_ARRAY_VALUES_ADDRESS,
+            crate::value_rules::POP_VALUE_FUNCTION => NPHP_POP_ARRAY_VALUE_ADDRESS,
+            crate::value_rules::SHIFT_VALUE_FUNCTION => NPHP_SHIFT_ARRAY_VALUE_ADDRESS,
+            crate::value_rules::UNSHIFT_VALUES_FUNCTION => NPHP_UNSHIFT_ARRAY_VALUES_ADDRESS,
+            crate::value_rules::SPLICE_ARRAY_FUNCTION => NPHP_SPLICE_ARRAY_ADDRESS,
+            _ => NPHP_JOIN_WRITTEN_ITEMS_ADDRESS,
+        });
+        self.emit_result_checks(block_index, line_number);
+        if target_slot != NO_RESULT_SLOT {
+            self.emit_pair_store(target_slot);
+        }
     }
 
     /// A call of a function that prints or formats, in the piece of the
@@ -12439,6 +12822,11 @@ impl NativeCompiler<'_> {
             self.code_assembler.emit_copy_float();
         }
         let other_register = u8::from(!is_held_right);
+        let (operation_opcode, written_float) = if is_held_right {
+            (operation_opcode, written_float)
+        } else {
+            self.choose_float_operation(operation_opcode, other_operand, written_float)
+        };
         match written_float {
             Some(float_value) => {
                 let assembler = &mut self.code_assembler;
@@ -12511,11 +12899,12 @@ impl NativeCompiler<'_> {
             .instruction_index
             .is_some_and(|division_index| self.slot_types.is_float_division(division_index))
         {
-            self.emit_load_number(0, left_operand, general_label);
-            self.emit_load_number(1, right_operand, general_label);
+            self.emit_float_pair(
+                arithmetic_operator,
+                (left_operand, None),
+                (right_operand, None),
+            );
             self.code_assembler.place_label(general_label);
-            self.code_assembler
-                .emit_float_operation(FLOAT_DIVIDE_OPCODE);
             self.emit_store_float(bytecode_program, target_slot);
             return;
         }
@@ -13586,22 +13975,36 @@ impl NativeCompiler<'_> {
                     assembler.emit_and_constant(RAX_REGISTER, low_mask);
                     self.emit_store_slot(target_slot, RAX_REGISTER);
                 } else {
-                    let uneven_label = assembler.create_label();
-                    assembler.emit_test_constant(RAX_REGISTER, low_mask);
-                    assembler.emit_jump_if(NOT_EQUAL_CONDITION, uneven_label);
+                    // Both quotients, and the one that fits with no jump:
+                    // nothing tells which it will be of a number a script
+                    // halves. (The float as in `choose_float_operation`.)
+                    const _: () = assert!(FLOAT_TAG == INTEGER_TAG + 1);
+                    let float_factor = f64::from(divisor_number).recip();
+                    assembler.emit_float_from_register(0, RAX_REGISTER);
+                    assembler.emit_load_constant(RCX_REGISTER, float_factor.to_bits() as i64);
+                    assembler.emit_float_from_bits(1, RCX_REGISTER);
+                    assembler.emit_float_operation(FLOAT_MULTIPLY_OPCODE);
+                    assembler.emit_float_bits(RCX_REGISTER);
+                    assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RAX_REGISTER);
                     assembler.emit_shift_right_signed(
                         RAX_REGISTER,
                         divisor_number.trailing_zeros() as u8,
                     );
-                    self.emit_store_slot(target_slot, RAX_REGISTER);
-                    self.code_assembler.emit_jump(done_label);
+                    assembler.emit_bytes(&[0x31, 0xD2]); // xor edx, edx
+                    assembler.emit_test_constant(RSI_REGISTER, low_mask);
+                    assembler.emit_bytes(&[0x0F, 0x95, 0xC2]); // setne dl
+                    assembler.emit_bytes(&[0x48, 0x0F, 0x45, 0xC1]); // cmovne rax, rcx
+                    assembler.emit_add_small(RDX_REGISTER, INTEGER_TAG as i8);
+                    self.emit_pair_release(target_slot, (RAX_REGISTER, RDX_REGISTER));
                     let assembler = &mut self.code_assembler;
-                    assembler.place_label(uneven_label);
-                    assembler.emit_float_from_register(0, RAX_REGISTER);
-                    assembler.emit_float_from_register(1, RCX_REGISTER);
-                    assembler.emit_float_operation(FLOAT_DIVIDE_OPCODE);
-                    assembler.emit_float_bits(RAX_REGISTER);
-                    self.emit_store_tagged(target_slot, RAX_REGISTER, FLOAT_TAG);
+                    assembler.emit_store_memory(
+                        find_cell_field(self.slot_base, target_slot),
+                        RAX_REGISTER,
+                    );
+                    assembler.emit_store_memory(
+                        find_tag_field(self.slot_base, target_slot),
+                        RDX_REGISTER,
+                    );
                 }
             }
             ArithmeticOperator::ModuloOperator | ArithmeticOperator::DivideOperator
@@ -13735,6 +14138,8 @@ impl NativeCompiler<'_> {
                 return;
             }
         };
+        let (operation_opcode, right_float) =
+            self.choose_float_operation(operation_opcode, right_operand, right_float);
         for (float_register, value_operand, written_float) in [
             (0, left_operand, left_float),
             (1, right_operand, right_float),
@@ -13767,7 +14172,19 @@ impl NativeCompiler<'_> {
         right_item: (ValueOperand, Option<f64>),
     ) {
         let other_label = self.code_assembler.create_label();
-        for (float_register, (value_operand, written_float)) in [(0, left_item), (1, right_item)] {
+        let (operation_opcode, right_float) = self.choose_float_operation(
+            match arithmetic_operator {
+                ArithmeticOperator::AddOperator => FLOAT_ADD_OPCODE,
+                ArithmeticOperator::SubtractOperator => FLOAT_SUBTRACT_OPCODE,
+                ArithmeticOperator::MultiplyOperator => FLOAT_MULTIPLY_OPCODE,
+                _ => FLOAT_DIVIDE_OPCODE,
+            },
+            right_item.0,
+            right_item.1,
+        );
+        for (float_register, (value_operand, written_float)) in
+            [(0, left_item), (1, (right_item.0, right_float))]
+        {
             if let Some(written_float) = written_float {
                 let assembler = &mut self.code_assembler;
                 assembler.emit_load_constant(RAX_REGISTER, written_float.to_bits() as i64);
@@ -13777,13 +14194,33 @@ impl NativeCompiler<'_> {
             }
         }
         self.code_assembler.place_label(other_label);
-        self.code_assembler
-            .emit_float_operation(match arithmetic_operator {
-                ArithmeticOperator::AddOperator => FLOAT_ADD_OPCODE,
-                ArithmeticOperator::SubtractOperator => FLOAT_SUBTRACT_OPCODE,
-                ArithmeticOperator::MultiplyOperator => FLOAT_MULTIPLY_OPCODE,
-                _ => FLOAT_DIVIDE_OPCODE,
-            });
+        self.code_assembler.emit_float_operation(operation_opcode);
+    }
+
+    /// The operation xmm0 and xmm1 go through, and what to load into xmm1
+    /// when it is known: in place of a division by a power of two written in
+    /// the script, a multiplication by one divided by it, which takes a
+    /// third of the time. That number is exact, so the result is the same.
+    fn choose_float_operation(
+        &self,
+        operation_opcode: u8,
+        right_operand: ValueOperand,
+        right_float: Option<f64>,
+    ) -> (u8, Option<f64>) {
+        const MANTISSA_BITS: u64 = (1 << 52) - 1;
+        let written_float =
+            right_float.or_else(|| self.find_operand_fact(right_operand).find_written_float());
+        match written_float {
+            Some(divisor_float)
+                if operation_opcode == FLOAT_DIVIDE_OPCODE
+                    && divisor_float.is_normal()
+                    && divisor_float.to_bits() & MANTISSA_BITS == 0
+                    && divisor_float.recip().is_normal() =>
+            {
+                (FLOAT_MULTIPLY_OPCODE, Some(divisor_float.recip()))
+            }
+            _ => (operation_opcode, right_float),
+        }
     }
 
     /// xmm`float_register` = an operand that holds a float or a whole
@@ -14338,6 +14775,14 @@ impl NativeCompiler<'_> {
                 SlotFact::create_range(constant_value, constant_value)
             }
             ValueOperand::ConstantItem(_) => SlotFact::ANY_VALUE,
+            ValueOperand::SlotValue(slot_index)
+                if let Some(&(_, value_fact)) = self
+                    .handed_facts
+                    .iter()
+                    .find(|&&(handed_slot, _)| handed_slot == slot_index) =>
+            {
+                value_fact
+            }
             ValueOperand::SlotValue(slot_index) => {
                 let slot_fact = self
                     .slot_types
@@ -16439,6 +16884,16 @@ pub(crate) fn list_read_slots(
         } => {
             return (argument_slot..argument_slot.saturating_add(argument_count)).collect();
         }
+        CodeInstruction::ChangeArray {
+            changed_slot,
+            argument_slot,
+            argument_count,
+            ..
+        } => {
+            return core::iter::once(changed_slot)
+                .chain(argument_slot..argument_slot.saturating_add(argument_count))
+                .collect();
+        }
         // The function, then the values it is given, in the slots after
         // the first.
         CodeInstruction::CallFound {
@@ -17215,6 +17670,20 @@ fn find_array_entry(function_number: i64) -> Option<u64> {
         COLUMN_FUNCTION => NPHP_COLLECT_ARRAY_COLUMN_ADDRESS,
         PICK_KEYS_FUNCTION => NPHP_PICK_ARRAY_KEYS_ADDRESS,
         RANGE_FUNCTION => NPHP_CREATE_NUMBER_RANGE_ADDRESS,
+        MERGE_FUNCTION => NPHP_MERGE_ARRAYS_ADDRESS,
+        REPLACE_ITEMS_FUNCTION => NPHP_REPLACE_ARRAY_ITEMS_ADDRESS,
+        MERGE_DEEP_FUNCTION => NPHP_MERGE_DEEP_ARRAYS_ADDRESS,
+        REPLACE_DEEP_FUNCTION => NPHP_REPLACE_DEEP_ITEMS_ADDRESS,
+        COMBINE_FUNCTION => NPHP_COMBINE_ARRAYS_ADDRESS,
+        FILL_LIST_FUNCTION => NPHP_FILL_NEW_ARRAY_ADDRESS,
+        FILL_KEYS_FUNCTION => NPHP_FILL_ARRAY_KEYS_ADDRESS,
+        PAD_ARRAY_FUNCTION => NPHP_PAD_ARRAY_ADDRESS,
+        FLIP_ARRAY_FUNCTION => NPHP_FLIP_ARRAY_ADDRESS,
+        SLICE_ARRAY_FUNCTION => NPHP_SLICE_ARRAY_ADDRESS,
+        CHUNK_ARRAY_FUNCTION => NPHP_SPLIT_ARRAY_ADDRESS,
+        REVERSE_ARRAY_FUNCTION => NPHP_REVERSE_ARRAY_ADDRESS,
+        UNIQUE_VALUES_FUNCTION => NPHP_FIND_UNIQUE_VALUES_ADDRESS,
+        CHANGE_CASE_FUNCTION => NPHP_CHANGE_KEY_CASE_ADDRESS,
         PLAN_KEYS_LOOK => NPHP_PLAN_LISTED_KEYS_ADDRESS,
         PLAN_VALUES_LOOK => NPHP_PLAN_LISTED_VALUES_ADDRESS,
         PLAN_COUNTS_LOOK => NPHP_PLAN_VALUE_COUNTS_ADDRESS,

@@ -165,20 +165,24 @@ pub(crate) fn split_short(
     make_text: impl TextPlace,
 ) -> GivenItem {
     let piece_count = found_places.count_ones() as usize + 1;
-    let mut left_places = found_places;
-    let mut piece_start = 0;
-    let mut take_piece = || {
+    // The piece that starts at a place, where the next one starts, and the
+    // places left then: given back, so that a loop keeps them in registers.
+    let cut_piece = |piece_start: usize, left_places: u32| {
         let piece_end = (left_places.trailing_zeros() as usize).min(text_bytes.len());
-        let piece_bytes = &text_bytes[piece_start..piece_end];
-        piece_start = piece_end + 1;
-        left_places &= left_places.wrapping_sub(1);
-        piece_bytes
+        (
+            &text_bytes[piece_start..piece_end],
+            piece_end + 1,
+            left_places & left_places.wrapping_sub(1),
+        )
     };
+    let (mut next_start, mut left_places) = (0, found_places);
+    let mut piece_bytes;
     if let Some(spare_list) = make_text.take_spare_list(piece_count) {
         let first_item = spare_list.find_view().find_items();
         for piece_index in 0..piece_count {
+            (piece_bytes, next_start, left_places) = cut_piece(next_start, left_places);
             // Safety: the list has as many values.
-            if !unsafe { (*first_item.add(piece_index)).rewrite_text(take_piece()) } {
+            if !unsafe { (*first_item.add(piece_index)).rewrite_text(piece_bytes) } {
                 return Err(fail_text());
             }
         }
@@ -186,7 +190,8 @@ pub(crate) fn split_short(
     }
     let mut list_filler = ListFiller::create_filler(piece_count).ok_or_else(fail_text)?;
     for _ in 0..piece_count {
-        let piece_item = copy_text(take_piece()).ok_or_else(fail_text)?;
+        (piece_bytes, next_start, left_places) = cut_piece(next_start, left_places);
+        let piece_item = copy_text(piece_bytes).ok_or_else(fail_text)?;
         // Safety: the list was made for as many.
         unsafe { list_filler.add_item(piece_item) };
     }

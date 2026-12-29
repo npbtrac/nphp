@@ -13,6 +13,7 @@ extern crate alloc;
 // Shared with the runtime, which uses other parts of it.
 #[allow(dead_code)]
 mod array_blocks;
+mod array_builders;
 mod array_functions;
 // As above.
 mod array_items;
@@ -60,6 +61,8 @@ mod php_messages;
 mod php_name_catalogue;
 mod php_settings;
 mod quick_arrays;
+mod quick_builds;
+mod quick_changes;
 mod quick_texts;
 mod random_source;
 mod request_protocol;
@@ -106,6 +109,7 @@ mod source_words;
 mod text_heap;
 mod value_printers;
 mod value_rules;
+mod value_sorts;
 mod value_types;
 mod walk_records;
 mod whole_loops;

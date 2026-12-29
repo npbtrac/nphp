@@ -7,12 +7,12 @@
 
 use core::arch::x86_64::*;
 
-use crate::array_blocks::ARRAY_ITEM_SIZE;
+use crate::array_blocks::{ARRAY_ITEM_SIZE, HeldItems};
 use crate::array_items::{FIRST_BLOCK_MARK, INTEGER_MARK, ItemValue, MARK_OFFSET};
 use crate::value_rules::float_power::has_fused_path;
 
 /// The fewest places worth the wider steps.
-const FEWEST_WIDE_PLACES: usize = 12;
+pub const FEWEST_WIDE_PLACES: usize = 12;
 /// How many places are searched for a number in one step.
 const SEARCHED_PLACES: usize = 16;
 /// Whether the type of a whole number has all of its low bits set, which
@@ -599,6 +599,203 @@ unsafe fn find_mark_widely(place_items: &[ItemValue]) -> u8 {
     }
 }
 
+/// [`copy_item_bytes`] of eight values at least, eight a step, and the
+/// greatest of their types ([`find_most_mark`]).
+///
+/// # Safety
+/// As its own; the processor has AVX2.
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+unsafe fn copy_items_widely(place_items: &[ItemValue], target_start: *mut ItemValue) -> u8 {
+    let last_index = place_items.len() - 8;
+    // Safety: the caller's promise; each step is inside the places.
+    unsafe {
+        let copy_eight = |first_index: usize| {
+            let item_start = place_items.as_ptr().add(first_index).cast::<__m256i>();
+            let target_start = target_start.add(first_index).cast::<__m256i>();
+            let copy_pair = |pair_index: usize| {
+                let item_pair = _mm256_loadu_si256(item_start.add(pair_index));
+                _mm256_storeu_si256(target_start.add(pair_index), item_pair);
+                item_pair
+            };
+            let first_marks = _mm256_max_epu8(copy_pair(0), copy_pair(1));
+            let last_marks = _mm256_max_epu8(copy_pair(2), copy_pair(3));
+            _mm256_max_epu8(first_marks, last_marks)
+        };
+        // The last eight on their own, as in [`find_mark_widely`].
+        let mut most_marks = copy_eight(last_index);
+        let mut first_index = 0;
+        while first_index < last_index {
+            most_marks = _mm256_max_epu8(most_marks, copy_eight(first_index));
+            first_index += 8;
+        }
+        let pair_marks = _mm_max_epu8(
+            _mm256_castsi256_si128(most_marks),
+            _mm256_extracti128_si256::<1>(most_marks),
+        );
+        _mm_extract_epi8::<{ MARK_OFFSET as i32 }>(pair_marks) as u8
+    }
+}
+
+/// Writes `item_count` values, [`FEWEST_WIDE_PLACES`] at least, over as many
+/// a block still has, eight a step: each step first looks whether one of
+/// the eight it writes over is to be let go of. The new ones are copies of
+/// those from `new_items.0` on, or that very value again and again, its
+/// number `new_items.1` more each time (`IS_RUN`). The greatest type of
+/// those that are copied ([`find_most_mark`]).
+///
+/// # Safety
+/// The values of the first `item_count` places at `target_start` are those
+/// of `held_items`, and there are as many to copy; the processor has AVX2.
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn write_over_widely<const IS_RUN: bool>(
+    (first_item, number_step): (*const ItemValue, i64),
+    item_count: usize,
+    target_start: *mut ItemValue,
+    held_items: &mut HeldItems,
+) -> u8 {
+    let last_index = item_count - 8;
+    // Safety: the caller's promise; each step is inside the places.
+    unsafe {
+        let load_lanes = |lane_items: [i64; 4]| _mm256_loadu_si256(lane_items.as_ptr().cast());
+        let step_lanes = load_lanes(join_lanes(0, number_step));
+        let first_pair = if IS_RUN {
+            let item_lanes = _mm256_broadcastsi128_si256(_mm_loadu_si128(first_item.cast()));
+            let [.., third_lane, last_lane] = join_lanes(0, number_step);
+            _mm256_add_epi64(item_lanes, load_lanes([0, 0, third_lane, last_lane]))
+        } else {
+            _mm256_setzero_si256()
+        };
+        // What is left of a type that is a block's, and of no other.
+        let flat_marks = load_lanes(join_lanes(i64::from(FIRST_BLOCK_MARK - 1), 0));
+        let type_bits = load_lanes(join_lanes(0xFF, 0));
+        let has_blocks = |first_index: usize| {
+            let held_start = target_start.add(first_index).cast::<__m256i>();
+            let load_pair = |pair_index: usize| _mm256_loadu_si256(held_start.add(pair_index));
+            let first_marks = _mm256_max_epu8(load_pair(0), load_pair(1));
+            let last_marks = _mm256_max_epu8(load_pair(2), load_pair(3));
+            let block_marks =
+                _mm256_subs_epu8(_mm256_max_epu8(first_marks, last_marks), flat_marks);
+            _mm256_testz_si256(block_marks, type_bits) == 0
+        };
+        // The first pair of the eight from a place on, of a run: the numbers
+        // of its steps are 0 or 1.
+        let find_pair = |first_index: usize| {
+            let index_lanes = _mm256_set1_epi64x(first_index as i64);
+            _mm256_add_epi64(first_pair, _mm256_mul_epu32(index_lanes, step_lanes))
+        };
+        let two_steps = _mm256_add_epi64(step_lanes, step_lanes);
+        let write_eight = |first_index: usize, mut run_pair: __m256i| {
+            let mut write_pair = |pair_index: usize| {
+                let item_index = first_index + 2 * pair_index;
+                let item_pair = if IS_RUN {
+                    let item_pair = run_pair;
+                    run_pair = _mm256_add_epi64(run_pair, two_steps);
+                    item_pair
+                } else {
+                    _mm256_loadu_si256(first_item.add(item_index).cast())
+                };
+                _mm256_storeu_si256(target_start.add(item_index).cast(), item_pair);
+                item_pair
+            };
+            let first_marks = _mm256_max_epu8(write_pair(0), write_pair(1));
+            let last_marks = _mm256_max_epu8(write_pair(2), write_pair(3));
+            (_mm256_max_epu8(first_marks, last_marks), run_pair)
+        };
+        // The last eight on their own, as in [`find_mark_widely`]: looked
+        // at before any is written over, and written once all are.
+        if has_blocks(last_index) {
+            held_items.release_places(target_start.add(last_index), 8);
+        }
+        let mut most_marks = _mm256_setzero_si256();
+        let mut run_pair = first_pair;
+        let mut first_index = 0;
+        while first_index < last_index {
+            if has_blocks(first_index) {
+                held_items.release_places(target_start.add(first_index), 8);
+            }
+            let written_marks;
+            (written_marks, run_pair) = write_eight(first_index, run_pair);
+            most_marks = _mm256_max_epu8(most_marks, written_marks);
+            first_index += 8;
+        }
+        let (written_marks, _) = write_eight(last_index, find_pair(last_index));
+        most_marks = _mm256_max_epu8(most_marks, written_marks);
+        let pair_marks = _mm_max_epu8(
+            _mm256_castsi256_si128(most_marks),
+            _mm256_extracti128_si256::<1>(most_marks),
+        );
+        _mm_extract_epi8::<{ MARK_OFFSET as i32 }>(pair_marks) as u8
+    }
+}
+
+/// [`write_over_widely`] of copies.
+///
+/// # Safety
+/// As its own.
+#[allow(dead_code)]
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+pub unsafe fn copy_items_over(
+    place_items: &[ItemValue],
+    target_start: *mut ItemValue,
+    held_items: &mut HeldItems,
+) -> u8 {
+    // Safety: the caller's promise.
+    unsafe {
+        write_over_widely::<false>(
+            (place_items.as_ptr(), 0),
+            place_items.len(),
+            target_start,
+            held_items,
+        )
+    }
+}
+
+/// [`write_over_widely`] of one value with no block, or of whole numbers
+/// from that one on, each `number_step` more, which is 0 or 1.
+///
+/// # Safety
+/// As its own.
+#[allow(dead_code)]
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+pub unsafe fn write_run_over(
+    (item_value, number_step): (&ItemValue, i64),
+    item_count: usize,
+    target_start: *mut ItemValue,
+    held_items: &mut HeldItems,
+) {
+    // Safety: the caller's promise.
+    unsafe {
+        write_over_widely::<true>(
+            (item_value, number_step),
+            item_count,
+            target_start,
+            held_items,
+        );
+    }
+}
+
+/// [`copy_item_bytes`], and whether one of the values is a string, an array
+/// or another block, whose uses are the caller's to count.
+///
+/// # Safety
+/// As its own.
+#[allow(dead_code)]
+#[inline(always)]
+pub unsafe fn copy_marked_items(place_items: &[ItemValue], target_start: *mut ItemValue) -> bool {
+    // Safety: the caller's promise.
+    unsafe {
+        if place_items.len() >= 8 && has_fused_path() {
+            return copy_items_widely(place_items, target_start) >= FIRST_BLOCK_MARK;
+        }
+        copy_item_bytes(place_items, target_start);
+    }
+    join_marks(0, place_items) >= FIRST_BLOCK_MARK
+}
+
 /// Writes `place_count` whole numbers from `first_number` on, each
 /// `number_step` more than the one before, in places that have no value.
 ///
@@ -717,6 +914,54 @@ pub unsafe fn copy_item_bytes(place_items: &[ItemValue], target_start: *mut Item
         if place_index < place_items.len() {
             let last_item = _mm_loadu_si128(item_start.add(place_index).cast());
             _mm_storeu_si128(target_start.add(place_index).cast(), last_item);
+        }
+    }
+}
+
+/// Moves values to places of the same array, over those they leave and
+/// others that hold nothing: two at a time, and from the end that isn't
+/// written over.
+///
+/// # Safety
+/// The places are the caller's, and those left are not read again.
+#[allow(dead_code)]
+#[inline(always)]
+pub unsafe fn move_item_bytes(
+    first_place: *const ItemValue,
+    target_start: *mut ItemValue,
+    item_count: usize,
+) {
+    // Safety: the caller's promise; every processor nphp runs on has these
+    // steps. Two are read before they are written.
+    unsafe {
+        let read_place = |place_index: usize| _mm_loadu_si128(first_place.add(place_index).cast());
+        let write_place = |place_index: usize, item_bytes: __m128i| {
+            _mm_storeu_si128(target_start.add(place_index).cast(), item_bytes);
+        };
+        if target_start.cast_const() <= first_place {
+            let mut place_index = 0;
+            while place_index + 2 <= item_count {
+                let (first_item, second_item) =
+                    (read_place(place_index), read_place(place_index + 1));
+                write_place(place_index, first_item);
+                write_place(place_index + 1, second_item);
+                place_index += 2;
+            }
+            if place_index < item_count {
+                write_place(place_index, read_place(place_index));
+            }
+        } else {
+            let mut place_end = item_count;
+            while place_end >= 2 {
+                let (first_item, second_item) =
+                    (read_place(place_end - 2), read_place(place_end - 1));
+                write_place(place_end - 2, first_item);
+                write_place(place_end - 1, second_item);
+                place_end -= 2;
+            }
+            if place_end == 1 {
+                write_place(0, read_place(0));
+            }
         }
     }
 }

@@ -3,6 +3,7 @@
 //! it is done, so where its places, its keys, its hashes and its index are
 //! is worked out once, and its header is written last.
 
+use super::array_copies::HeldItems;
 use super::*;
 use crate::array_items::{FIRST_BLOCK_MARK, FLOAT_MARK, INTEGER_MARK, MARK_OFFSET};
 use crate::item_scans::join_number_bits;
@@ -876,7 +877,7 @@ impl TableFiller {
     /// Of a table's first keys, which are written: a table with no hashes
     /// and no index yet ([`UNMADE_INDEX`]).
     #[inline(always)]
-    fn leave_index_unmade<const IS_TEXT: bool>(&mut self, key_count: usize) {
+    pub(super) fn leave_index_unmade<const IS_TEXT: bool>(&mut self, key_count: usize) {
         // Of a number it does not know, the compiler makes no call.
         let kind_hash = hide_number(if IS_TEXT { TEXT_KEY_FLAG } else { 0 });
         // Safety: room for a hash of each key.
@@ -926,6 +927,45 @@ pub unsafe fn find_key_word(
     (same_places != 0).then(|| same_places.trailing_zeros() as usize)
 }
 
+/// Writes keys for a new table, four at once as [`find_key_word`] reads
+/// them: a processor waits for what was written in smaller parts.
+///
+/// # Safety
+/// `key_start` has room for them; a processor that has AVX2.
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(super) unsafe fn copy_key_words(key_words: &[u64], key_start: *mut u64) {
+    let copy_four = |first_index: usize| {
+        // Safety: four keys that are there, and room for them; nothing else
+        // is touched.
+        unsafe {
+            let mut four_lanes = _mm256_loadu_si256(key_words.as_ptr().add(first_index).cast());
+            // Said to be another value than was read: a loop that copies is
+            // made a call of `memcpy` otherwise, which writes less at once.
+            core::arch::asm!(
+                "/* {four_lanes} */",
+                four_lanes = inout(ymm_reg) four_lanes,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+            _mm256_storeu_si256(key_start.add(first_index).cast(), four_lanes);
+        }
+    };
+    let Some(last_index) = key_words.len().checked_sub(WIDE_ROWS) else {
+        for (word_index, &key_word) in key_words.iter().enumerate().take(WIDE_ROWS - 1) {
+            // Safety: the caller's promise.
+            unsafe { key_start.add(word_index).write_volatile(key_word) };
+        }
+        return;
+    };
+    let mut first_index = 0;
+    while first_index < last_index {
+        copy_four(first_index);
+        first_index += WIDE_ROWS;
+    }
+    // The last four, some of them again.
+    copy_four(last_index);
+}
+
 /// How many keys are compared in one step.
 const WIDE_WORDS: usize = 8;
 
@@ -956,9 +996,83 @@ fn compare_turned(key_lanes: __m256i, turned_lanes: &[__m256i; WIDE_WORDS]) -> _
     )
 }
 
+/// Whether each of these keys of one kind is greater than the one before
+/// it, as the keys of most lists that were numbered or named in a loop are:
+/// whole numbers by what they are, strings by their length, and those as
+/// long by their bytes.
+///
+/// # Safety
+/// `key_start` is so many keys; a processor that has AVX2.
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(super) unsafe fn has_rising_words(
+    key_start: *const u64,
+    key_count: usize,
+    is_text: bool,
+) -> bool {
+    // A packed string's word turned around has its length first, and then
+    // its bytes from the first on.
+    let word_bytes = if is_text {
+        _mm_set_epi64x(0x08090A0B0C0D0E0F, 0x0001020304050607)
+    } else {
+        _mm_set_epi64x(0x0F0E0D0C0B0A0908, 0x0706050403020100)
+    };
+    let word_bytes = _mm256_broadcastsi128_si256(word_bytes);
+    let mut last_lanes = _mm256_set1_epi64x(i64::MIN);
+    let mut rising_lanes = _mm256_set1_epi64x(-1);
+    let four_count = key_count / WIDE_ROWS;
+    for four_index in 0..four_count {
+        // Safety: only the keys there are, of the caller's promise.
+        let key_words = unsafe { _mm256_loadu_si256(key_start.add(four_index * WIDE_ROWS).cast()) };
+        let key_lanes = _mm256_shuffle_epi8(key_words, word_bytes);
+        // The last key of the four before, then the first three of these.
+        let earlier_lanes = _mm256_alignr_epi8::<8>(
+            key_lanes,
+            _mm256_permute2x128_si256::<0x21>(last_lanes, key_lanes),
+        );
+        let greater_lanes = _mm256_cmpgt_epi64(key_lanes, earlier_lanes);
+        rising_lanes = _mm256_and_si256(rising_lanes, greater_lanes);
+        last_lanes = key_lanes;
+    }
+    let mut is_rising = _mm256_movemask_epi8(rising_lanes) == -1;
+    for key_index in (four_count * WIDE_ROWS).max(1)..key_count {
+        // Safety: as above.
+        let [earlier_key, own_key] = unsafe { *key_start.add(key_index - 1).cast::<[u64; 2]>() }
+            .map(|key_word| {
+                if is_text {
+                    key_word.swap_bytes()
+                } else {
+                    key_word
+                }
+            })
+            .map(u64::cast_signed);
+        is_rising &= own_key > earlier_key;
+    }
+    is_rising
+}
+
+/// Whether no two of these keys of one kind (`is_text`: packed strings) are
+/// the same: at once when they rise.
+///
+/// # Safety
+/// As for [`has_unlike_words`].
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(super) unsafe fn has_apart_words(
+    key_start: *const u64,
+    key_count: usize,
+    is_text: bool,
+) -> bool {
+    // Safety: the caller's promise.
+    unsafe {
+        has_rising_words(key_start, key_count, is_text) || has_unlike_words(key_start, key_count)
+    }
+}
+
 /// Whether no two of these keys of one kind are the same, with no jump on
-/// what they are: the eight of each step are compared with one another, and
-/// with all before them, turned by one after the other. They are read as
+/// what they are: the eight of each step are compared with one
+/// another, and with all before them, turned by one after the other. They
+/// are read as
 /// [`TableFiller::write_rows`] wrote them, four at once: a processor has
 /// those at hand, and would wait for its memory to read at once what was
 /// written one by one, as the hashes are. Two that differ may be taken for
@@ -969,7 +1083,7 @@ fn compare_turned(key_lanes: __m256i, turned_lanes: &[__m256i; WIDE_WORDS]) -> _
 /// that has AVX2.
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn has_apart_words(key_start: *const u64, key_count: usize) -> bool {
+pub(super) unsafe fn has_unlike_words(key_start: *const u64, key_count: usize) -> bool {
     let read_four = |first_index: usize| {
         // Safety: only the keys there are, of the caller's promise.
         unsafe {
@@ -1011,10 +1125,12 @@ unsafe fn has_apart_words(key_start: *const u64, key_count: usize) -> bool {
             _mm256_shuffle_epi32::<0b10_01_00_11>(crossed_lanes),
             key_lanes,
         ];
-        // With one another: each turn but the one that leaves them be.
-        let mut other_lanes = turned_lanes;
-        other_lanes[WIDE_WORDS - 1] = turned_lanes[0];
-        same_lanes = _mm256_or_si256(same_lanes, compare_turned(key_lanes, &other_lanes));
+        // With one another: of two turns that bring the same two keys
+        // together, one.
+        for turn_index in [0, 1, 3, 4, 5] {
+            let now_same = _mm256_cmpeq_epi32(key_lanes, turned_lanes[turn_index]);
+            same_lanes = _mm256_or_si256(same_lanes, now_same);
+        }
         for held_step in &key_steps[..step_index] {
             // Safety: written by the steps before this one.
             let held_lanes = unsafe { held_step.assume_init() };
@@ -1300,6 +1416,35 @@ impl<'array> ArrayView<'array> {
 }
 
 impl ArrayValue {
+    /// [`Self::add_plain_key`] in an array with no block of its own.
+    #[inline(never)]
+    fn add_first_key(
+        &mut self,
+        key_item: &ItemValue,
+        item_value: ItemValue,
+    ) -> Result<(), ItemValue> {
+        let next_key = self.find_view().find_header().next_key;
+        let (array_key, key_text) = match key_item.view_integer() {
+            // The keys 1 to 7 make a list: the usual way does.
+            Some(1..FIRST_PHP_KEY) => return Err(item_value),
+            Some(key_number) => (ArrayKey::WholeNumber(key_number), None),
+            None => match key_item.read_letter_word() {
+                // Its bytes are asked for no more: the word has them.
+                Some(key_word) => (ArrayKey::TextKey(b""), Some(KeyText::hold_packed(key_word))),
+                None => return Err(item_value),
+            },
+        };
+        if next_key != NO_NEXT_KEY {
+            return Err(item_value);
+        }
+        let hash_seed = find_hash_seed();
+        let key_hash = match (array_key, &key_text) {
+            (_, Some(key_text)) => TableKey::hash_word(hash_seed, key_text.read_word()).key_hash,
+            _ => hash_array_key(hash_seed, array_key),
+        };
+        self.insert_first((array_key, key_hash), key_text, item_value)
+    }
+
     /// `key => value` in a small table that is being written, with room for
     /// it: the key hashed once and the index walked once, with nothing
     /// asked about the rest of the array. The value back, with nothing
@@ -1324,6 +1469,9 @@ impl ArrayValue {
                 || used_count >= room_count
                 || room_count > MOST_BYTE_ROOM
             {
+                if room_count == 0 && (*array_header).block_form == LIST_FORM {
+                    return self.add_first_key(key_item, item_value);
+                }
                 return Err(item_value);
             }
             let hash_seed = find_hash_seed();
@@ -1490,18 +1638,18 @@ impl ArrayValue {
 /// The table being filled. Dropped before [`TableFiller::finish_table`], it
 /// lets go of what it holds.
 pub struct TableFiller {
-    array_value: ArrayValue,
-    item_start: *mut ItemValue,
-    key_start: *mut u64,
-    hash_start: *mut u32,
-    index_start: *mut u8,
-    index_mask: u32,
-    room_count: u32,
-    used_count: u32,
+    pub(super) array_value: ArrayValue,
+    pub(super) item_start: *mut ItemValue,
+    pub(super) key_start: *mut u64,
+    pub(super) hash_start: *mut u32,
+    pub(super) index_start: *mut u8,
+    pub(super) index_mask: u32,
+    pub(super) room_count: u32,
+    pub(super) used_count: u32,
     /// The last [`ArrayHeader::next_key`] and [`ArrayHeader::key_marks`].
-    next_key: i64,
-    key_marks: u8,
-    hash_seed: (u64, u64),
+    pub(super) next_key: i64,
+    pub(super) key_marks: u8,
+    pub(super) hash_seed: (u64, u64),
 }
 
 impl TableFiller {
@@ -1510,7 +1658,20 @@ impl TableFiller {
     #[inline(always)]
     pub fn create_filler(first_count: usize) -> Option<TableFiller> {
         let first_room = first_count.max(FIRST_ROOM as usize);
-        let array_value = ArrayValue::create_given(true, first_room)?;
+        ArrayValue::create_given(true, first_room).map(TableFiller::fill_table)
+    }
+
+    /// [`Self::create_filler`] of a table whose block may still have the
+    /// values of another ([`ArrayValue::open_given`]).
+    #[inline(always)]
+    pub(super) fn open_filler(first_count: usize) -> Option<(TableFiller, HeldItems)> {
+        let first_room = first_count.max(FIRST_ROOM as usize);
+        let (array_value, held_items) = ArrayValue::open_given(true, first_room)?;
+        Some((TableFiller::fill_table(array_value), held_items))
+    }
+
+    #[inline(always)]
+    fn fill_table(array_value: ArrayValue) -> TableFiller {
         let mut table_filler = TableFiller {
             array_value,
             item_start: core::ptr::null_mut(),
@@ -1525,7 +1686,7 @@ impl TableFiller {
             hash_seed: find_hash_seed(),
         };
         table_filler.find_parts();
-        Some(table_filler)
+        table_filler
     }
 
     #[inline(always)]
@@ -1872,7 +2033,7 @@ impl TableFiller {
     #[inline]
     unsafe fn keep_apart_keys<const IS_TEXT: bool>(&mut self, key_count: usize) -> bool {
         // Safety: the caller's promise.
-        let has_apart_keys = unsafe { has_apart_words(self.key_start, key_count) };
+        let has_apart_keys = unsafe { has_apart_words(self.key_start, key_count, IS_TEXT) };
         if has_apart_keys {
             self.leave_index_unmade::<IS_TEXT>(key_count);
         }
@@ -1969,7 +2130,7 @@ impl TableFiller {
     /// it has got, one at least: a block it took over has the same index,
     /// so less than twice the room.
     #[inline(always)]
-    fn finish_full(self) -> ArrayValue {
+    pub(super) fn finish_full(self) -> ArrayValue {
         let mut table_filler = core::mem::ManuallyDrop::new(self);
         table_filler.write_header();
         // Safety: taken once, as the filler is not dropped.
@@ -2009,5 +2170,79 @@ impl TableFiller {
 impl Drop for TableFiller {
     fn drop(&mut self) {
         self.write_header();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MOST_COMPARED_KEYS, copy_key_words, find_key_word, has_apart_words};
+    use crate::key_texts::pack_key_bytes;
+    use crate::value_rules::float_power::has_fused_path;
+    use std::collections::HashSet;
+
+    /// Checks a list of keys against what a set of them says, and each
+    /// key's place against a search one by one.
+    fn check_key_words(key_words: &[u64], is_text: bool) {
+        let has_apart_keys = key_words.iter().collect::<HashSet<_>>().len() == key_words.len();
+        let mut copied_words = vec![0; key_words.len()];
+        // Safety: as many keys as each list has; the processor has AVX2.
+        unsafe {
+            copy_key_words(key_words, copied_words.as_mut_ptr());
+            assert_eq!(copied_words, key_words);
+            let found_apart = has_apart_words(copied_words.as_ptr(), key_words.len(), is_text);
+            // Two that differ may be taken for the same one, never the
+            // other way round.
+            assert!(!found_apart || has_apart_keys, "{key_words:?}");
+            assert!(
+                found_apart || !has_apart_keys || key_words.len() > 8,
+                "{key_words:?}"
+            );
+            for &key_word in key_words.iter().chain(&[u64::MAX - 6]) {
+                assert_eq!(
+                    find_key_word(copied_words.as_ptr(), key_words.len(), key_word),
+                    key_words
+                        .iter()
+                        .position(|&held_word| held_word == key_word)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compares_every_key() {
+        if !has_fused_path() {
+            return;
+        }
+        for key_count in 2..=MOST_COMPARED_KEYS {
+            let key_number = |key_index: usize| key_index as u64 * 3 + 1;
+            let rising_numbers: Vec<u64> = (0..key_count).map(key_number).collect();
+            let falling_numbers: Vec<u64> = (0..key_count).rev().map(key_number).collect();
+            let mixed_signs: Vec<u64> = (0..key_count)
+                .map(|key_index| (key_index as i64 - 5) as u64)
+                .collect();
+            let name_words: Vec<u64> = (0..key_count)
+                .map(|key_index| pack_key_bytes(format!("n{key_index}").as_bytes()))
+                .collect();
+            let turned_names: Vec<u64> = name_words.iter().rev().copied().collect();
+            for (key_words, is_text) in [
+                (rising_numbers, false),
+                (falling_numbers, false),
+                (mixed_signs, false),
+                (name_words, true),
+                (turned_names, true),
+            ] {
+                check_key_words(&key_words, is_text);
+                // The same key twice, at every distance from the last and
+                // from the first.
+                for key_index in 0..key_count - 1 {
+                    let mut repeated_words = key_words.clone();
+                    repeated_words[key_count - 1] = key_words[key_index];
+                    check_key_words(&repeated_words, is_text);
+                    let mut repeated_words = key_words.clone();
+                    repeated_words[key_index + 1] = key_words[0];
+                    check_key_words(&repeated_words, is_text);
+                }
+            }
+        }
     }
 }
