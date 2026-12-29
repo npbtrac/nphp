@@ -423,7 +423,11 @@ second copy (`nphp_call_eval_number`).
   shortest functions (such as `abs`, `min`, `intdiv` and `is_nan`) itself
   and calls an entry of the runtime for each of the others; a float goes
   to and from the entry in a register, and the next step takes it from
-  there.
+  there. A value that is a number for certain is read from its variable,
+  with no copy made for the call. `max` and `min` of up to eight whole
+  numbers, and of two numbers that may be floats, are comparisons with no
+  jump, and `dechex`, `decoct` and `decbin` of a whole number take it in a
+  register.
 - **Random numbers.** After `mt_srand` or `srand`, `mt_rand` and `rand`
   give PHP's own row of numbers for the seed
   (`crates/nphp/src/seeded_source.rs`), made ready 624 at a time as PHP
@@ -556,7 +560,11 @@ those on how alike strings are or sound, `hebrev` and `strip_tags`.
 - **Short strings at once.** `str_replace` of one string that is found
   once, `explode` at one byte and `trim` with no list of bytes look at a
   string of up to 16 bytes in one read (`trim`: of any length), before the
-  call's values are put in a list as other calls need them.
+  call's values are put in a list as other calls need them. `strtoupper`
+  and `strtolower` change 2 to 16 bytes at once, `strpos` and
+  `str_contains` compare 16 bytes with one byte looked for, and a result
+  of `str_replace` of up to 16 bytes is put together in a register. A
+  string is read as a number 4 to 8 digits at a time.
 - **No string when none is kept.** `(int) str_pad($n, 5, '0')` and
   `trim($line) === $name`: a compiled program casts or compares the bytes
   where they are, as it does for those a function cuts out of a string.
@@ -1950,7 +1958,9 @@ epic 15, story 8; the times are of epic 13's script, Script 3 then):
   no atomic update (`'n' . $v` from 45 ns to 37 ns);
 - `%` and `/` by a power of two are a mask and a shift in both modes,
   and a quotient with a fraction is a product with the exact inverse
-  (`$a / 8` is `$a * 0.125`, the same bits);
+  (`$a / 8` is `$a * 0.125`, the same bits); compiled code works out both
+  quotients of a whole number and picks one with no jump, as nothing tells
+  which it will be of a number that isn't known;
 - in compiled code, a comparison of two whole numbers in an `if` or a
   `while` jumps at once, with no 1 or 0 in between; a jump to a jump
   goes straight to the last one's target; and what seldom runs (other
