@@ -116,7 +116,7 @@ pub const RETURN_CELL_ADDRESS: u64 = DATA_ADDRESS + RETURN_CELL_FIELD as u64;
 /// The strings' heap state ([`crate::text_heap::HeapState`]), at this
 /// offset of the program's memory, and what the runtime keeps after it.
 pub const HEAP_STATE_FIELD: u32 = 1024;
-pub const HEAP_STATE_SIZE: u32 = HEAP_LISTS_SIZE + 6160;
+pub const HEAP_STATE_SIZE: u32 = HEAP_LISTS_SIZE + 6160 + ASKED_SHARING_SIZE;
 /// The state itself: the lists of freed blocks, and three numbers. Other
 /// fields of the program follow it.
 pub const HEAP_LISTS_SIZE: u32 = 568;
@@ -395,7 +395,16 @@ pub const CALLED_CLOSURE_ADDRESS: u64 = DATA_ADDRESS + CALLED_CLOSURE_FIELD as u
 /// closures of code from `eval`; 0 until that piece starts.
 pub const EVAL_CLOSURE_FIELD: u32 = CALLED_CLOSURE_FIELD + 8;
 pub const EVAL_CLOSURE_ADDRESS: u64 = DATA_ADDRESS + EVAL_CLOSURE_FIELD as u64;
-const _: () = assert!(EVAL_CLOSURE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+/// The functions of code from `eval` whose parameters calls asked about
+/// last, each in the entry the lowest bits of its number say: its number (0
+/// for none), then where what it takes by reference is (`FoundSharing` in
+/// `runtime/closure_calls.rs`; 0 when it takes nothing so). A call asks
+/// about each of its values.
+pub const ASKED_SHARING_FIELD: u32 = EVAL_CLOSURE_FIELD + 8;
+#[allow(dead_code)]
+pub const ASKED_SHARING_ADDRESS: u64 = DATA_ADDRESS + ASKED_SHARING_FIELD as u64;
+pub const ASKED_SHARING_COUNT: usize = 4;
+const ASKED_SHARING_SIZE: u32 = 16 * ASKED_SHARING_COUNT as u32;
 #[allow(dead_code)]
 pub const USER_CALL_ADDRESS: u64 = DATA_ADDRESS + USER_CALL_FIELD as u64;
 /// The fields of the heap, of arrays, of scopes, of the piece for
@@ -444,7 +453,8 @@ const _: () = {
     }
     let (last_field, last_size) = LAST_FIELD_ITEMS[LAST_FIELD_ITEMS.len() - 1];
     assert!(last_field + last_size <= USER_CALL_FIELD);
-    assert!(USER_CALL_FIELD + 24 == HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+    assert!(USER_CALL_FIELD + 24 + ASKED_SHARING_SIZE == HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+    assert!(ASKED_SHARING_FIELD + ASKED_SHARING_SIZE == HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 };
 const _: () = assert!(NAME_SHAPE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(TIME_PASSED_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);

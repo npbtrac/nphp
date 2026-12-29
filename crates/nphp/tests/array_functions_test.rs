@@ -269,3 +269,28 @@ fn stop_in_joined_steps() {
         );
     }
 }
+
+/// A variable used with `&` that has no value is read by the step that
+/// searches: its trace has no call, as PHP's has none. One that has a
+/// value is read there too, after the other arguments.
+#[test]
+fn search_unset_references() {
+    for (case_name, script_text, output_text) in [
+        (
+            "unset-needle",
+            "<?php\nfunction look() {\n    $other = &$needle;\n    unset($needle);\n    echo (int) in_array($needle, [null]);\n    in_array($needle, 5);\n}\nlook();\n",
+            "\nWarning: Undefined variable $needle in ROOT/main.php on line 5\n1\nWarning: Undefined variable $needle in ROOT/main.php on line 6\n\nFatal error: Uncaught TypeError: in_array(): Argument #2 ($haystack) must be of type array, int given in ROOT/main.php:6\nStack trace:\n#0 ROOT/main.php(8): look()\n#1 {main}\n  thrown in ROOT/main.php on line 6\n",
+        ),
+        (
+            "set-needle",
+            "<?php\nfunction look() {\n    $other = &$needle;\n    $needle = 3;\n    echo (int) in_array($needle, [$needle = 6]);\n    in_array($needle, 5);\n}\nlook();\n",
+            "1\nFatal error: Uncaught TypeError: in_array(): Argument #2 ($haystack) must be of type array, int given in ROOT/main.php:6\nStack trace:\n#0 ROOT/main.php(6): in_array(6, 5)\n#1 ROOT/main.php(8): look()\n#2 {main}\n  thrown in ROOT/main.php on line 6\n",
+        ),
+    ] {
+        check_answer(
+            case_name,
+            &[("main.php", script_text)],
+            (FAILURE_EXIT_CODE, output_text, ""),
+        );
+    }
+}

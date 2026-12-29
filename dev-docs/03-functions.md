@@ -718,6 +718,33 @@ Three things keep interpreter mode there:
 On CI's machine, where PHP is faster (about 320 ms), interpreter mode
 was at 82% of PHP's time before the last two.
 
+### Short functions called across `eval`
+
+A function that code from `eval` declares runs in an interpreter of its own
+when the script calls it, and so does the code of an `eval`. Making one and
+clearing it away took ten times as long as a short body runs (and a compiled
+program took longer than PHP). Since Dec 28, 2026 three kinds of bodies
+run with no interpreter (`quick_bodies.rs`), directly on the values of the
+call or the variables of the scope:
+
+- up to 32 slots of steps on whole numbers, with `if` but no loop
+  (`$total += $added;`, `return $a > $b ? $a : $b;`);
+- `return $list[$key];` of a function that gives a reference;
+- code of an `eval` that is one call of a function, given variables and
+  written values (`add_to($total, 5);`, `return give($a);`,
+  `$b = give($a);`): the function is called directly.
+
+Nothing is written before the whole body has run. A value that is no whole
+number, a sum too large for one, a variable with no value, a type that has to
+convert, a value past the parameters, two parameters with one reference, a
+limit of time that was reached: the body then runs in an interpreter from its
+start, as any other, so warnings, errors and their traces are made in one
+place only.
+
+A compiled program copies no function into its caller within code it finds
+when it runs (`view_copied_body`): code that declares a function can't run
+twice, and what copies them was 47 KiB of the piece for `eval`.
+
 ## Ready for the list of blockers (#107)
 
 Three rules keep the way open for what #107 adds; none of them is built
