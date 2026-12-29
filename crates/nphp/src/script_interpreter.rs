@@ -1120,6 +1120,13 @@ fn prepare_bytecode(
                     variable_count,
                     &joined_range,
                 );
+                #[cfg(not(nphp_runtime))]
+                join_item_pairs(
+                    &mut run_instruction_items,
+                    (code_block, &bytecode_program.inline_site_items),
+                    variable_count,
+                    &joined_range,
+                );
                 // Once each step is what it stays.
                 mark_number_loops(&mut run_instruction_items, &joined_range);
             }
@@ -4611,6 +4618,32 @@ enum RunInstruction {
         first_constant: u32,
         second_constant: u32,
         end_index: u32,
+    },
+    /// Two [`RunInstruction::ReadCharacterSlot`]s, then the
+    /// [`RunInstruction::JoinTwoParts`] that alone reads what they give
+    /// (`$first[$a] . $second[$b]`): for lists and whole numbers as keys,
+    /// the parts are read where they are. All three stay.
+    #[cfg(not(nphp_runtime))]
+    JoinTwoItems {
+        target_slot: u32,
+        item_pair: ItemPair,
+    },
+    /// As [`RunInstruction::JoinTwoItems`], with the
+    /// [`RunInstruction::AddSlots`] of two whole numbers.
+    #[cfg(not(nphp_runtime))]
+    AddTwoItems {
+        target_slot: u32,
+        item_pair: ItemPair,
+    },
+    /// A [`RunInstruction::AddTwoItems`], then the
+    /// [`RunInstruction::JumpCompareNumber`] that alone reads the sum. All
+    /// four stay.
+    #[cfg(not(nphp_runtime))]
+    JumpTwoItems {
+        item_pair: ItemPair,
+        jump_mask: u8,
+        right_number: i32,
+        target_index: u32,
     },
     /// A [`RunInstruction::JumpIfSlot`], then the copy of the same slot
     /// after it, which ends a `?:`.
@@ -9630,6 +9663,43 @@ impl<'run> ScriptInterpreter<'run> {
                         is_key_moved,
                     };
                     go_to_found!(self.run_text_step(&read_instruction, find_next_index!()))
+                }
+                #[cfg(not(nphp_runtime))]
+                RunInstruction::JoinTwoItems {
+                    target_slot,
+                    item_pair,
+                } => {
+                    if join_two_items(&mut self.slot_cells, target_slot, item_pair) {
+                        skip_steps!(2);
+                    }
+                    go_to_found!(self.run_text_step(&item_pair.create_read(), find_next_index!()))
+                }
+                #[cfg(not(nphp_runtime))]
+                RunInstruction::AddTwoItems {
+                    target_slot,
+                    item_pair,
+                } => {
+                    if let Some(sum_number) = add_two_items(&self.slot_cells, item_pair) {
+                        self.write_integer(target_slot, sum_number);
+                        skip_steps!(2);
+                    }
+                    go_to_found!(self.run_text_step(&item_pair.create_read(), find_next_index!()))
+                }
+                #[cfg(not(nphp_runtime))]
+                RunInstruction::JumpTwoItems {
+                    item_pair,
+                    jump_mask,
+                    right_number,
+                    target_index,
+                } => {
+                    if let Some(sum_number) = add_two_items(&self.slot_cells, item_pair) {
+                        go_to_if!(
+                            is_jump_taken(jump_mask, sum_number, i64::from(right_number)),
+                            target_index,
+                            3
+                        );
+                    }
+                    go_to_found!(self.run_text_step(&item_pair.create_read(), find_next_index!()))
                 }
                 RunInstruction::ChoosePresent {
                     checked_slot,
@@ -21500,18 +21570,24 @@ fn pack_known_parts(
             Some(slot_index) => slot_cells.get(slot_index as usize),
             None => constant_values.get(part_operand.find_constant_index()),
         };
-        let is_packed = match part_value {
-            Some(ScriptValue::TextString(text_value)) => packed_text.push_text(text_value),
-            Some(&ScriptValue::IntegerNumber(whole_number)) => {
-                packed_text.push_number(whole_number)
-            }
-            _ => false,
-        };
+        let is_packed =
+            part_value.is_some_and(|part_value| push_packed_part(&mut packed_text, part_value));
         if !is_packed {
             return None;
         }
     }
     Some(packed_text)
+}
+
+/// Adds a string or a small whole number: `false`, with nothing done, for
+/// others.
+#[inline(always)]
+fn push_packed_part(packed_text: &mut PackedText, part_value: &ScriptValue) -> bool {
+    match part_value {
+        ScriptValue::TextString(text_value) => packed_text.push_text(text_value),
+        &ScriptValue::IntegerNumber(whole_number) => packed_text.push_number(whole_number),
+        _ => false,
+    }
 }
 
 /// Whether `$compared` is the very string these parts are when joined,
@@ -26482,6 +26558,213 @@ fn add_present_steps(run_instruction_items: &mut [RunInstruction], joined_range:
             _ => continue,
         };
         run_instruction_items[instruction_index] = joined_instruction;
+    }
+}
+
+/// The elements that two [`RunInstruction::ReadCharacterSlot`]s read, one
+/// after the other.
+#[cfg(not(nphp_runtime))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ItemPair {
+    /// Where the first read puts its element, for the arrays and keys that
+    /// take the steps one by one.
+    read_slot: u32,
+    container_slots: [u32; 2],
+    key_slots: [u32; 2],
+    is_key_moved: bool,
+}
+
+#[cfg(not(nphp_runtime))]
+impl ItemPair {
+    /// The first of the two reads.
+    const fn create_read(self) -> RunInstruction {
+        RunInstruction::ReadCharacterSlot {
+            target_slot: self.read_slot,
+            container_slot: self.container_slots[0],
+            offset_slot: self.key_slots[0],
+            read_kind: OffsetReadKind::PlainRead,
+            is_key_moved: self.is_key_moved,
+        }
+    }
+
+    /// Both elements, when both arrays are lists that have them.
+    #[inline(always)]
+    fn find_items(self, slot_cells: &[ScriptValue]) -> Option<[&ScriptValue; 2]> {
+        let find_item = |container_slot: u32, key_slot: u32| {
+            if let Some(ScriptValue::ArrayItems(array_value)) =
+                slot_cells.get(container_slot as usize)
+                && let Some(&ScriptValue::IntegerNumber(key_number)) =
+                    slot_cells.get(key_slot as usize)
+            {
+                // A key below 0 is past every place.
+                array_value
+                    .find_view()
+                    .read_list_items()?
+                    .get(key_number as usize)
+            } else {
+                None
+            }
+        };
+        Some([
+            find_item(self.container_slots[0], self.key_slots[0])?,
+            find_item(self.container_slots[1], self.key_slots[1])?,
+        ])
+    }
+}
+
+/// `target = $first[$a] . $second[$b]` ([`RunInstruction::JoinTwoItems`])
+/// for strings and whole numbers: `false`, with nothing done, for others.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn join_two_items(slot_cells: &mut [ScriptValue], target_slot: u32, item_pair: ItemPair) -> bool {
+    let Some(part_values) = item_pair.find_items(slot_cells) else {
+        return false;
+    };
+    let mut packed_text = PackedText::default();
+    if part_values
+        .into_iter()
+        .all(|part_value| push_packed_part(&mut packed_text, part_value))
+    {
+        return slot_cells
+            .get_mut(target_slot as usize)
+            .is_some_and(|target_value| write_packed_text(target_value, packed_text));
+    }
+    join_long_items(slot_cells, target_slot, item_pair)
+}
+
+/// [`join_two_items`] for a string longer than one packed, in a function
+/// of its own, as [`join_gathered_parts`].
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn join_long_items(slot_cells: &mut [ScriptValue], target_slot: u32, item_pair: ItemPair) -> bool {
+    let mut gathered_text = GatheredText::default();
+    let mut text_length = 0;
+    for part_value in item_pair.find_items(slot_cells).into_iter().flatten() {
+        let new_length = match part_value {
+            ScriptValue::TextString(text_value) => gathered_text.push_text(text_length, text_value),
+            &ScriptValue::IntegerNumber(whole_number) => {
+                gathered_text.push_number(text_length, whole_number)
+            }
+            _ => None,
+        };
+        let Some(new_length) = new_length else {
+            return false;
+        };
+        text_length = new_length;
+    }
+    slot_cells
+        .get_mut(target_slot as usize)
+        .is_some_and(|target_value| write_gathered_text(target_value, &gathered_text, text_length))
+}
+
+/// `$first[$a] + $second[$b]` for two whole numbers whose sum is one;
+/// `None` for others.
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn add_two_items(slot_cells: &[ScriptValue], item_pair: ItemPair) -> Option<i64> {
+    let [first_item, second_item] = item_pair.find_items(slot_cells)?;
+    first_item
+        .read_whole()?
+        .checked_add(second_item.read_whole()?)
+}
+
+/// Two reads of elements and the step just after them, which joins or adds
+/// what they give, in one step, when nothing else reads it
+/// ([`RunInstruction::JoinTwoItems`]).
+#[cfg(not(nphp_runtime))]
+fn join_item_pairs(
+    run_instruction_items: &mut [RunInstruction],
+    (code_block, inline_site_items): (&CodeBlock, &[InlineSite]),
+    variable_count: u32,
+    joined_range: &Range<usize>,
+) {
+    let mut read_counts = None;
+    for first_index in joined_range.start..joined_range.end.saturating_sub(2) {
+        let &[
+            RunInstruction::ReadCharacterSlot {
+                target_slot: first_read,
+                container_slot: first_container,
+                offset_slot: first_key,
+                read_kind: OffsetReadKind::PlainRead,
+                is_key_moved,
+            },
+            RunInstruction::ReadCharacterSlot {
+                target_slot: second_read,
+                container_slot: second_container,
+                offset_slot: second_key,
+                read_kind: OffsetReadKind::PlainRead,
+                ..
+            },
+            both_step,
+            ref later_steps @ ..,
+        ] = &run_instruction_items[first_index..]
+        else {
+            continue;
+        };
+        let (target_slot, is_addition) = match both_step {
+            RunInstruction::JoinTwoParts {
+                target_slot,
+                left_part,
+                right_part,
+            } if left_part.find_slot() == Some(first_read)
+                && right_part.find_slot() == Some(second_read) =>
+            {
+                (target_slot, false)
+            }
+            RunInstruction::AddSlots {
+                target_slot,
+                left_slot,
+                right_slot,
+            } if left_slot == first_read && right_slot == second_read => (target_slot, true),
+            _ => continue,
+        };
+        if first_read == second_read || [second_container, second_key].contains(&first_read) {
+            continue;
+        }
+        let read_counts = read_counts
+            .get_or_insert_with(|| count_slot_reads(code_block, inline_site_items, variable_count));
+        let is_read_once = |slot_index: u32| {
+            slot_index
+                .checked_sub(variable_count)
+                .is_some_and(|count_index| read_counts.get(count_index as usize) == Some(&1))
+        };
+        if !is_read_once(first_read) || !is_read_once(second_read) {
+            continue;
+        }
+        let item_pair = ItemPair {
+            read_slot: first_read,
+            container_slots: [first_container, second_container],
+            key_slots: [first_key, second_key],
+            is_key_moved,
+        };
+        run_instruction_items[first_index] = match later_steps.first() {
+            _ if !is_addition => RunInstruction::JoinTwoItems {
+                target_slot,
+                item_pair,
+            },
+            Some(&RunInstruction::JumpCompareNumber {
+                jump_mask,
+                variable_slot,
+                right_number,
+                target_index,
+                ..
+            }) if variable_slot == target_slot
+                && first_index + 3 < joined_range.end
+                && is_read_once(target_slot)
+                && let Ok(right_number) = i32::try_from(right_number) =>
+            {
+                RunInstruction::JumpTwoItems {
+                    item_pair,
+                    jump_mask,
+                    right_number,
+                    target_index,
+                }
+            }
+            _ => RunInstruction::AddTwoItems {
+                target_slot,
+                item_pair,
+            },
+        };
     }
 }
 

@@ -6888,6 +6888,11 @@ fn split_joined_steps(
                 },
                 5,
             ),
+            #[cfg(not(nphp_runtime))]
+            RunInstruction::JoinTwoItems { item_pair, .. }
+            | RunInstruction::AddTwoItems { item_pair, .. } => (item_pair.create_read(), 3),
+            #[cfg(not(nphp_runtime))]
+            RunInstruction::JumpTwoItems { item_pair, .. } => (item_pair.create_read(), 4),
             RunInstruction::JumpCompareLoopEnd {
                 comparison_operator,
                 jump_when,

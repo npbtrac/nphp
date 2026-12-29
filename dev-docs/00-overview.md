@@ -1446,6 +1446,13 @@ What makes calls cheaper since improvement 14.2:
   itself (`TakeDefault`), fills a list and adds to it in one step
   (`RefillAppend`), and adds what `count` gives in one (`CountThenAdd`;
   since epic 19);
+- in interpreter mode, two elements that are only joined or added
+  (`$first[$a] . $second[$b]`, `$first[$a] + $second[$b]`) are read where
+  they are, in one step with the join, the addition, or the addition and
+  its comparison with a whole number in an `if` (`JoinTwoItems`,
+  `AddTwoItems`, `JumpTwoItems`): neither element is written to a
+  temporary value first. It is for lists and keys that are whole numbers;
+  for others the two reads and the step after them run one by one;
 - `foreach` and an array's own pointer have short ways of their own
   (since epic 18, story 4), each for the usual case, with the long way
   beside it for any other:
