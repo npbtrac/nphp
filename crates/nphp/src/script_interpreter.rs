@@ -108,11 +108,11 @@ use crate::value_rules::{
     ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION, EXISTS_FUNCTION, EXIT_FUNCTION, ExitRequest,
     FIRST_ARRAY_FUNCTION, FindKind, FunctionFailure, GET_HANDLER_FUNCTION, INCLUDED_FILES_FUNCTION,
     INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, KeyUse,
-    LOADED_FILE_FUNCTION, MAX_HANDLER_DEPTH, MAX_NAMED_VARIABLES, MEMORY_USAGE_FUNCTION,
-    MISSING_FUNCTION, NAMED_ARGUMENT_FAILURE, NameFailure, NamedConstant, NumberValue,
-    OWN_FUNCTION_ITEMS, OWN_NAME_FILTER, OffsetReadKind, OperationFailure, PARSE_QUANTITY_FUNCTION,
-    PEAK_USAGE_FUNCTION, ParameterPlace, PhpName, PointerUse, RAND_FUNCTION,
-    REGISTER_SHUTDOWN_FUNCTION, REQUIRED_FILES_FUNCTION, RESET_PEAK_FUNCTION,
+    LOADED_FILE_FUNCTION, MAX_HANDLER_DEPTH, MAX_MOVED_ARGUMENTS, MAX_NAMED_VARIABLES,
+    MEMORY_USAGE_FUNCTION, MISSING_FUNCTION, NAMED_ARGUMENT_FAILURE, NameFailure, NamedConstant,
+    NumberValue, OWN_FUNCTION_ITEMS, OWN_NAME_FILTER, OffsetReadKind, OperationFailure,
+    PARSE_QUANTITY_FUNCTION, PEAK_USAGE_FUNCTION, ParameterPlace, PhpName, PointerUse,
+    RAND_FUNCTION, REGISTER_SHUTDOWN_FUNCTION, REQUIRED_FILES_FUNCTION, RESET_PEAK_FUNCTION,
     RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION, SIZE_FUNCTION,
     SPREAD_ARRAY_CALL, SPREAD_CALL, STACK_LIMIT_MESSAGE, ScopeUse, StepDirection, StepOutcome,
     TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION,
@@ -1354,10 +1354,6 @@ fn create_interpreter<'run>(
         given_slot_items: Vec::new(),
     }
 }
-
-/// How many values a call of one of nphp's own functions may have to be
-/// made with no list of them ([`ScriptInterpreter::call_found`]).
-const MAX_MOVED_ARGUMENTS: usize = 4;
 
 /// A name a call by name found ([`ScriptInterpreter::found_name_items`]):
 /// its length and last 8 bytes, which tell most names apart at once.
@@ -10681,9 +10677,12 @@ impl<'run> ScriptInterpreter<'run> {
                 }) if self.write_global_quickly(name_slot, source_slot) => go_next!(),
                 RunInstruction::GeneralStep(CodeInstruction::UnsetSlot {
                     variable_slot,
-                    keeps_room,
+                    unset_kind,
                 }) => {
-                    unset_slot_value(&mut self.slot_cells[variable_slot as usize], keeps_room);
+                    unset_slot_value(
+                        &mut self.slot_cells[variable_slot as usize],
+                        unset_kind.may_keep_room(),
+                    );
                     go_next!()
                 }
                 #[cfg(not(nphp_runtime))]
@@ -11294,9 +11293,12 @@ impl<'run> ScriptInterpreter<'run> {
             }
             CodeInstruction::UnsetSlot {
                 variable_slot,
-                keeps_room,
+                unset_kind,
             } => {
-                unset_slot_value(&mut self.slot_cells[variable_slot as usize], keeps_room);
+                unset_slot_value(
+                    &mut self.slot_cells[variable_slot as usize],
+                    unset_kind.may_keep_room(),
+                );
                 Ok(())
             }
             CodeInstruction::UnsetByName {

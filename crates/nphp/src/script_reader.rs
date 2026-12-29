@@ -1940,7 +1940,7 @@ impl<'reader> FileParser<'reader> {
     ) -> Result<(AssignTarget, u32), (ScriptExpression, Vec<OffsetKey>)> {
         let changed_target = self.create_assign_target(primary_value, key_items);
         if let Ok((AssignTarget::TextOffset { .. }, _)) = changed_target {
-            self.program_reader.find_unset_scope().changes_in_place = true;
+            self.program_reader.find_unset_scope().note_array_change();
         }
         changed_target
     }
@@ -2270,7 +2270,7 @@ impl<'reader> FileParser<'reader> {
         let Ok(element_target) = shared_target else {
             unreachable!("a variable with keys is no call");
         };
-        self.program_reader.find_unset_scope().changes_in_place = true;
+        self.program_reader.find_unset_scope().note_array_change();
         Ok(ScriptExpression::ShareElement {
             element_target,
             is_argument: false,
@@ -2653,7 +2653,7 @@ impl<'reader> FileParser<'reader> {
             return Ok(script_expression);
         };
         self.program_reader.uses_references = true;
-        self.program_reader.find_unset_scope().changes_in_place = true;
+        self.program_reader.find_unset_scope().note_array_change();
         Ok(match self.note_shared_target(changed_target) {
             AssignTarget::VariableSlot(variable_slot) => {
                 ScriptExpression::ShareVariable { variable_slot }
@@ -6227,7 +6227,7 @@ impl<'reader> FileParser<'reader> {
         }
         // Moving an array's own pointer changes the array.
         if matches!(lower_name, "next" | "prev" | "reset" | "end") {
-            self.program_reader.find_unset_scope().changes_in_place = true;
+            self.program_reader.find_unset_scope().note_array_change();
         }
         if !argument_list.name_items.is_empty() {
             // `func_num_args` and `func_get_arg` can't be called by name.

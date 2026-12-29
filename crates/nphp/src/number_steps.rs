@@ -3213,9 +3213,9 @@ fn find_number_step(
         }
         RunInstruction::GeneralStep(CodeInstruction::UnsetSlot {
             variable_slot,
-            keeps_room,
+            unset_kind,
         }) => NumberStep::UnsetSlot {
-            keeps_room,
+            keeps_room: unset_kind.may_keep_room(),
             variable_slot: find_slots([variable_slot])?[0],
         },
         // The copy it does when there is no value is the next step too.

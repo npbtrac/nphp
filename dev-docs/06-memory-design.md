@@ -346,15 +346,34 @@ scripts of random moves and new elements, with nothing taken out, both
 modes printed what PHP 8.5.13 printed; of 15,000 that take elements out
 too, half of them with copies, 305 differed, all in this way.
 
-A temporary value that is a variable's own array, outside of a
-call (`(array) $list === $other`, `($is_first ? $list : $other)[0]`),
-holds it until the same place runs again: the next write to `$list`
-copies it all, where PHP copies nothing, and `next($list)` with the
-pointer past the end starts again. What a call is given goes when the
-call ends, also where its body is copied, in every scope that changes an
-array or a string in place (`UnsetScope::changes_in_place`). (The key `$list[] = ...` takes after the last elements of a list
-were taken out and a smaller key was written was a second one: it is
-PHP's since story 3.)
+A temporary value that is a variable's own array (`(array) $list ===
+$other`, `($is_first ? $list : $other)[0]`, what a call gives back,
+`[$list] == $other`) goes when its statement ends, and one of a condition
+at the condition's jump (`BlockCompiler::note_held_value`), as what a call
+is given goes when the call ends, also where its body is copied. That is so
+in every scope that changes an array in place
+(`UnsetScope::changes_arrays`), and only where the value may be an array; a
+compiled program leaves a string there, whose room the next one takes. Kept
+until the same place ran again, such an array made the next write to
+`$list` copy it all, where PHP copies nothing, `next($list)` with the
+pointer past the end start again, and, in an array whose elements were all
+taken out, a small key written next the one that `$list[] = ...` goes on
+from: PHP's copy of an array with no element is a new one
+(`held_array_uses.php`).
+
+Three are still held longer than in PHP:
+
+- an array read from another one (`$rows[0] == $other`, then
+  `$rows[0][] = 1`), until the same place runs again: letting go of each
+  element read would cost every loop that reads some;
+- those in an array made only to be taken apart
+  (`[$first, $second] = give_pair($list, 1)`), which is filled again where
+  it is: variables have what is in it;
+- one that the rest of its own statement writes, until that ends.
+
+(The key `$list[] = ...` takes after the last elements of a list were taken
+out and a smaller key was written was a second one: it is PHP's since story
+3.)
 
 ### Keys
 

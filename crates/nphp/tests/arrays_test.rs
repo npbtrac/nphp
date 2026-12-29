@@ -1760,3 +1760,72 @@ show_keys($source_items);
         ),
     );
 }
+
+/// An array with no element that a value of a statement before held too
+/// ([`held_array_uses.php`](../../../comparison/same_output/held_array_uses.php)
+/// has more): that value goes when it was used, as in PHP, so the array is
+/// written where it is and keeps its next key. One that a variable still
+/// holds is copied, and PHP's copy starts from the key written.
+#[test]
+fn write_array_after_use() {
+    check_answer(
+        "array-after-use",
+        &[(
+            "main.php",
+            r#"<?php
+function give_same($given_items) {
+    return $given_items;
+}
+function show_keys($shown_items) {
+    foreach ($shown_items as $item_key => $item_value) {
+        echo $item_key, ' ';
+    }
+    echo "\n";
+}
+for ($use_index = 0; $use_index < 7; $use_index++) {
+    $made_items = [];
+    $made_items[100] = 1;
+    $made_items[-3] = 1;
+    unset($made_items[100], $made_items[-3]);
+    if ($use_index == 0 && $made_items !== (array) $made_items) {
+        echo "not the same\n";
+    }
+    if ($use_index == 1) {
+        $is_same = (array) $made_items == [1];
+    }
+    if ($use_index == 2 && ($use_index ? $made_items : 1)) {
+        echo "some\n";
+    }
+    if ($use_index == 3) {
+        give_same($made_items);
+    }
+    if ($use_index == 4 && give_same($made_items) == 1) {
+        echo "one\n";
+    }
+    if ($use_index == 5) {
+        $is_same = [$made_items] == 1;
+    }
+    if ($use_index == 6) {
+        $kept_items = $made_items;
+    }
+    $made_items[0] = 5;
+    $made_items[] = 1;
+    show_keys($made_items);
+}
+$walked_items = [1, 2];
+next($walked_items);
+next($walked_items);
+if ((array) $walked_items === [1]) {
+    echo "one\n";
+}
+$walked_items[] = 3;
+echo current($walked_items), "\n";
+"#,
+        )],
+        (
+            0,
+            "0 101 \n0 101 \n0 101 \n0 101 \n0 101 \n0 101 \n0 1 \n3\n",
+            "",
+        ),
+    );
+}

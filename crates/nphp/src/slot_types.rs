@@ -20,7 +20,7 @@
 use crate::extension_registry::find_entry;
 use crate::native_compiler::list_read_slots;
 use crate::script_bytecode::{
-    BytecodeProgram, CodeInstruction, ValueOperand, find_array_types, find_jump_target,
+    BytecodeProgram, CodeInstruction, UnsetKind, ValueOperand, find_array_types, find_jump_target,
 };
 use crate::script_program::ScriptConstant;
 use crate::value_rules::{
@@ -970,7 +970,8 @@ fn find_given_fact(
         | CodeInstruction::LoadPlacePath { .. } => SlotFact::create_fact(SlotKinds::COUNTED_VALUE),
         // A small list may stay there, with no value in it.
         CodeInstruction::UnsetSlot {
-            keeps_room: true, ..
+            unset_kind: UnsetKind::KeepsRoom,
+            ..
         } => SlotFact::create_fact(SlotKinds::UNSET_SLOT.join_set(SlotKinds::COUNTED_VALUE)),
         CodeInstruction::UnsetSlot { .. } => SlotFact::create_fact(SlotKinds::UNSET_SLOT),
         CodeInstruction::SilenceStart { .. } => SlotFact::create_fact(SlotKinds::WHOLE_NUMBER),

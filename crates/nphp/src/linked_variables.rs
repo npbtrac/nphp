@@ -274,7 +274,7 @@ pub fn link_variables(script_program: &mut ScriptProgram) {
         settler.settle_statements(&mut function_body.statement_list);
         let linked_items = settler.linked_items;
         if linked_items.iter().any(Option::is_some) {
-            function_body.unset_scope.changes_in_place = true;
+            function_body.unset_scope.note_array_change();
             visit_statement_parts(&mut function_body.statement_list, &mut |tree_part| {
                 change_variable_uses(tree_part, &|variable_slot| {
                     linked_items[variable_slot]

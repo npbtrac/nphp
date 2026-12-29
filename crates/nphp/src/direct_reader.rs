@@ -16,7 +16,7 @@
 use super::JOINED_PART_COUNT;
 use super::{
     BlockCompiler, BytecodeProgram, CodeInstruction, CompiledValue, FrameLayout, InstructionPlace,
-    LevelJumps, PairOperation, SideRank, ValueOperand, cast_constant, create_pair_place,
+    LevelJumps, PairOperation, SideRank, UnsetKind, ValueOperand, cast_constant, create_pair_place,
     create_place, test_constant, turn_sides,
 };
 use crate::array_functions::takes_count;
@@ -767,6 +767,16 @@ impl DirectReader<'_, '_> {
         })
     }
 
+    /// Leaves code to the other reader when a temporary value may hold an
+    /// array inside a statement, where it goes before a jump
+    /// ([`BlockCompiler::settle_held_condition`]).
+    fn leave_held_values(&self) -> Option<()> {
+        self.block_compiler
+            .held_value_slots
+            .is_empty()
+            .then_some(())
+    }
+
     /// The jumps taken when a value counts as `jump_when`; what comes next
     /// runs when not.
     fn finish_branch(
@@ -774,6 +784,7 @@ impl DirectReader<'_, '_> {
         mut pending_value: PendingValue,
         mut jump_when: bool,
     ) -> Option<JumpList> {
+        self.leave_held_values()?;
         let expression_line = pending_value.expression_line;
         if pending_value.silence_slot.is_none() {
             jump_when ^= pending_value.negation_count % 2 == 1;
@@ -878,7 +889,17 @@ impl DirectReader<'_, '_> {
 
 // The statements.
 impl DirectReader<'_, '_> {
+    /// A statement; what its temporary values hold goes after it, as
+    /// [`BlockCompiler::release_held_values`] says.
     fn read_statement(&mut self) -> Option<()> {
+        let held_count = self.block_compiler.held_value_slots.len();
+        self.read_plain_statement(held_count)?;
+        self.block_compiler.release_held_values(held_count);
+        Some(())
+    }
+
+    /// The statement itself; `held_count` arrays were held before it.
+    fn read_plain_statement(&mut self, held_count: usize) -> Option<()> {
         let first_token = self.peek_token();
         let line_number = first_token.line_number;
         match first_token.token_kind {
@@ -959,12 +980,15 @@ impl DirectReader<'_, '_> {
             };
             self.block_compiler
                 .release_walks(self.switch_level_items.len());
+            self.block_compiler
+                .release_before_return(compiled_value.value_operand);
             self.block_compiler.emit_instruction(
                 CodeInstruction::ReturnFromFile {
                     return_operand: compiled_value.value_operand,
                 },
                 create_place(line_number, [compiled_value.read_line, 0]),
             );
+            self.block_compiler.held_value_slots.truncate(held_count);
             return self.expect_mark(mark!(";"));
         }
         if word_kind == word!("break") || word_kind == word!("continue") {
@@ -1311,6 +1335,7 @@ impl DirectReader<'_, '_> {
         let close_offset = self.peek_token().find_close_index();
         self.skip_token();
         self.read_effect_list()?;
+        self.leave_held_values()?;
         self.expect_mark(mark!(";"))?;
         let condition_offset = self.token_offset;
         let condition_end = self.find_part_end(close_offset)?;
@@ -1330,6 +1355,7 @@ impl DirectReader<'_, '_> {
         let leave_jumps = self.block_compiler.end_loop_body();
         self.token_offset = step_offset;
         self.read_effect_list()?;
+        self.leave_held_values()?;
         if self.token_offset != close_offset {
             return None;
         }
@@ -1501,7 +1527,7 @@ impl DirectReader<'_, '_> {
             self.block_compiler.emit_instruction(
                 CodeInstruction::UnsetSlot {
                     variable_slot: variable_token.token_number as u32,
-                    keeps_room: false,
+                    unset_kind: UnsetKind::WholeValue,
                 },
                 InstructionPlace::default(),
             );
@@ -1623,6 +1649,7 @@ impl DirectReader<'_, '_> {
             return Some(jump_list);
         }
         let case_compiled = self.finish_value(case_value)?;
+        self.leave_held_values()?;
         let case_jump = self.block_compiler.emit_case_jump(
             comparison_operator,
             subject_compiled,

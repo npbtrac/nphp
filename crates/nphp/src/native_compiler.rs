@@ -62,9 +62,9 @@ use crate::script_bytecode::{
     AskedPlace, BytecodeProgram, CallFailure, ChangedCopy, ClosureStep, CodeInstruction,
     FRAME_MEMORY_SIZE, FrameLayout, GLOBAL_FRAME, InlineSite, InstructionPlace, JOINED_PART_COUNT,
     MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand, PlaceItem, SHORT_ARGUMENT_COUNT, STRICT_CALL_BIT,
-    SetVariableMap, SharingSource, StoredOperand, ValueOperand, WholeCast, compile_bytecode,
-    find_added_slot, find_array_refill, find_changed_copy, find_character_jump, find_jump_target,
-    find_once_read_texts, find_remade_array, find_set_variables, find_whole_cast,
+    SetVariableMap, SharingSource, StoredOperand, UnsetKind, ValueOperand, WholeCast,
+    compile_bytecode, find_added_slot, find_array_refill, find_changed_copy, find_character_jump,
+    find_jump_target, find_once_read_texts, find_remade_array, find_set_variables, find_whole_cast,
     find_written_slot, list_operands, list_shown_slots, replace_operand, view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
@@ -5010,11 +5010,17 @@ impl NativeCompiler<'_> {
             ),
             CodeInstruction::UnsetSlot {
                 variable_slot,
-                keeps_room,
+                unset_kind,
             } => {
                 const _: () = assert!(UNSET_TAG == 0);
                 let done_label = self.code_assembler.create_label();
-                if keeps_room {
+                if unset_kind == UnsetKind::KeepsText && !self.is_text_free(variable_slot) {
+                    let tag_field = find_tag_field(self.slot_base, variable_slot);
+                    let assembler = &mut self.code_assembler;
+                    assembler.emit_compare_byte(tag_field, TEXT_TAG);
+                    assembler.emit_jump_if(EQUAL_CONDITION, done_label);
+                }
+                if unset_kind.may_keep_room() {
                     self.emit_list_refill(variable_slot, None, done_label);
                 }
                 if self.is_repeated() || self.holds_no_text(variable_slot) {
@@ -7452,9 +7458,9 @@ impl NativeCompiler<'_> {
                     (argument_slot, argument_count),
                 );
                 self.emit_result_checks(block_index, line_number);
-                // `min($list)`: as after a call by name. (More values are
-                // numbers nearly always, and need no look at each.)
-                if argument_count == 1 {
+                // `min($list)`, `max($first, $second, $third)`: as after a
+                // call by name. The others stop the script for an array.
+                if argument_count == 1 || matches!(own_number, LEAST_FUNCTION | GREATEST_FUNCTION) {
                     self.emit_array_release(
                         (argument_slot, argument_count),
                         (RAX_REGISTER, RDX_REGISTER),
@@ -7499,6 +7505,12 @@ impl NativeCompiler<'_> {
                 (argument_slot, argument_count),
             );
             self.emit_result_checks(block_index, line_number);
+            if matches!(own_number, LEAST_PAIR_FUNCTION | GREATEST_PAIR_FUNCTION) {
+                self.emit_array_release(
+                    (argument_slot, argument_count),
+                    (RAX_REGISTER, RDX_REGISTER),
+                );
+            }
             self.code_assembler.emit_float_from_bits(0, RAX_REGISTER);
             self.code_assembler.emit_jump(ready_label);
             self.code_assembler.end_cold_code();

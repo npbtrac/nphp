@@ -3373,6 +3373,11 @@ impl CallFailure {
     }
 }
 
+/// How many values a call of one of nphp's own functions may have to be
+/// made with no list of them: it takes them out of their slots
+/// (`call_found` in `script_interpreter.rs`).
+pub const MAX_MOVED_ARGUMENTS: usize = 4;
+
 /// The functions nphp has of its own, as a call by name finds them: a
 /// function the script declares is found by its index (0 and up).
 pub const RAND_FUNCTION: i64 = -1;

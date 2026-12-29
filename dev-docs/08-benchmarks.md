@@ -2142,6 +2142,27 @@ own):
   on `main` (1,809 against 1,771 KiB); one without is as large as before
   (233.8 KiB).
 
+**Temporary values let go of a variable's array** (Dec 29, 2026;
+[06-memory-design.md](06-memory-design.md) says why). A comparison, a
+condition or a call that held one until it ran again made the next write
+copy the array, and gave an emptied one a wrong next key. What it costs,
+old build against new, the fastest of 5 runs in turn:
+
+- the programs compiled from the parts of epic 18 are the same, byte for
+  byte, and take the same time; interpreted they take from
+  2% less to 2% more, `nested-arrays.php` 4% more by where the compiler
+  put its steps, and `script-epic-18.php` the same (973 ms);
+- `script-epic-19.php`, whose calls through names may give an array, takes
+  3% longer interpreted (551 for 536 ms) and 2% compiled (265 for 259);
+- interpreter mode holds up to 170 KiB more, some 40 in most parts, as it
+  is larger; compiled programs hold the same, but for that of
+  `script-epic-19.php`, 628 KiB for 556;
+- a compiled program with `eval` maps 9 KiB more to run
+  (`keep_eval_program`).
+
+Tried and left: letting go of strings too. The next one then asks for its
+room again, and `script-epic-19.php` took 10% longer compiled.
+
 ### Epic 19: functions (`comparison/parts-epic-19/`)
 
 Measured on Dec 24, 2026, after stories 1, 2 and 6 of epic 19 (#129),

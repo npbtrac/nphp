@@ -36,21 +36,23 @@ use crate::shared_variables::{
     SharedScope, SharedSlotMap, list_given_slots, list_shared_variables, mark_shared_variables,
 };
 use crate::value_rules::{
-    ARRAY_CALL_FUNCTION, ArithmeticOperator, COUNT_ARGUMENTS_FUNCTION, COUNT_FUNCTION, CastKind,
-    ComparisonOperator, FIRST_ARRAY_FUNCTION, FIRST_KEY_FUNCTION, FIRST_VALUE_FUNCTION, FindKind,
-    HAS_KEY_FUNCTION, IN_ARRAY_FUNCTION, INI_ALTER_FUNCTION, INI_RESTORE_FUNCTION,
-    INI_SET_FUNCTION, IS_LIST_FUNCTION, KEY_EXISTS_FUNCTION, KeyUse, LAST_KEY_FUNCTION,
-    LAST_VALUE_FUNCTION, LIST_ARGUMENTS_FUNCTION, MERSENNE_RAND_FUNCTION, NAMED_KEY_FUNCTION,
-    NAMED_SEARCH_FUNCTION, NumberValue, OWN_FUNCTION_ITEMS, OffsetReadKind, PICK_KEYS_FUNCTION,
-    PRODUCT_FUNCTION, ParameterPlace, PointerUse, READ_ARGUMENT_FUNCTION,
-    REGISTER_SHUTDOWN_FUNCTION, SEARCH_FUNCTION, SET_HANDLER_FUNCTION, SIZE_FUNCTION,
-    SPREAD_ARRAY_CALL, SPREAD_CALL, SUM_FUNCTION, ScopeUse, StepDirection, TIME_LIMIT_FUNCTION,
-    TextNumber, UNSET_KEY_FUNCTION, UNSET_SEARCH_FUNCTION, USER_CALL_FUNCTION, ValueBuffer,
-    ValueView, cast_value, check_own_count, combine_text_bytes, compare_values, compute_arithmetic,
-    find_array_key, find_given_name, find_named_number, find_own_default, find_own_name,
-    find_own_place, format_value, is_array_function, is_integer_range, is_listed_name,
-    is_number_function, is_text_operation, measure_text_operation, parse_numeric_text,
-    reads_values_late, test_condition,
+    ARRAY_CALL_FUNCTION, ArithmeticOperator, COMPACT_FUNCTION, CONSTANT_FUNCTION,
+    COUNT_ARGUMENTS_FUNCTION, COUNT_FUNCTION, CastKind, ComparisonOperator,
+    DEFINED_VARIABLES_FUNCTION, FIRST_ARRAY_FUNCTION, FIRST_KEY_FUNCTION, FIRST_VALUE_FUNCTION,
+    FindKind, GREATEST_FUNCTION, GREATEST_PAIR_FUNCTION, HAS_KEY_FUNCTION, IN_ARRAY_FUNCTION,
+    INI_ALTER_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, IS_LIST_FUNCTION,
+    KEY_EXISTS_FUNCTION, KeyUse, LAST_KEY_FUNCTION, LAST_VALUE_FUNCTION, LEAST_FUNCTION,
+    LEAST_PAIR_FUNCTION, LIST_ARGUMENTS_FUNCTION, LIST_VALUES_FUNCTION, MAX_MOVED_ARGUMENTS,
+    MERSENNE_RAND_FUNCTION, NAMED_KEY_FUNCTION, NAMED_SEARCH_FUNCTION, NumberValue,
+    OWN_FUNCTION_ITEMS, OffsetReadKind, PICK_KEYS_FUNCTION, PRODUCT_FUNCTION, ParameterPlace,
+    PointerUse, READ_ARGUMENT_FUNCTION, REGISTER_SHUTDOWN_FUNCTION, SEARCH_FUNCTION,
+    SET_HANDLER_FUNCTION, SIZE_FUNCTION, SPREAD_ARRAY_CALL, SPREAD_CALL, SUM_FUNCTION, ScopeUse,
+    StepDirection, TIME_LIMIT_FUNCTION, TextNumber, UNSET_KEY_FUNCTION, UNSET_SEARCH_FUNCTION,
+    USER_CALL_FUNCTION, ValueBuffer, ValueView, cast_value, check_own_count, combine_text_bytes,
+    compare_values, compute_arithmetic, find_array_key, find_given_name, find_named_number,
+    find_own_default, find_own_name, find_own_place, format_value, is_array_function,
+    is_integer_range, is_listed_name, is_number_function, is_text_operation,
+    measure_text_operation, parse_numeric_text, reads_values_late, test_condition,
 };
 #[cfg(not(nphp_runtime))]
 use crate::value_rules::{
@@ -306,6 +308,22 @@ pub struct CheckedPlace {
     pub line_number: u32,
 }
 
+/// What [`CodeInstruction::UnsetSlot`] may leave in its slot, when the slot
+/// is written before it is read again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum UnsetKind {
+    /// Nothing: `unset($name)`.
+    WholeValue,
+    /// A small list of its own, with no value in it, for the next call to
+    /// fill.
+    KeepsRoom,
+    /// That, and in a compiled program a string, whose room the next one
+    /// takes: only an array must go
+    /// ([`BlockCompiler::release_held_values`]).
+    KeepsText,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodeInstruction {
     /// Prints text outside the tags: the program's text item `text_index`.
@@ -497,12 +515,11 @@ pub enum CodeInstruction {
         source_operand: ValueOperand,
     },
     /// `unset($name)`: the variable has no value any more. For a variable
-    /// of a copied body, when the body ends (`keeps_room`), which is
-    /// written before it is read again: a small list of its own may stay
-    /// there with no value in it, for the next call to fill.
+    /// of a copied body, when the body ends, and for a temporary value
+    /// that may hold a variable's array, `unset_kind` says what may stay.
     UnsetSlot {
         variable_slot: u32,
-        keeps_room: bool,
+        unset_kind: UnsetKind,
     },
     /// `unset($$name)`: the variable of the frame `frame_index` whose name
     /// is the text of `name_operand`, if there is one.
@@ -1706,7 +1723,7 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
                 None => Some(&mut script_program.unset_scope),
             };
             if let Some(unset_scope) = unset_scope {
-                unset_scope.changes_in_place = true;
+                unset_scope.note_array_change();
             }
         }
     }
@@ -1879,7 +1896,7 @@ fn create_shared_step(code_instruction: CodeInstruction, variable_slot: u32) -> 
         },
         CodeInstruction::UnsetByName { .. } => CodeInstruction::UnsetSlot {
             variable_slot,
-            keeps_room: false,
+            unset_kind: UnsetKind::WholeValue,
         },
         other_instruction => other_instruction,
     }
@@ -2419,6 +2436,12 @@ struct BlockCompiler {
     /// being compiled; `None` in a program that writes no element of such
     /// a variable ([`ScriptProgram::changes_named_items`]).
     named_read_slots: Option<Vec<u32>>,
+    /// The temporary slots that may hold an array a variable holds too,
+    /// written in the statement being compiled: such an array would be
+    /// copied when it is written ([`Self::note_held_value`]).
+    held_value_slots: Vec<u32>,
+    /// Those of them whose array was made there, with such values in it.
+    built_value_slots: Vec<u32>,
     /// What each value of the program may call, when it makes closures.
     #[cfg(not(nphp_runtime))]
     closure_sources: Option<Rc<crate::closure_sources::ClosureSources>>,
@@ -3714,6 +3737,7 @@ fn create_inline_body(
     block_compiler.written_names = Some(Rc::clone(&function_body.variable_names));
     // The body runs in its callers' scopes too.
     block_compiler.unset_scope.changes_in_place = may_change_in_place || *is_nesting;
+    block_compiler.unset_scope.changes_arrays = may_change_in_place || *is_nesting;
     #[cfg(not(nphp_runtime))]
     {
         block_compiler.source_scope = Some(function_index as u32);
@@ -4022,7 +4046,7 @@ fn create_inline_body(
             released_slot < variable_count
                 || !instruction_items.contains(&CodeInstruction::UnsetSlot {
                     variable_slot: released_slot,
-                    keeps_room: false,
+                    unset_kind: UnsetKind::WholeValue,
                 })
         });
     }
@@ -5564,10 +5588,10 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
         },
         CodeInstruction::UnsetSlot {
             variable_slot,
-            keeps_room,
+            unset_kind,
         } => CodeInstruction::UnsetSlot {
             variable_slot: copied_call.move_slot(variable_slot),
-            keeps_room,
+            unset_kind,
         },
         other_instruction => other_instruction,
     }
@@ -6813,6 +6837,7 @@ impl BlockCompiler {
                 change_target(self.instruction_items[last_index], target_slot)
         {
             self.instruction_items[last_index] = retargeted_instruction;
+            self.move_held_value(return_slot, target_slot);
             // A stack trace shows the call's values when the check refuses
             // what the body gives.
             let target_operand = ValueOperand::SlotValue(target_slot);
@@ -6846,6 +6871,7 @@ impl BlockCompiler {
                 target_slot,
                 source_slot,
             };
+            self.move_held_value(return_slot, target_slot);
             if self.known_types.is_watching {
                 self.note_types(self.instruction_items[last_index]);
             }
@@ -6918,6 +6944,7 @@ impl BlockCompiler {
                 change_target(self.instruction_items[check_index - 1], target_slot)
         {
             self.instruction_items[check_index - 1] = retargeted_instruction;
+            self.move_held_value(source_slot, target_slot);
             if let CodeInstruction::CheckType {
                 source_operand,
                 is_moved,
@@ -7080,17 +7107,21 @@ impl BlockCompiler {
     fn release_body_values(&mut self, released_slots: &[u32], moved_slot: Option<u32>) {
         for &released_slot in released_slots {
             // One whose value was moved to the caller holds nothing.
-            if moved_slot == Some(released_slot) {
-                continue;
+            if moved_slot != Some(released_slot) {
+                self.emit_slot_end(released_slot, UnsetKind::KeepsRoom);
             }
-            self.emit_instruction(
-                CodeInstruction::UnsetSlot {
-                    variable_slot: released_slot,
-                    keeps_room: true,
-                },
-                InstructionPlace::default(),
-            );
         }
+    }
+
+    #[inline(never)]
+    fn emit_slot_end(&mut self, variable_slot: u32, unset_kind: UnsetKind) {
+        self.emit_instruction(
+            CodeInstruction::UnsetSlot {
+                variable_slot,
+                unset_kind,
+            },
+            InstructionPlace::default(),
+        );
     }
 
     /// The default value of a parameter (a function and the parameter, by
@@ -7244,6 +7275,7 @@ impl BlockCompiler {
             };
             self.emit_closure_step(value_slot, closure_step, 0);
         }
+        self.forget_taken_values(first_slot, closure_creation.value_items.len() as u32);
         self.emit_closure_step(
             target_slot,
             ClosureStep::CreateClosure {
@@ -7315,7 +7347,7 @@ impl BlockCompiler {
             self.emit_instruction(
                 CodeInstruction::UnsetSlot {
                     variable_slot: checked_slot,
-                    keeps_room: false,
+                    unset_kind: UnsetKind::WholeValue,
                 },
                 InstructionPlace::default(),
             );
@@ -7394,7 +7426,7 @@ impl BlockCompiler {
             self.emit_instruction(
                 CodeInstruction::UnsetSlot {
                     variable_slot,
-                    keeps_room: false,
+                    unset_kind: UnsetKind::WholeValue,
                 },
                 InstructionPlace::default(),
             );
@@ -9170,6 +9202,7 @@ impl BlockCompiler {
         self.may_limit_time = true;
         self.is_general_call = true;
         let start_index = self.instruction_items.len();
+        let held_count = self.held_value_slots.len();
         let mut branch_start = self.enter_branch();
         let callee_slot = self.allocate_temporary();
         let name_compiled = if self.is_name_changing(argument_items) {
@@ -9202,6 +9235,13 @@ impl BlockCompiler {
             },
             create_place(line_number, [0, 0]),
         );
+        // The calls of the likely functions have none of its values.
+        let gives_held = self.held_value_slots.contains(&target_slot);
+        self.forget_held_value(target_slot);
+        self.release_held_values(held_count);
+        if gives_held {
+            self.keep_held_value(target_slot);
+        }
         self.leave_branch(&mut branch_start);
         self.is_general_call = false;
         self.general_count += self.instruction_items.len() - start_index;
@@ -9596,7 +9636,7 @@ impl BlockCompiler {
             self.emit_instruction(
                 CodeInstruction::UnsetSlot {
                     variable_slot: argument_slot + place_index,
-                    keeps_room: false,
+                    unset_kind: UnsetKind::WholeValue,
                 },
                 InstructionPlace::default(),
             );
@@ -10074,6 +10114,8 @@ impl BlockCompiler {
             static_start_items: Vec::new(),
             is_arriving_code: false,
             named_read_slots: None,
+            held_value_slots: Vec::new(),
+            built_value_slots: Vec::new(),
             known_array_items: Vec::new(),
             keeps_known_arrays: false,
             root_assign_slot: None,
@@ -10090,6 +10132,8 @@ impl BlockCompiler {
         #[cfg(not(nphp_runtime))]
         self.walk_slot_map.clear();
         self.known_types.forget_all();
+        self.held_value_slots.clear();
+        self.built_value_slots.clear();
         CodeBlock {
             instruction_items: core::mem::take(&mut self.instruction_items),
             place_items: core::mem::take(&mut self.place_items),
@@ -10279,12 +10323,398 @@ impl BlockCompiler {
         if self.known_types.is_watching {
             self.note_types(code_instruction);
         }
+        self.note_held_value(code_instruction);
         #[cfg(not(nphp_runtime))]
         self.extension_needs
             .note_instruction(code_instruction, &self.constant_items);
         self.instruction_items.push(code_instruction);
         self.place_items.push(instruction_place);
         self.instruction_items.len() - 1
+    }
+
+    /// Keeps which temporary values may hold an array that a variable holds
+    /// too, in a scope that changes arrays where they are: PHP lets go of
+    /// such a value where it is used, and a write to the variable finds it
+    /// alone ([`Self::release_held_values`]). An element that was read is
+    /// none of them: it is held until the same place runs again.
+    #[inline(never)]
+    fn note_held_value(&mut self, code_instruction: CodeInstruction) {
+        let (target_slot, source_operand) = match code_instruction {
+            CodeInstruction::CopyValue {
+                target_slot,
+                source_operand,
+            }
+            | CodeInstruction::CheckType {
+                target_slot,
+                source_operand,
+                ..
+            }
+            | CodeInstruction::CastValue {
+                cast_kind: CastKind::ArrayItems,
+                target_slot,
+                source_operand,
+            }
+            | CodeInstruction::AddElement {
+                target_slot,
+                source_operand,
+                ..
+            }
+            | CodeInstruction::SetPlace {
+                target_slot,
+                source_operand,
+                ..
+            } => (target_slot, Some(source_operand)),
+            CodeInstruction::SpreadArray {
+                target_slot,
+                source_operand: ValueOperand::SlotValue(source_slot),
+                ..
+            } if self.holds_variable_array(source_slot) => (target_slot, None),
+            CodeInstruction::FinishCall { target_slot, .. }
+            | CodeInstruction::CallFound { target_slot, .. }
+            | CodeInstruction::CallNamed { target_slot, .. }
+            | CodeInstruction::EvalCode { target_slot, .. }
+            | CodeInstruction::IncludePath { target_slot, .. }
+            | CodeInstruction::IncludeFile { target_slot, .. }
+            | CodeInstruction::ReadByName {
+                target_slot,
+                is_taken: false,
+                ..
+            } => (target_slot, None),
+            CodeInstruction::MoveValue {
+                target_slot,
+                source_slot,
+            } => {
+                self.move_held_value(source_slot, target_slot);
+                return;
+            }
+            // An array stops the script there, or is added to another, or
+            // is made a string with a warning: what isn't known to be one
+            // needs no step of its own to be let go of.
+            CodeInstruction::ArithmeticValue {
+                left_operand,
+                right_operand,
+                ..
+            }
+            | CodeInstruction::JoinValues {
+                left_operand,
+                right_operand,
+                ..
+            } => {
+                for value_operand in [left_operand, right_operand] {
+                    if let ValueOperand::SlotValue(value_slot) = value_operand
+                        && self.known_types.find_slot_types(value_slot) != TypeSet::ARRAY_TYPE
+                    {
+                        self.forget_held_value(value_slot);
+                    }
+                }
+                return;
+            }
+            CodeInstruction::UnsetSlot { variable_slot, .. } => {
+                self.forget_held_value(variable_slot);
+                return;
+            }
+            CodeInstruction::CallArray {
+                target_slot,
+                function_place,
+                call_bits,
+                argument_items,
+                ..
+            } => {
+                self.forget_short_values(call_bits, argument_items);
+                // A list with no gap is what it gives itself.
+                if FIRST_ARRAY_FUNCTION - i64::from(function_place) == LIST_VALUES_FUNCTION {
+                    self.keep_held_value(target_slot);
+                }
+                return;
+            }
+            CodeInstruction::CallExtension {
+                call_bits,
+                argument_items,
+                ..
+            } => {
+                self.forget_short_values(call_bits, argument_items);
+                return;
+            }
+            _ => {
+                self.forget_moved_value(code_instruction);
+                return;
+            }
+        };
+        let may_share = match source_operand {
+            Some(ValueOperand::SlotValue(source_slot)) => {
+                (!self.is_temporary_slot(source_slot) || self.holds_variable_array(source_slot))
+                    && self.may_hold_array(source_slot)
+            }
+            Some(_) => false,
+            None => self.may_hold_array(target_slot),
+        };
+        if may_share {
+            match code_instruction {
+                CodeInstruction::AddElement { .. } | CodeInstruction::SetPlace { .. } => {
+                    self.keep_built_value(target_slot);
+                }
+                _ => self.keep_held_value(target_slot),
+            }
+        }
+        self.forget_moved_value(code_instruction);
+    }
+
+    /// Forgets the value an instruction takes out of its temporary slot,
+    /// which holds nothing after it.
+    #[inline(never)]
+    fn forget_moved_value(&mut self, code_instruction: CodeInstruction) {
+        let moved_operand = match code_instruction {
+            CodeInstruction::CheckType {
+                target_slot,
+                source_operand,
+                is_moved: true,
+                ..
+            } if source_operand != ValueOperand::SlotValue(target_slot) => source_operand,
+            CodeInstruction::AddElement {
+                source_operand,
+                is_moved: true,
+                ..
+            }
+            | CodeInstruction::SetPlace {
+                source_operand,
+                is_moved: true,
+                ..
+            }
+            | CodeInstruction::StartWalk {
+                source_operand,
+                is_moved: true,
+                ..
+            }
+            | CodeInstruction::CountItems {
+                source_operand,
+                is_moved: true,
+                ..
+            } => source_operand,
+            CodeInstruction::WriteOffset {
+                stored_operand,
+                is_moved: true,
+                ..
+            }
+            | CodeInstruction::ChangePath {
+                stored_operand,
+                is_moved: true,
+                ..
+            } if stored_operand != StoredOperand::NO_VALUE => stored_operand.find_operand(),
+            // One past the function's parameters is only looked at.
+            CodeInstruction::PassArgument {
+                function_index,
+                argument_index,
+                argument_operand,
+                is_moved: true,
+            } if self.called_function_items[function_index as usize]
+                .as_ref()
+                .is_some_and(|called_function| {
+                    (argument_index as usize) < called_function.parameter_names.len()
+                }) =>
+            {
+                argument_operand
+            }
+            _ => return,
+        };
+        if let ValueOperand::SlotValue(moved_slot) = moved_operand {
+            self.forget_held_value(moved_slot);
+        }
+    }
+
+    /// Forgets the temporary values a short call lets go of, those of
+    /// `call_bits`.
+    #[inline(never)]
+    fn forget_short_values(
+        &mut self,
+        call_bits: u8,
+        argument_items: [PartOperand; SHORT_ARGUMENT_COUNT],
+    ) {
+        for (argument_index, argument_item) in argument_items.into_iter().enumerate() {
+            if call_bits >> argument_index & 1 != 0
+                && let Some(moved_slot) = argument_item.find_slot()
+            {
+                self.forget_held_value(moved_slot);
+            }
+        }
+    }
+
+    /// Forgets the values of the `value_count` slots from `first_slot`,
+    /// which a call or a closure took.
+    #[inline(never)]
+    fn forget_taken_values(&mut self, first_slot: u32, value_count: u32) {
+        for taken_slot in first_slot..first_slot + value_count {
+            self.forget_held_value(taken_slot);
+        }
+    }
+
+    /// Adds a slot to those [`Self::release_held_values`] lets go of.
+    #[inline(never)]
+    fn keep_held_value(&mut self, held_slot: u32) {
+        self.built_value_slots
+            .retain(|&built_slot| built_slot != held_slot);
+        if self.is_temporary_slot(held_slot)
+            && held_slot != NO_RESULT_SLOT
+            && self.unset_scope.may_change_arrays()
+            && !self.held_value_slots.contains(&held_slot)
+        {
+            self.held_value_slots.push(held_slot);
+        }
+    }
+
+    /// The same for one whose array is made there. Another way through the
+    /// code may leave a variable's own array in it.
+    #[inline(never)]
+    fn keep_built_value(&mut self, held_slot: u32) {
+        if !self.held_value_slots.contains(&held_slot) {
+            self.keep_held_value(held_slot);
+            self.built_value_slots.push(held_slot);
+        }
+    }
+
+    /// The value of `source_slot` is in `target_slot` from now on.
+    #[inline(never)]
+    fn move_held_value(&mut self, source_slot: u32, target_slot: u32) {
+        if self.holds_variable_array(source_slot) {
+            let is_built = self.built_value_slots.contains(&source_slot);
+            self.forget_held_value(source_slot);
+            if is_built {
+                self.keep_built_value(target_slot);
+            } else {
+                self.keep_held_value(target_slot);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn forget_held_value(&mut self, held_slot: u32) {
+        for slot_items in [&mut self.held_value_slots, &mut self.built_value_slots] {
+            slot_items.retain(|&value_slot| value_slot != held_slot);
+        }
+    }
+
+    /// The arrays made since the first `start_count` values were held stay
+    /// where they are, for the next turn of a loop to fill again: they were
+    /// made to be taken apart, so variables have what is in them.
+    #[inline(never)]
+    fn leave_built_values(&mut self, start_count: usize) {
+        let built_slots = core::mem::take(&mut self.built_value_slots);
+        let mut value_index = 0;
+        self.held_value_slots.retain(|held_slot| {
+            value_index += 1;
+            value_index <= start_count || !built_slots.contains(held_slot)
+        });
+    }
+
+    /// Whether a temporary value may hold a variable's array: one of
+    /// those, or what was read by name, which goes on its own
+    /// ([`Self::release_named_reads`]).
+    #[inline(never)]
+    fn holds_variable_array(&self, value_slot: u32) -> bool {
+        self.held_value_slots.contains(&value_slot)
+            || self
+                .named_read_slots
+                .as_ref()
+                .is_some_and(|read_slots| read_slots.contains(&value_slot))
+    }
+
+    /// Whether the slot is that of a temporary value: in the script's own
+    /// frame, those of `static` variables come after its variables.
+    fn is_temporary_slot(&self, value_slot: u32) -> bool {
+        let is_script_frame = !self.is_compiling_body && self.current_frame_index == 0;
+        value_slot >= self.variable_count && !(is_script_frame && value_slot < self.outside_end)
+    }
+
+    #[inline(never)]
+    fn may_hold_array(&self, value_slot: u32) -> bool {
+        !self
+            .known_types
+            .find_slot_types(value_slot)
+            .find_shared_types(TypeSet::ARRAY_TYPE)
+            .is_empty_set()
+    }
+
+    /// Lets go of the arrays temporary values hold, but for the first
+    /// `start_count`: what was held before.
+    #[inline(never)]
+    fn release_held_values(&mut self, start_count: usize) {
+        if self.held_value_slots.len() > start_count {
+            for held_slot in self.held_value_slots.split_off(start_count) {
+                self.emit_slot_end(held_slot, UnsetKind::KeepsText);
+            }
+        }
+    }
+
+    /// Lets go of the arrays temporary values hold before a `return`, but
+    /// for the one it gives. The code after it, which other ways reach, lets
+    /// go of the same values.
+    #[inline(never)]
+    fn release_before_return(&mut self, return_operand: ValueOperand) {
+        let held_slots = self.held_value_slots.clone();
+        let built_slots = self.built_value_slots.clone();
+        for &held_slot in &held_slots {
+            if return_operand != ValueOperand::SlotValue(held_slot) {
+                self.emit_slot_end(held_slot, UnsetKind::KeepsText);
+            }
+        }
+        self.held_value_slots = held_slots;
+        self.built_value_slots = built_slots;
+    }
+
+    /// Lets go of what a condition holds before its jump, whichever way
+    /// that goes: the operand to jump on, `condition_operand` itself when
+    /// that isn't let go of.
+    #[inline(never)]
+    fn settle_held_condition(
+        &mut self,
+        start_count: usize,
+        condition_operand: ValueOperand,
+        line_number: u32,
+    ) -> ValueOperand {
+        let mut settled_operand = condition_operand;
+        if let ValueOperand::SlotValue(checked_slot) = condition_operand
+            && self
+                .held_value_slots
+                .iter()
+                .skip(start_count)
+                .any(|&held_slot| held_slot == checked_slot)
+        {
+            let condition_slot = self.allocate_temporary();
+            self.emit_instruction(
+                CodeInstruction::CastValue {
+                    cast_kind: CastKind::BooleanValue,
+                    target_slot: condition_slot,
+                    source_operand: condition_operand,
+                },
+                create_place(line_number, [0, 0]),
+            );
+            settled_operand = ValueOperand::SlotValue(condition_slot);
+        }
+        self.release_held_values(start_count);
+        settled_operand
+    }
+
+    /// Lets go of what a comparison held both where the jump on it goes on
+    /// and where it goes: the two stay one step, which often compares
+    /// without making the string it compares. Gives the jump to aim.
+    #[inline(never)]
+    fn release_around_jump(&mut self, jump_index: usize, start_count: usize) -> usize {
+        let Some(released_slots) = self
+            .held_value_slots
+            .get(start_count..)
+            .filter(|held_slots| !held_slots.is_empty())
+            .map(<[u32]>::to_vec)
+        else {
+            return jump_index;
+        };
+        self.release_held_values(start_count);
+        let next_jump = self.emit_jump();
+        self.patch_jump_here(jump_index);
+        for released_slot in released_slots {
+            self.emit_slot_end(released_slot, UnsetKind::KeepsText);
+        }
+        let taken_jump = self.emit_jump();
+        self.patch_jump_here(next_jump);
+        taken_jump
     }
 
     /// A step on a variable found by its name, whose name is one
@@ -10360,7 +10790,7 @@ impl BlockCompiler {
             (CodeInstruction::UnsetByName { .. }, Some(variable_slot)) if is_script_frame => {
                 CodeInstruction::UnsetSlot {
                     variable_slot,
-                    keeps_room: false,
+                    unset_kind: UnsetKind::WholeValue,
                 }
             }
             (CodeInstruction::UnsetByName { .. }, Some(global_slot)) => {
@@ -10761,7 +11191,13 @@ impl BlockCompiler {
                 let mut missing_jumps = Vec::new();
                 for checked_value in checked_items {
                     let read_count = self.count_named_reads();
+                    let held_count = self.held_value_slots.len();
                     let checked_operand = self.compile_checked(checked_value);
+                    if !matches!(checked_operand, ValueOperand::SlotValue(checked_slot)
+                        if self.held_value_slots.contains(&checked_slot))
+                    {
+                        self.release_held_values(held_count);
+                    }
                     match self.release_held_value(read_count, checked_operand, true) {
                         Some(condition_operand) => {
                             missing_jumps.push(self.emit_instruction(
@@ -10827,13 +11263,15 @@ impl BlockCompiler {
                         InstructionPlace::default(),
                     )];
                 }
+                let held_count = self.held_value_slots.len();
                 let (left_compiled, right_compiled) =
                     self.compile_sides(left_value, right_value, *line_number);
-                vec![self.emit_compare_jump(
+                let jump_index = self.emit_compare_jump(
                     (*comparison_operator, jump_when),
                     (left_compiled, right_compiled),
                     *line_number,
-                )]
+                );
+                vec![self.release_around_jump(jump_index, held_count)]
             }
             // Let go of before the jump, whichever way it goes.
             ScriptExpression::VariableByName { line_number, .. }
@@ -10864,8 +11302,13 @@ impl BlockCompiler {
                 let start_index = self.instruction_items.len();
                 let temporary_start = self.slot_count;
                 let read_count = self.count_named_reads();
+                let held_count = self.held_value_slots.len();
                 let compiled_value = self.compile_condition(condition_value);
-                let condition_operand = compiled_value.value_operand;
+                let condition_operand = self.settle_held_condition(
+                    held_count,
+                    compiled_value.value_operand,
+                    find_expression_line(condition_value),
+                );
                 if let ScriptExpression::ReadOffset { .. } = condition_value {
                     self.release_named_reads(read_count, None);
                 }
@@ -11483,8 +11926,14 @@ impl BlockCompiler {
 
     fn compile_statement(&mut self, script_statement: &ScriptStatement) {
         let read_count = self.count_named_reads();
+        let held_count = self.held_value_slots.len();
         self.compile_plain_statement(script_statement);
         debug_assert!(self.late_read_items.is_empty(), "a read nothing waits for");
+        // What a `return` holds is let go of before it.
+        if let ScriptStatement::ReturnValue { .. } = script_statement {
+            self.held_value_slots.truncate(held_count);
+        }
+        self.release_held_values(held_count);
         self.release_named_reads(read_count, None);
     }
 
@@ -11593,7 +12042,7 @@ impl BlockCompiler {
                 // start; goto condition; body: ...; step; condition: if
                 // left < right goto body. One jump per turn of the loop.
                 for start_expression in start_items {
-                    self.compile_effect(start_expression);
+                    self.compile_loop_step(start_expression);
                 }
                 // With no condition, the body is next.
                 let start_jump = (!condition_items.is_empty()).then(|| self.emit_jump());
@@ -11618,7 +12067,7 @@ impl BlockCompiler {
                 self.compile_statement_list(body_list);
                 let leave_jumps = self.end_loop_body();
                 for step_expression in step_items {
-                    self.compile_effect(step_expression);
+                    self.compile_loop_step(step_expression);
                 }
                 self.leave_branch(&mut branch_start);
                 if let Some(start_jump) = start_jump {
@@ -11631,7 +12080,7 @@ impl BlockCompiler {
                     None => (None, &[][..]),
                 };
                 for condition_value in first_conditions {
-                    self.compile_effect(condition_value);
+                    self.compile_loop_step(condition_value);
                 }
                 self.compile_loop_end(last_condition, body_index, *line_number);
                 self.land_jumps(leave_jumps);
@@ -11758,6 +12207,7 @@ impl BlockCompiler {
                     // It may be copied into the frame that calls it.
                     self.release_named_reads(0, Some(return_operand));
                 }
+                self.release_before_return(return_operand);
                 self.emit_instruction(
                     if self.is_compiling_body {
                         CodeInstruction::ReturnValue { return_operand }
@@ -11869,7 +12319,7 @@ impl BlockCompiler {
         self.emit_instruction(
             CodeInstruction::UnsetSlot {
                 variable_slot: reference_slot,
-                keeps_room: false,
+                unset_kind: UnsetKind::WholeValue,
             },
             InstructionPlace::default(),
         );
@@ -12630,7 +13080,7 @@ impl BlockCompiler {
                 self.emit_instruction(
                     CodeInstruction::UnsetSlot {
                         variable_slot: source_slot,
-                        keeps_room: false,
+                        unset_kind: UnsetKind::WholeValue,
                     },
                     InstructionPlace::default(),
                 );
@@ -12663,7 +13113,7 @@ impl BlockCompiler {
         self.emit_instruction(
             CodeInstruction::UnsetSlot {
                 variable_slot: value_slot,
-                keeps_room: false,
+                unset_kind: UnsetKind::WholeValue,
             },
             InstructionPlace::default(),
         );
@@ -12705,7 +13155,9 @@ impl BlockCompiler {
                 return;
             }
         }
+        let held_count = self.held_value_slots.len();
         let mut source_compiled = self.compile_value(source_value);
+        self.leave_built_values(held_count);
         if target_slot.is_none()
             && source_compiled.read_line == 0
             && let ValueOperand::SlotValue(source_slot) = source_compiled.value_operand
@@ -13617,7 +14069,7 @@ impl BlockCompiler {
             } else {
                 CodeInstruction::UnsetSlot {
                     variable_slot: list_slot,
-                    keeps_room: false,
+                    unset_kind: UnsetKind::WholeValue,
                 }
             },
             InstructionPlace::default(),
@@ -13875,6 +14327,7 @@ impl BlockCompiler {
             }
             return jump_items;
         }
+        let held_count = self.held_value_slots.len();
         let case_compiled = self.compile_waiting_value(case_value);
         self.settle_late_reads(&[Some(subject_compiled), Some(case_compiled)]);
         self.emit_case_jump(
@@ -13882,6 +14335,7 @@ impl BlockCompiler {
             subject_compiled,
             (case_compiled, case_line),
         )
+        .map(|jump_index| self.release_around_jump(jump_index, held_count))
         .into_iter()
         .collect()
     }
@@ -14051,7 +14505,7 @@ impl BlockCompiler {
                 self.emit_instruction(
                     CodeInstruction::UnsetSlot {
                         variable_slot: *variable_slot as u32,
-                        keeps_room: false,
+                        unset_kind: UnsetKind::WholeValue,
                     },
                     InstructionPlace::default(),
                 );
@@ -14153,6 +14607,15 @@ impl BlockCompiler {
             (PathAction::RemoveItem, None, line_number),
             NO_RESULT_SLOT,
         );
+    }
+
+    /// An expression of a `for` whose value isn't used: what it holds goes
+    /// before the loop goes on.
+    #[inline(never)]
+    fn compile_loop_step(&mut self, script_expression: &ScriptExpression) {
+        let held_count = self.held_value_slots.len();
+        self.compile_effect(script_expression);
+        self.release_held_values(held_count);
     }
 
     /// An expression whose value isn't used.
@@ -14957,6 +15420,15 @@ impl BlockCompiler {
                 if let Some(own_number) = late_number {
                     self.emit_own_number(own_number, callee_slot);
                 }
+                // One of nphp's own functions takes its values.
+                if argument_count <= MAX_MOVED_ARGUMENTS as u32
+                    && own_number.is_some_and(|own_number| {
+                        own_number < 0
+                            && !matches!(own_number, USER_CALL_FUNCTION | ARRAY_CALL_FUNCTION)
+                    })
+                {
+                    self.forget_taken_values(argument_slot, argument_count);
+                }
                 self.emit_instruction(
                     CodeInstruction::CallFound {
                         target_slot,
@@ -14966,6 +15438,9 @@ impl BlockCompiler {
                     },
                     create_place(*line_number, [0, 0]),
                 );
+                if own_number.is_some_and(|own_number| !may_give_held(own_number, argument_count)) {
+                    self.forget_held_value(target_slot);
+                }
                 self.release_shared_values(argument_items, argument_slot);
             }
             ScriptExpression::CreateClosure(closure_creation) => {
@@ -16999,7 +17474,7 @@ impl BlockCompiler {
         self.emit_instruction(
             CodeInstruction::UnsetSlot {
                 variable_slot: container_slot,
-                keeps_room: false,
+                unset_kind: UnsetKind::WholeValue,
             },
             InstructionPlace::default(),
         );
@@ -17620,7 +18095,7 @@ impl BlockCompiler {
             self.emit_instruction(
                 CodeInstruction::UnsetSlot {
                     variable_slot: container_slot,
-                    keeps_room: false,
+                    unset_kind: UnsetKind::WholeValue,
                 },
                 InstructionPlace::default(),
             );
@@ -18992,6 +19467,26 @@ pub fn find_array_types(function_number: i64) -> TypeSet {
     }
 }
 
+/// Whether one of nphp's own functions may give an array a variable holds:
+/// one of its values, or an array with them in it. An element of an array
+/// is none ([`BlockCompiler::note_held_value`]).
+fn may_give_held(own_number: i64, argument_count: u32) -> bool {
+    match own_number {
+        LEAST_FUNCTION | GREATEST_FUNCTION => argument_count > 1,
+        LEAST_PAIR_FUNCTION
+        | GREATEST_PAIR_FUNCTION
+        | USER_CALL_FUNCTION
+        | ARRAY_CALL_FUNCTION
+        | READ_ARGUMENT_FUNCTION
+        | LIST_ARGUMENTS_FUNCTION
+        | COMPACT_FUNCTION
+        | DEFINED_VARIABLES_FUNCTION
+        | CONSTANT_FUNCTION
+        | LIST_VALUES_FUNCTION => true,
+        _ => false,
+    }
+}
+
 /// Whether an expression is the call of a look (`array_looks.rs`).
 #[cfg(not(nphp_runtime))]
 fn is_look_call(script_expression: &ScriptExpression) -> bool {
@@ -19581,6 +20076,16 @@ pub fn list_shown_slots<'site>(
         ValueOperand::SlotValue(slot_index) if Some(slot_index) != own_slot => Some(slot_index),
         _ => None,
     })
+}
+
+// After the others: the build profile knows a method by the place of its
+// `impl` in the file.
+impl UnsetKind {
+    /// Whether the room of a small list may stay.
+    #[inline(always)]
+    pub fn may_keep_room(self) -> bool {
+        self != UnsetKind::WholeValue
+    }
 }
 
 #[cfg(test)]

@@ -1109,6 +1109,8 @@ pub struct UnsetScope {
     /// copies one that something else holds too, so in such a scope what a
     /// call was given goes as soon as the call ends.
     pub changes_in_place: bool,
+    /// Whether one of them is an array: anything but `$name .= <value>`.
+    pub changes_arrays: bool,
 }
 
 impl UnsetScope {
@@ -1121,6 +1123,17 @@ impl UnsetScope {
     /// arrives while the scope runs may change its variables.
     pub fn may_change_in_place(&self) -> bool {
         self.changes_in_place || self.reaches_any_variable
+    }
+
+    /// The same for an array that a value the scope is done with holds.
+    pub fn may_change_arrays(&self) -> bool {
+        self.changes_arrays || self.reaches_any_variable
+    }
+
+    /// The scope changes an array where it is.
+    pub fn note_array_change(&mut self) {
+        self.changes_in_place = true;
+        self.changes_arrays = true;
     }
 
     /// Whether any variable can lose its value.
