@@ -19,6 +19,7 @@ use crate::random_source::{RandomSource, measure_range};
 use crate::seeded_source::{
     LARGEST_NUMBER, fill_secure_bytes, is_seeded, pick_within, start_seeded, use_seeded,
 };
+use crate::type_functions::{TYPE_FUNCTION_ITEMS, call_type_function, read_whole_text};
 use crate::value_rules::float_power::{
     convert_whole, has_fused_path, is_path_fused, raise_power, raise_usual_exponential,
     raise_usual_power, round_at_once,
@@ -100,6 +101,12 @@ pub enum GivenNumber {
     ElementValue(u32),
     /// A string: the digits of a number in a base ([`write_digits`]).
     NumberDigits(NumberValue, u8),
+    /// One of its values, made an array: by its index.
+    ArgumentArray(u32),
+    /// A string that is written in nphp.
+    NamedText(&'static str),
+    /// A number as `(string)` shows it: not NAN, which warns.
+    NumberText(NumberValue),
     /// A string of as many random bytes
     /// ([`crate::seeded_source::fill_secure_bytes`]).
     SecureBytes(u64),
@@ -238,6 +245,11 @@ fn call_quick_pair(
             place_count,
             HALF_UP_MODE,
         ))));
+    }
+    if let (INTEGER_VALUE_FUNCTION, ValueView::IntegerNumber(base_number)) =
+        (function_number, second_view)
+    {
+        return read_whole_text(first_view, base_number).map(GivenNumber::NumberValue);
     }
     let (first_float, second_float) = match (first_view, second_view) {
         (ValueView::FloatNumber(first_float), ValueView::FloatNumber(second_float)) => {
@@ -447,6 +459,8 @@ fn find_given_number<'value>(
     };
     let number_function = if function_number == RAND_FUNCTION {
         &RAND_ITEM
+    } else if function_number <= FIRST_TYPE_FUNCTION {
+        &TYPE_FUNCTION_ITEMS[(FIRST_TYPE_FUNCTION - listed_number) as usize]
     } else {
         &NUMBER_FUNCTION_ITEMS[(FIRST_NUMBER_FUNCTION - listed_number) as usize]
     };
@@ -476,6 +490,9 @@ fn find_given_number<'value>(
         notice_list,
     };
     let reader = &argument_reader;
+    if function_number <= FIRST_TYPE_FUNCTION {
+        return call_type_function(function_number, reader, notice_list);
+    }
     let given_float = match function_number {
         ABSOLUTE_FUNCTION => match reader.find_number(0)? {
             IntegerNumber(integer_value)
@@ -726,15 +743,17 @@ fn find_given_number<'value>(
     Ok(GivenNumber::NumberValue(FloatNumber(given_float)))
 }
 
-/// The first value of a call that failed, as a stack trace shows it when
-/// the function already converted it for its parameter: a string for
-/// `base_convert`, a number for `round`. `None` when it is shown as given.
+/// The value of a call that failed that a stack trace shows converted, as
+/// the function already did it for its parameter: a string for
+/// `base_convert`, a number for `round`, both the first, and a string for
+/// the second of `settype`; with its index. `None` when all are shown as
+/// given.
 pub fn convert_shown_value<'shown>(
     function_number: i64,
     function_failure: &FunctionFailure<'_>,
-    first_view: impl FnOnce() -> ValueView<'shown>,
+    read_argument: impl Fn(u32) -> ValueView<'shown>,
     value_buffer: &'shown mut ValueBuffer,
-) -> Option<ValueView<'shown>> {
+) -> Option<(u32, ValueView<'shown>)> {
     match (function_number, function_failure) {
         (_, FunctionFailure::WrongCount(..)) => None,
         // Refused as given.
@@ -743,17 +762,23 @@ pub fn convert_shown_value<'shown>(
         {
             None
         }
-        (CONVERT_BASE_FUNCTION, _) => Some(ValueView::TextBytes(format_value(
-            first_view(),
-            value_buffer,
-            &NoticeList::default(),
-        ))),
+        // The type's name itself was refused as given.
+        (SET_TYPE_FUNCTION, FunctionFailure::WrongType(..)) => None,
+        (CONVERT_BASE_FUNCTION | SET_TYPE_FUNCTION, _) => {
+            let shown_index = u32::from(function_number == SET_TYPE_FUNCTION);
+            let shown_text = format_value(
+                read_argument(shown_index),
+                value_buffer,
+                &NoticeList::default(),
+            );
+            Some((shown_index, ValueView::TextBytes(shown_text)))
+        }
         (
             ROUND_FUNCTION,
             FunctionFailure::WrongType(argument_spot, ..)
             | FunctionFailure::RefusedValue(argument_spot, _),
         ) if argument_spot.argument_number > 1 => {
-            let shown_number = match first_view() {
+            let shown_number = match read_argument(0) {
                 ValueView::TextBytes(text_bytes) => parse_numeric_text(text_bytes).find_number(),
                 ValueView::FloatNumber(float_value) => NumberValue::FloatNumber(float_value),
                 ValueView::IntegerNumber(integer_value) => {
@@ -763,12 +788,7 @@ pub fn convert_shown_value<'shown>(
                     NumberValue::IntegerNumber((first_view == ValueView::BooleanValue(true)).into())
                 }
             };
-            Some(match shown_number {
-                NumberValue::IntegerNumber(integer_value) => {
-                    ValueView::IntegerNumber(integer_value)
-                }
-                NumberValue::FloatNumber(float_value) => ValueView::FloatNumber(float_value),
-            })
+            Some((0, shown_number.into()))
         }
         _ => None,
     }
@@ -936,7 +956,7 @@ fn write_float_digits(
 /// it has so few that it surely fits: the usual string. `None` for any
 /// other, which [`read_digits`] reads.
 #[inline(always)]
-fn read_plain_digits(digit_text: &[u8], base_number: u8) -> Option<i64> {
+pub(crate) fn read_plain_digits(digit_text: &[u8], base_number: u8) -> Option<i64> {
     // As many digits as any base up to it can have in 63 bits.
     let most_count = match base_number {
         2 => 63,
@@ -1485,7 +1505,8 @@ mod number_functions_tests {
         assert_eq!(after_last, LEAST_PAIR_FUNCTION);
         assert_eq!(find_own_name(LEAST_PAIR_FUNCTION), Some("min"));
         assert_eq!(find_own_name(GREATEST_PAIR_FUNCTION), Some("max"));
-        assert!(!is_number_function(GREATEST_PAIR_FUNCTION - 1, 2));
+        assert_eq!(FIRST_TYPE_FUNCTION, GREATEST_PAIR_FUNCTION - 1);
+        assert!(!is_number_function(SET_TYPE_FUNCTION - 1, 2));
         assert!(!is_number_function(DIE_FUNCTION, 1));
         assert!(!is_number_function(RAND_FUNCTION, 2));
         assert!(is_number_function(RAND_FUNCTION, 0));

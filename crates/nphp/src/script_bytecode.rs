@@ -35,6 +35,7 @@ use crate::script_program::{
 use crate::shared_variables::{
     SharedScope, SharedSlotMap, list_given_slots, list_shared_variables, mark_shared_variables,
 };
+use crate::type_functions::find_type_names;
 use crate::value_rules::{
     ARRAY_CALL_FUNCTION, ArithmeticOperator, COUNT_ARGUMENTS_FUNCTION, COUNT_FUNCTION, CastKind,
     ComparisonOperator, FIRST_ARRAY_FUNCTION, FIRST_KEY_FUNCTION, FIRST_VALUE_FUNCTION, FindKind,
@@ -43,14 +44,14 @@ use crate::value_rules::{
     LAST_VALUE_FUNCTION, LIST_ARGUMENTS_FUNCTION, MERSENNE_RAND_FUNCTION, NAMED_KEY_FUNCTION,
     NAMED_SEARCH_FUNCTION, NumberValue, OWN_FUNCTION_ITEMS, OffsetReadKind, PICK_KEYS_FUNCTION,
     PRODUCT_FUNCTION, ParameterPlace, PointerUse, READ_ARGUMENT_FUNCTION,
-    REGISTER_SHUTDOWN_FUNCTION, SEARCH_FUNCTION, SET_HANDLER_FUNCTION, SIZE_FUNCTION,
-    SPREAD_ARRAY_CALL, SPREAD_CALL, SUM_FUNCTION, ScopeUse, StepDirection, TIME_LIMIT_FUNCTION,
-    TextNumber, UNSET_KEY_FUNCTION, UNSET_SEARCH_FUNCTION, USER_CALL_FUNCTION, ValueBuffer,
-    ValueView, cast_value, check_own_count, combine_text_bytes, compare_values, compute_arithmetic,
-    find_array_key, find_given_name, find_named_number, find_own_default, find_own_name,
-    find_own_place, format_value, is_array_function, is_integer_range, is_listed_name,
-    is_number_function, is_text_operation, measure_text_operation, parse_numeric_text,
-    reads_values_late, test_condition,
+    REGISTER_SHUTDOWN_FUNCTION, SEARCH_FUNCTION, SET_HANDLER_FUNCTION, SET_TYPE_FUNCTION,
+    SIZE_FUNCTION, SPREAD_ARRAY_CALL, SPREAD_CALL, SUM_FUNCTION, ScopeUse, StepDirection,
+    TIME_LIMIT_FUNCTION, TextNumber, UNSET_KEY_FUNCTION, UNSET_SEARCH_FUNCTION, USER_CALL_FUNCTION,
+    ValueBuffer, ValueView, cast_value, check_own_count, combine_text_bytes, compare_values,
+    compute_arithmetic, find_array_key, find_given_name, find_named_number, find_own_default,
+    find_own_name, find_own_place, format_value, is_array_function, is_integer_range,
+    is_listed_name, is_number_function, is_text_operation, measure_text_operation,
+    parse_numeric_text, reads_values_late, test_condition,
 };
 #[cfg(not(nphp_runtime))]
 use crate::value_rules::{
@@ -14414,6 +14415,12 @@ impl BlockCompiler {
                     **name_value,
                     ScriptExpression::SharedName { .. } | ScriptExpression::LinkedName { .. }
                 ) => {}
+            // `settype($name, 'int');`: that it gives `true` isn't used.
+            ScriptExpression::CastValue {
+                cast_kind: CastKind::AnyTest,
+                inner_value,
+                ..
+            } => self.compile_effect(inner_value),
             // What the call gives isn't used.
             ScriptExpression::CallFunction { .. } | ScriptExpression::CallByName { .. } => {
                 let unused_slot = self.allocate_temporary();
@@ -14958,6 +14965,24 @@ impl BlockCompiler {
                 line_number,
                 find_kind,
                 ..
+            } if let [named_value] = &argument_items[..]
+                && *find_kind == FindKind::VariableCall
+                && !matches!(named_value, ScriptExpression::ShareElement { .. })
+                && let Some(type_names) = find_own_number(name_value).and_then(find_type_names) =>
+            {
+                let named_compiled = self.compile_value(named_value);
+                let name_read = self.emit_type_name(type_names, named_compiled, *line_number);
+                self.emit_instruction(
+                    name_read.create_instruction(target_slot),
+                    create_place(*line_number, [0, 0]),
+                );
+            }
+            ScriptExpression::CallByName {
+                name_value,
+                argument_items,
+                line_number,
+                find_kind,
+                ..
             } if let [pointed_value] = &argument_items[..]
                 && *find_kind == FindKind::VariableCall
                 && let Some(pointer_use) =
@@ -15023,6 +15048,12 @@ impl BlockCompiler {
                 // The function is found first, then the values are worked
                 // out, one after the other, as PHP does.
                 self.note_own_call(own_number, argument_items, false);
+                if own_number == Some(SET_TYPE_FUNCTION)
+                    && let [changed_value, type_value] = &argument_items[..]
+                {
+                    self.compile_type_change(changed_value, type_value, *line_number, target_slot);
+                    return;
+                }
                 // A function on numbers is written right before the call,
                 // after its values: one step can then do all of it.
                 let argument_count = argument_items.len() as u32;
@@ -15779,7 +15810,7 @@ impl BlockCompiler {
         inner_value: &ScriptExpression,
         target_slot: u32,
     ) {
-        let compiled_value = self.compile_value(inner_value);
+        let compiled_value = self.compile_value(self.skip_null_check(inner_value));
         let mut source_operand = compiled_value.value_operand;
         if let Some(script_constant) = self.find_constant(source_operand)
             && let Some(cast_constant) = cast_constant(cast_kind, &script_constant)
@@ -15802,6 +15833,24 @@ impl BlockCompiler {
             },
             create_place(line_number, [compiled_value.read_line, 0]),
         );
+    }
+
+    /// `$name` for `$name ?? null` where the variable surely has a value.
+    fn skip_null_check<'value>(
+        &self,
+        script_expression: &'value ScriptExpression,
+    ) -> &'value ScriptExpression {
+        if let ScriptExpression::FallbackValue {
+            checked_value,
+            other_value,
+        } = script_expression
+            && let ScriptExpression::VariableRead { variable_slot, .. } = **checked_value
+            && let ScriptExpression::ConstantValue(ScriptConstant::NullValue) = **other_value
+            && self.surely_set_slots.contains(&(variable_slot as u32))
+        {
+            return checked_value;
+        }
+        script_expression
     }
 
     /// What `isset` and `empty` check: as [`Self::compile_quiet`], with
@@ -17231,6 +17280,104 @@ impl BlockCompiler {
         }
     }
 
+    /// `gettype(<value>)`: the number of the value's type, then the read of
+    /// its name.
+    pub(crate) fn emit_type_name(
+        &mut self,
+        type_names: &[&str],
+        named_compiled: CompiledValue,
+        line_number: u32,
+    ) -> TypeNameRead {
+        let type_slot = self.allocate_temporary();
+        self.emit_instruction(
+            CodeInstruction::CastValue {
+                cast_kind: CastKind::TypeNumber,
+                target_slot: type_slot,
+                source_operand: named_compiled.value_operand,
+            },
+            create_place(line_number, [named_compiled.read_line, 0]),
+        );
+        TypeNameRead {
+            container_operand: self.add_text_list(type_names),
+            type_slot,
+        }
+    }
+
+    /// The constant list of these strings.
+    fn add_text_list(&mut self, text_items: &[&str]) -> ValueOperand {
+        let mut array_value =
+            ArrayValue::create_with_room(false, text_items.len()).expect("room for a few names");
+        for text_item in text_items {
+            let element_item =
+                create_constant_item(&ScriptConstant::TextBytes(text_item.as_bytes().to_vec()))
+                    .expect("room for a few names");
+            array_value.append_item(element_item).expect("a new list");
+        }
+        self.add_constant(ScriptConstant::ArrayItems(array_value))
+    }
+
+    /// `settype(<value>, <type>)`: what the value becomes, written in the
+    /// element it is, when it is one's reference.
+    #[cold]
+    #[inline(never)]
+    fn compile_type_change(
+        &mut self,
+        changed_value: &ScriptExpression,
+        type_value: &ScriptExpression,
+        line_number: u32,
+        target_slot: u32,
+    ) {
+        let callee_slot = self.allocate_temporary();
+        let value_slot = self.allocate_temporary();
+        let type_slot = self.allocate_temporary();
+        let mut element_slot = None;
+        if let ScriptExpression::ShareElement { .. } = changed_value {
+            let shared_slot = self.allocate_temporary();
+            self.compile_into(changed_value, shared_slot);
+            element_slot = Some(shared_slot);
+        }
+        // PHP gives the function the variable itself: its value is read
+        // once the type is worked out.
+        self.compile_into(type_value, type_slot);
+        match element_slot {
+            Some(shared_slot) => {
+                self.emit_instruction(
+                    CodeInstruction::ReadShared {
+                        target_slot: value_slot,
+                        variable_slot: shared_slot,
+                        frame_index: 0,
+                        is_quiet: true,
+                        is_taken: false,
+                    },
+                    InstructionPlace::default(),
+                );
+            }
+            None => self.compile_into(changed_value, value_slot),
+        }
+        self.emit_own_number(SET_TYPE_FUNCTION, callee_slot);
+        let result_slot = self.allocate_temporary();
+        self.emit_instruction(
+            CodeInstruction::CallFound {
+                target_slot: result_slot,
+                callee_slot,
+                argument_slot: value_slot,
+                argument_count: 2,
+            },
+            create_place(line_number, [0, 0]),
+        );
+        if let Some(shared_slot) = element_slot {
+            self.emit_instruction(
+                CodeInstruction::WriteShared {
+                    variable_slot: shared_slot,
+                    source_operand: ValueOperand::SlotValue(result_slot),
+                },
+                InstructionPlace::default(),
+            );
+            self.release_temporary(shared_slot);
+        }
+        self.give_result(target_slot, result_slot);
+    }
+
     /// A value of a call of the function found in `callee_slot`.
     fn compile_found_value(
         &mut self,
@@ -18571,6 +18718,24 @@ fn add_constant_element(
         .ok()
 }
 
+/// The read of a type's name out of the constant list of them.
+pub(crate) struct TypeNameRead {
+    container_operand: ValueOperand,
+    type_slot: u32,
+}
+
+impl TypeNameRead {
+    pub(crate) fn create_instruction(&self, target_slot: u32) -> CodeInstruction {
+        CodeInstruction::ReadOffset {
+            target_slot,
+            container_operand: self.container_operand,
+            key_operand: ValueOperand::SlotValue(self.type_slot),
+            read_kind: OffsetReadKind::PlainRead,
+            is_compared: false,
+        }
+    }
+}
+
 /// The most variables of a function `get_defined_vars()` lists from an
 /// array of their names made when the script is compiled.
 const MOST_LISTED_NAMES: usize = 64;
@@ -19596,8 +19761,8 @@ pub fn find_whole_cast(
     })
 }
 
-/// The joins, casts to a string and reads of an element into a temporary
-/// slot (from
+/// The joins, casts to a string, tests of a type and reads of an element
+/// into a temporary slot (from
 /// `temporary_start`) whose value one instruction reads, by index: one
 /// pass from the end, which counts the reads of each slot up to the
 /// instruction that writes it next. An instruction whose writes aren't
@@ -19620,7 +19785,7 @@ pub fn find_once_read_texts(
                 .map_or(0, core::mem::take);
             once_read_items[instruction_index] = written_slot >= temporary_start
                 && read_count == 1
-                && matches!(
+                && (matches!(
                     code_instruction,
                     CodeInstruction::JoinParts { .. }
                         | CodeInstruction::JoinValues { .. }
@@ -19629,7 +19794,8 @@ pub fn find_once_read_texts(
                             cast_kind: CastKind::TextBytes,
                             ..
                         }
-                );
+                ) || matches!(code_instruction, CodeInstruction::CastValue { cast_kind, .. }
+                    if cast_kind.is_type_test()));
         }
         for value_operand in list_operands(code_instruction).into_iter().flatten() {
             if let ValueOperand::SlotValue(slot_index) = value_operand {

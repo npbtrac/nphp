@@ -203,6 +203,10 @@ pub enum ValueNotice {
     NonNumericValue,
     /// NAN made a string.
     NotNumberText,
+    /// `settype` of `NAN` to an array.
+    NotNumberArray,
+    /// `settype` of `NAN` to `null`.
+    NotNumberNull,
     /// NAN used as a condition.
     NotNumberCondition,
     /// A float with a fraction made a whole number.
@@ -335,6 +339,12 @@ impl ValueNotice {
             }
             ValueNotice::NotNumberText => {
                 message_writer.write_str("unexpected NAN value was coerced to string")
+            }
+            ValueNotice::NotNumberArray => {
+                message_writer.write_str("unexpected NAN value was coerced to array")
+            }
+            ValueNotice::NotNumberNull => {
+                message_writer.write_str("unexpected NAN value was coerced to null")
             }
             ValueNotice::NotNumberCondition => {
                 message_writer.write_str("unexpected NAN value was coerced to bool")
@@ -613,10 +623,11 @@ const TRACE_TEXT_LENGTH: usize = 15;
 /// A value as a stack trace shows it among a call's arguments: a string
 /// in quotes, its first 15 bytes with the ones that are not printable
 /// escaped, and `...` when there are more; `NULL`, `true`, `false`; a
-/// float with `precision` 14 and `.0` when it has no point.
+/// float with `precision` 14 and `.0` when it has no point. (One copy of it
+/// for all it is written to: every program has it.)
 pub fn write_trace_value(
     value_view: ValueView<'_>,
-    trace_writer: &mut impl Write,
+    trace_writer: &mut dyn Write,
 ) -> core::fmt::Result {
     match value_view {
         ValueView::NullValue => trace_writer.write_str("NULL"),

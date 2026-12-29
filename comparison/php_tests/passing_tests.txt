@@ -23,6 +23,7 @@ Zend/tests/bug49866.phpt
 Zend/tests/bug53632.phpt
 Zend/tests/bug54039.phpt
 Zend/tests/bug55705.phpt
+Zend/tests/bug60169.phpt
 Zend/tests/bug63206.phpt
 Zend/tests/bug63206_1.phpt
 Zend/tests/bug67111.phpt
@@ -209,6 +210,10 @@ ext/opcache/tests/ssa_bug_011.phpt
 ext/opcache/tests/switch_string_free_opt.phpt
 ext/opcache/tests/switch_with_coinciding_targets.phpt
 ext/opcache/tests/verify_return_dfg.phpt
+ext/random/tests/01_functions/lcg_value_basic.phpt
+ext/random/tests/01_functions/mt_rand_basic.phpt
+ext/random/tests/01_functions/rand_basic.phpt
+ext/standard/tests/array/range/bug21182.phpt
 ext/standard/tests/array/range/bug54459.phpt
 ext/standard/tests/array/range/range_bug71197.phpt
 ext/standard/tests/file/bug35740.phpt
@@ -266,7 +271,9 @@ tests/lang/040.phpt
 tests/lang/bison1.phpt
 tests/lang/bug24396.phpt
 tests/lang/bug25922.phpt
+tests/lang/bug27443.phpt
 tests/lang/bug29566.phpt
+tests/lang/bug30726.phpt
 tests/lang/bug35382.phpt
 tests/lang/bug44654.phpt
 tests/lang/bug55754.phpt

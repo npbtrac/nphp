@@ -120,14 +120,14 @@ use crate::value_rules::{
     check_special_name, combine_text_bytes, compare_loosely, compare_number_text, compare_values,
     compute_arithmetic, compute_number_pair, compute_plain_numbers, convert_error_level,
     convert_exit_argument, convert_time_limit, convert_to_integer_argument,
-    convert_to_text_argument, count_items, find_array_key, find_given_name, find_log_target,
-    find_named_constant, find_named_function, find_own_default, find_own_name, find_own_place,
-    find_rest_failure, find_text_offset, find_usage_value, find_user_level, format_float,
-    format_integer, format_value, increment_text, is_array_function, is_number_function,
-    is_text_operation, is_unshown_call, measure_text_operation, raise_whole_number,
-    read_digit_text, read_plain_number, refuse_call_values, refuse_own_argument, step_value,
-    test_condition, warn_other_container, warn_other_source, write_missing_argument,
-    write_walk_warning,
+    convert_to_text_argument, count_items, find_array_key, find_dynamic_refusal, find_given_name,
+    find_log_target, find_named_constant, find_named_function, find_own_default, find_own_name,
+    find_own_place, find_rest_failure, find_text_offset, find_usage_value, find_user_level,
+    format_float, format_integer, format_value, increment_text, is_array_function,
+    is_number_function, is_text_operation, is_unshown_call, measure_text_operation,
+    raise_whole_number, read_digit_text, read_plain_number, refuse_call_values,
+    refuse_own_argument, step_value, test_condition, warn_other_container, warn_other_source,
+    write_missing_argument, write_walk_warning,
 };
 #[cfg(not(nphp_runtime))]
 use crate::value_rules::{
@@ -1015,6 +1015,8 @@ fn prepare_bytecode(
     let constant_values = share_constant_keys(constant_values);
     let direct_call_items = find_direct_calls(&script_program, &bytecode_program);
     let mut whole_cast_places = Vec::new();
+    #[cfg(not(nphp_runtime))]
+    let mut lone_test_places = Vec::new();
     let run_block_items = bytecode_program
         .block_items
         .iter()
@@ -1085,6 +1087,14 @@ fn prepare_bytecode(
                     &bytecode_program.constant_items,
                     &joined_range,
                 );
+                #[cfg(not(nphp_runtime))]
+                list_lone_tests(
+                    &mut lone_test_places,
+                    block_index,
+                    &bytecode_program,
+                    variable_count,
+                    &joined_range,
+                );
                 list_whole_casts(
                     &mut whole_cast_places,
                     block_index,
@@ -1128,6 +1138,8 @@ fn prepare_bytecode(
         number_program_list: NumberProgramList::create_list(
             run_block_items.len(),
             whole_cast_places.into_boxed_slice(),
+            #[cfg(not(nphp_runtime))]
+            lone_test_places.into_boxed_slice(),
         ),
         run_block_items,
         direct_call_items,
@@ -14483,11 +14495,10 @@ impl<'run> ScriptInterpreter<'run> {
         find_kind: FindKind,
     ) -> Result<i64, InstructionFailure> {
         let found_number = self.find_any_function(name_view, find_kind)?;
-        if find_kind == FindKind::VariableCall
-            && let Some(pointer_use) = found_number.and_then(PointerUse::find_use)
-            && pointer_use.is_moving()
+        if let Some(function_failure) =
+            found_number.and_then(|found_number| find_dynamic_refusal(found_number, find_kind))
         {
-            return Err(describe_function_failure(pointer_use.refuse_dynamic_call()));
+            return Err(describe_function_failure(function_failure));
         }
         Ok(found_number.expect("a call finds a function, or fails"))
     }
@@ -20679,13 +20690,13 @@ fn give_number_value(
     .map_err(|function_failure| {
         let mut shown_values = argument_cells.to_vec();
         let mut value_buffer = ValueBuffer::default();
-        if let Some(shown_view) = convert_shown_value(
+        if let Some((shown_index, shown_view)) = convert_shown_value(
             number_call.function_number,
             &function_failure,
-            || view_argument(&argument_cells[0]),
+            |argument_index| view_argument(&argument_cells[argument_index as usize]),
             &mut value_buffer,
         ) {
-            shown_values[0] = create_view_value(shown_view);
+            shown_values[shown_index as usize] = create_view_value(shown_view);
         }
         fail_function_call(
             function_failure,
@@ -20717,6 +20728,28 @@ fn give_number_value(
         },
         GivenNumber::NumberDigits(digit_number, base_number) => {
             given_text(create_digit_text(digit_number, base_number))?
+        }
+        GivenNumber::ArgumentArray(argument_index) => {
+            match argument_cells[argument_index as usize].take_value() {
+                array_value @ ScriptValue::ArrayItems(_) => array_value,
+                other_value => ScriptValue::ArrayItems(
+                    create_item(other_value)
+                        .and_then(cast_to_array)
+                        .ok_or_else(create_text_failure)?,
+                ),
+            }
+        }
+        GivenNumber::NamedText(named_text) => {
+            given_text(TextValue::copy_bytes(named_text.as_bytes()))?
+        }
+        GivenNumber::NumberText(number_value) => {
+            let mut value_buffer = ValueBuffer::default();
+            let number_text = format_value(
+                number_value.into(),
+                &mut value_buffer,
+                &NoticeList::default(),
+            );
+            given_text(TextValue::copy_bytes(number_text))?
         }
         GivenNumber::SecureBytes(byte_count) => given_text(create_secure_text(byte_count))?,
     };
@@ -21084,6 +21117,9 @@ fn write_known_number(
         GivenNumber::NullValue
         | GivenNumber::ArgumentValue(_)
         | GivenNumber::ElementValue(_)
+        | GivenNumber::ArgumentArray(_)
+        | GivenNumber::NamedText(_)
+        | GivenNumber::NumberText(_)
         | GivenNumber::SecureBytes(_) => {
             return false;
         }
@@ -24739,6 +24775,44 @@ fn list_whole_casts(
             whole_cast_places.push(whole_place);
         }
     }
+}
+
+/// Adds the tests of a type (`is_int($value)`) that only the jump right
+/// after them reads, by block and step: the loop of numbers may go past
+/// several of one value at once ([`NumberStep::JumpType`]).
+#[cfg(not(nphp_runtime))]
+fn list_lone_tests(
+    lone_test_places: &mut Vec<(u32, u32)>,
+    block_index: usize,
+    bytecode_program: &BytecodeProgram,
+    variable_count: u32,
+    joined_range: &Range<usize>,
+) {
+    let code_block = &bytecode_program.block_items[block_index];
+    let is_test = |step_index: usize| {
+        matches!(
+            code_block.instruction_items[step_index..],
+            [
+                CodeInstruction::CastValue { cast_kind, .. },
+                CodeInstruction::JumpIfValue { .. },
+                ..
+            ] if cast_kind.is_type_test()
+        )
+    };
+    if !joined_range.clone().any(is_test) {
+        return;
+    }
+    let once_read_items = find_once_read_texts(
+        code_block,
+        &bytecode_program.inline_site_items,
+        variable_count,
+    );
+    lone_test_places.extend(
+        joined_range
+            .clone()
+            .filter(|&step_index| once_read_items[step_index] && is_test(step_index))
+            .map(|step_index| (block_index as u32, step_index as u32)),
+    );
 }
 
 /// A string joined and then only compared with a constant string

@@ -85,6 +85,8 @@ mod float_functions;
 mod array_functions;
 #[path = "../src/number_functions.rs"]
 mod number_functions;
+#[path = "../src/type_functions.rs"]
+mod type_functions;
 #[path = "../src/own_arguments.rs"]
 mod own_arguments;
 #[path = "../src/script_interpreter.rs"]

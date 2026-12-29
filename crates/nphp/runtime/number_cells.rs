@@ -7,6 +7,8 @@ use crate::native_layout::{
     CALL_RULE_ADDRESS, DATA_ADDRESS, FAILED_CALL_TAG, FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG,
     TEXT_TAG, UNSET_TAG,
 };
+use crate::array_items::ItemValue;
+use crate::array_paths;
 use crate::number_functions::{
     GivenNumber, NumberCall, call_number_function, convert_shown_value, write_digits,
 };
@@ -17,7 +19,7 @@ use crate::value_cells::{
     ValueCell, append_frame_views, copy_cell, find_heap_state, find_call_kind, keep_notices,
     read_tag, view_cell, write_failure, write_stop,
 };
-use crate::value_rules::{FunctionFailure, NumberValue, ValueBuffer, ValueView, find_own_name};
+use crate::value_rules::{FunctionFailure, NumberValue, ValueBuffer, ValueView, find_own_name, format_value};
 use crate::value_types::CallRule;
 use crate::{script_memory, seeded_source};
 
@@ -63,6 +65,36 @@ pub(crate) unsafe fn give_quickly(given_number: GivenNumber, argument_cells: *co
                 })
             })
         }
+        GivenNumber::ArgumentArray(argument_index) => {
+            // Safety: one of the call's cells; its value has one use more.
+            let source_item = unsafe {
+                ItemValue::copy_from(argument_cells.wrapping_add(argument_index as usize))
+            };
+            let array_item = match source_item.take_array() {
+                Ok(array_value) => Some(array_value),
+                Err(other_item) => array_paths::cast_to_array(other_item),
+            };
+            match array_item {
+                Some(array_value) => {
+                    let array_item = ItemValue::create_array(array_value);
+                    // Safety: the item's own cell; it is not let go of.
+                    unsafe { give_shared(array_item.find_cell()) }
+                }
+                None => {
+                    let message_length = write_failure(script_memory::find_text_failure());
+                    give_pair(message_length, FAILED_CALL_TAG)
+                }
+            }
+        }
+        GivenNumber::NamedText(named_text) => give_text_bytes(named_text.as_bytes()),
+        GivenNumber::NumberText(number_value) => {
+            let mut value_buffer = ValueBuffer::default();
+            give_text_bytes(format_value(
+                number_value.into(),
+                &mut value_buffer,
+                &NoticeList::default(),
+            ))
+        }
         GivenNumber::SecureBytes(byte_count) => {
             give_text(byte_count, seeded_source::fill_secure_bytes)
         }
@@ -99,6 +131,15 @@ pub(crate) fn give_text(text_length: u64, write_text: impl FnOnce(&mut [u8]) -> 
         return give_pair(message_length, FAILED_CALL_TAG);
     }
     give_pair(text_block as u64, TEXT_TAG)
+}
+
+/// [`give_text`] of bytes that are there.
+#[inline(never)]
+fn give_text_bytes(given_bytes: &[u8]) -> NumberPair {
+    give_text(given_bytes.len() as u64, |text_bytes| {
+        text_bytes.copy_from_slice(given_bytes);
+        true
+    })
 }
 
 #[inline(always)]
@@ -168,17 +209,17 @@ fn write_call_failure<'cell>(
         |message_writer| function_failure.write_message(message_writer),
     );
     let mut value_buffer = ValueBuffer::default();
-    let shown_first = convert_shown_value(
+    let shown_value = convert_shown_value(
         number_call.function_number,
         &function_failure,
-        || read_argument(0),
+        |argument_index| read_argument(argument_index),
         &mut value_buffer,
     );
     append_frame_views(
         message_length,
         find_own_name(number_call.function_number).unwrap_or("?"),
-        (0..number_call.argument_count).map(|argument_index| match shown_first {
-            Some(shown_view) if argument_index == 0 => shown_view,
+        (0..number_call.argument_count).map(|argument_index| match shown_value {
+            Some((shown_index, shown_view)) if argument_index == shown_index => shown_view,
             _ => read_argument(argument_index),
         }),
     )

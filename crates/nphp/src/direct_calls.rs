@@ -292,6 +292,7 @@ impl NumberRoutine {
             READ_OCTAL_FUNCTION: 1,
             WRITE_OCTAL_FUNCTION: 1,
             ROUND_FUNCTION: 2,
+            INTEGER_VALUE_FUNCTION: 2,
             RAISE_FUNCTION: 2,
             RAISE_FLOAT_FUNCTION: 2,
             DIVIDE_WHOLE_FUNCTION: 2,
@@ -700,7 +701,11 @@ fn release_moved_operands<const ARGUMENT_COUNT: u32>(
 const fn reads_text(function_number: i64) -> bool {
     matches!(
         function_number,
-        READ_BINARY_FUNCTION | READ_HEX_FUNCTION | READ_OCTAL_FUNCTION | CONVERT_BASE_FUNCTION
+        READ_BINARY_FUNCTION
+            | READ_HEX_FUNCTION
+            | READ_OCTAL_FUNCTION
+            | CONVERT_BASE_FUNCTION
+            | INTEGER_VALUE_FUNCTION
     )
 }
 

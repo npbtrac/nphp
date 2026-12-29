@@ -60,7 +60,7 @@ use crate::value_cells::{
     write_failure, write_stop,
 };
 use crate::value_rules::{
-    ARRAY_CALL_FUNCTION, ArgumentSpot, CALLABLE_FUNCTION, CONFIG_VALUE_FUNCTION, CONSTANT_FUNCTION, COUNT_FUNCTION, CallFailure, DEFINED_CONSTANTS_FUNCTION, DEFINED_FUNCTION, DEFINED_FUNCTIONS_FUNCTION, DEFINE_FUNCTION, DIE_FUNCTION, ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION, EVAL_FUNCTION_BASE, EXISTS_FUNCTION, EXIT_FUNCTION, ExitRequest, FindKind, FunctionFailure, GET_HANDLER_FUNCTION, GIVEN_VALUE, INCLUDED_FILES_FUNCTION, INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, LOADED_FILE_FUNCTION, MEMORY_USAGE_FUNCTION, MISSING_FUNCTION, NAMED_ARGUMENT_FAILURE, NameFilter, OWN_FUNCTION_ITEMS, OWN_NAME_FILTER, OperationFailure, PARSE_QUANTITY_FUNCTION, PEAK_USAGE_FUNCTION, PointerUse, RAND_FUNCTION, REGISTER_SHUTDOWN_FUNCTION, REQUIRED_FILES_FUNCTION, RESET_PEAK_FUNCTION, RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION, SIZE_FUNCTION, SPREAD_ARRAY_CALL, SPREAD_CALL, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView, check_argument_position, check_own_count, convert_error_level, convert_exit_argument, convert_time_limit, convert_to_integer_argument, convert_to_text_argument, count_items, find_log_target, find_named_function, find_own_name, find_usage_value, find_user_level, format_integer, format_value, has_php_function, is_array_function, is_number_function, is_same_function_name, refuse_call_values, refuse_own_argument,
+    ARRAY_CALL_FUNCTION, ArgumentSpot, CALLABLE_FUNCTION, CONFIG_VALUE_FUNCTION, CONSTANT_FUNCTION, COUNT_FUNCTION, CallFailure, DEFINED_CONSTANTS_FUNCTION, DEFINED_FUNCTION, DEFINED_FUNCTIONS_FUNCTION, DEFINE_FUNCTION, DIE_FUNCTION, ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION, EVAL_FUNCTION_BASE, EXISTS_FUNCTION, EXIT_FUNCTION, ExitRequest, FindKind, FunctionFailure, GET_HANDLER_FUNCTION, GIVEN_VALUE, INCLUDED_FILES_FUNCTION, INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, LOADED_FILE_FUNCTION, MEMORY_USAGE_FUNCTION, MISSING_FUNCTION, NAMED_ARGUMENT_FAILURE, NameFilter, OWN_FUNCTION_ITEMS, OWN_NAME_FILTER, OperationFailure, PARSE_QUANTITY_FUNCTION, PEAK_USAGE_FUNCTION, PointerUse, RAND_FUNCTION, REGISTER_SHUTDOWN_FUNCTION, REQUIRED_FILES_FUNCTION, RESET_PEAK_FUNCTION, RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION, SIZE_FUNCTION, SPREAD_ARRAY_CALL, SPREAD_CALL, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView, check_argument_position, check_own_count, convert_error_level, convert_exit_argument, convert_time_limit, convert_to_integer_argument, convert_to_text_argument, count_items, find_dynamic_refusal, find_log_target, find_named_function, find_own_name, find_usage_value, find_user_level, format_integer, format_value, has_php_function, is_number_function, is_same_function_name, refuse_call_values, refuse_own_argument, is_array_function,
 };
 
 /// More bytes than the longest name of PHP's functions has.
@@ -2579,13 +2579,9 @@ unsafe fn find_looked_function(
         notice_list,
     )
     .and_then(|found_number| {
-        match found_number.and_then(PointerUse::find_use) {
-            Some(pointer_use)
-                if find_kind == FindKind::VariableCall && pointer_use.is_moving() =>
-            {
-                Err(pointer_use.refuse_dynamic_call())
-            }
-            _ => Ok(found_number),
+        match found_number.and_then(|found_number| find_dynamic_refusal(found_number, find_kind)) {
+            Some(function_failure) => Err(function_failure),
+            None => Ok(found_number),
         }
     })
     .map_err(|function_failure| {

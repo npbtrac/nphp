@@ -1222,6 +1222,27 @@ pub enum CastKind {
     /// A key that is the variable being written (`$list[$list] = 1`), which
     /// PHP reads once it is an array: `false` is one by then.
     OwnKey = 6,
+    /// `is_null(value)`, and the other functions that say whether a value
+    /// is of a type: `true` or `false`.
+    NullTest = 7,
+    BooleanTest = 8,
+    IntegerTest = 9,
+    FloatTest = 10,
+    TextTest = 11,
+    ArrayTest = 12,
+    ObjectTest = 13,
+    ScalarTest = 14,
+    ResourceTest = 15,
+    NumericTest = 16,
+    /// `is_countable(value)` and `is_iterable(value)`: of nphp's values,
+    /// arrays alone. PHP makes a call for them, and none for the others.
+    CountableTest = 17,
+    /// `true` for any value: what `settype` gives, once it wrote the
+    /// variable.
+    AnyTest = 18,
+    /// The place of a value's type in the names of `gettype` and
+    /// `get_debug_type` (`type_functions.rs`).
+    TypeNumber = 19,
 }
 
 impl CastKind {
@@ -1247,8 +1268,31 @@ impl CastKind {
             3 => CastKind::BooleanValue,
             4 => CastKind::ArrayItems,
             5 => CastKind::JoinedPart,
-            _ => CastKind::OwnKey,
+            6 => CastKind::OwnKey,
+            7 => CastKind::NullTest,
+            8 => CastKind::BooleanTest,
+            9 => CastKind::IntegerTest,
+            10 => CastKind::FloatTest,
+            11 => CastKind::TextTest,
+            12 => CastKind::ArrayTest,
+            13 => CastKind::ObjectTest,
+            14 => CastKind::ScalarTest,
+            15 => CastKind::ResourceTest,
+            16 => CastKind::NumericTest,
+            17 => CastKind::CountableTest,
+            18 => CastKind::AnyTest,
+            _ => CastKind::TypeNumber,
         }
+    }
+
+    /// Whether PHP makes a call for it.
+    pub fn is_call(self) -> bool {
+        matches!(self, CastKind::CountableTest | CastKind::AnyTest)
+    }
+
+    /// Whether it says if a value is of a type: it never warns.
+    pub const fn is_type_test(self) -> bool {
+        self as u8 >= CastKind::NullTest as u8 && self as u8 <= CastKind::AnyTest as u8
     }
 }
 
@@ -1281,6 +1325,7 @@ pub fn cast_value(
         }
         _ => convert_to_number(value_view).unwrap_or(NumberValue::IntegerNumber(0)),
     };
+    let test_type = ValueView::BooleanValue;
     Some(match cast_kind {
         CastKind::IntegerNumber => ValueView::IntegerNumber(match find_number() {
             NumberValue::IntegerNumber(integer_value) => integer_value,
@@ -1317,6 +1362,32 @@ pub fn cast_value(
         }),
         CastKind::BooleanValue => ValueView::BooleanValue(test_condition(value_view, notice_list)),
         CastKind::TextBytes | CastKind::ArrayItems | CastKind::OwnKey => return None,
+        CastKind::NullTest => test_type(value_view == ValueView::NullValue),
+        CastKind::BooleanTest => test_type(matches!(value_view, ValueView::BooleanValue(_))),
+        CastKind::IntegerTest => test_type(matches!(value_view, ValueView::IntegerNumber(_))),
+        CastKind::FloatTest => test_type(matches!(value_view, ValueView::FloatNumber(_))),
+        CastKind::TextTest => test_type(matches!(value_view, ValueView::TextBytes(_))),
+        CastKind::AnyTest => test_type(true),
+        CastKind::TypeNumber => ValueView::IntegerNumber(value_view.find_type_number()),
+        CastKind::ArrayTest | CastKind::CountableTest => {
+            test_type(matches!(value_view, ValueView::ArrayItems(_)))
+        }
+        CastKind::ObjectTest => test_type(matches!(value_view, ValueView::ClosureItem(_))),
+        CastKind::ScalarTest => test_type(matches!(
+            value_view,
+            ValueView::BooleanValue(_)
+                | ValueView::IntegerNumber(_)
+                | ValueView::FloatNumber(_)
+                | ValueView::TextBytes(_)
+        )),
+        CastKind::ResourceTest => test_type(false),
+        CastKind::NumericTest => test_type(match value_view {
+            ValueView::IntegerNumber(_) | ValueView::FloatNumber(_) => true,
+            ValueView::TextBytes(text_bytes) => {
+                matches!(parse_numeric_text(text_bytes), TextNumber::WholeText(_))
+            }
+            _ => false,
+        }),
         CastKind::JoinedPart => match value_view {
             ValueView::IntegerNumber(integer_value) => ValueView::IntegerNumber(integer_value),
             ValueView::BooleanValue(boolean_value) => ValueView::BooleanValue(boolean_value),
@@ -1367,8 +1438,8 @@ impl TextNumber {
 /// a sign, digits with a `.` and an exponent, white space. A whole number
 /// that doesn't fit 64 bits is a float.
 pub fn parse_numeric_text(text_bytes: &[u8]) -> TextNumber {
-    if let Some(integer_value) = read_digit_text(text_bytes) {
-        return TextNumber::WholeText(NumberValue::IntegerNumber(integer_value));
+    if let Some(number_value) = read_short_number(text_bytes) {
+        return TextNumber::WholeText(number_value);
     }
     let is_space = |text_byte: u8| matches!(text_byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C);
     let mut byte_offset = 0;
@@ -1424,6 +1495,45 @@ pub fn parse_numeric_text(text_bytes: &[u8]) -> TextNumber {
     } else {
         TextNumber::LeadingNumber(number_value)
     }
+}
+
+/// The powers of ten [`read_short_number`] divides by.
+static SHORT_POWERS: [f64; 16] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+];
+
+/// The number of a string of digits only, or of up to 15 digits with a `.`
+/// before, between or after them: most of the numbers in strings. Both the
+/// digits as a whole number and the power of ten are floats with nothing
+/// rounded, so their quotient is the float nearest to the number.
+#[inline(always)]
+fn read_short_number(text_bytes: &[u8]) -> Option<NumberValue> {
+    if text_bytes.is_empty() || text_bytes.len() > 18 {
+        return None;
+    }
+    let mut whole_digits: i64 = 0;
+    let mut point_index = None;
+    for (byte_index, &text_byte) in text_bytes.iter().enumerate() {
+        let digit_value = text_byte.wrapping_sub(b'0');
+        if digit_value > 9 {
+            if text_byte != b'.' || point_index.is_some() {
+                return None;
+            }
+            point_index = Some(byte_index);
+            continue;
+        }
+        whole_digits = whole_digits * 10 + i64::from(digit_value);
+    }
+    let Some(point_index) = point_index else {
+        return Some(NumberValue::IntegerNumber(whole_digits));
+    };
+    let fraction_count = text_bytes.len() - point_index - 1;
+    // A `.` alone is no number.
+    if !(2..=16).contains(&text_bytes.len()) {
+        return None;
+    }
+    let power_value = SHORT_POWERS.get(fraction_count)?;
+    Some(NumberValue::FloatNumber(whole_digits as f64 / power_value))
 }
 
 /// The whole number of a string of digits only, too few to pass 64 bits:
@@ -2433,6 +2543,31 @@ fn convert_to_float(number_value: NumberValue) -> f64 {
     }
 }
 
+impl ValueView<'_> {
+    /// [`CastKind::TypeNumber`]: compiler mode's tag of the value.
+    #[inline(always)]
+    pub fn find_type_number(self) -> i64 {
+        match self {
+            ValueView::NullValue => 1,
+            ValueView::BooleanValue(is_true) => 2 + i64::from(is_true),
+            ValueView::IntegerNumber(_) => 4,
+            ValueView::FloatNumber(_) => 5,
+            ValueView::TextBytes(_) => 6,
+            ValueView::ArrayItems(_) => 7,
+            ValueView::ClosureItem(_) => 9,
+        }
+    }
+}
+
+impl From<NumberValue> for ValueView<'_> {
+    fn from(number_value: NumberValue) -> Self {
+        match number_value {
+            NumberValue::IntegerNumber(whole_number) => ValueView::IntegerNumber(whole_number),
+            NumberValue::FloatNumber(float_value) => ValueView::FloatNumber(float_value),
+        }
+    }
+}
+
 /// A number used with `%`, as a whole number: a float is cut (one with a
 /// fraction is deprecated), and one out of the range of whole numbers
 /// warns and wraps around 2^64, as PHP's `zend_dval_to_lval` (NAN and
@@ -3341,14 +3476,6 @@ impl CallFailure {
                 message_writer.write_str(self.find_count_words())?;
                 write!(message_writer, "{parameter_count} expected")
             }
-            CallFailure::CallsTooDeep => {
-                write!(
-                    message_writer,
-                    "calls nested deeper than {MAX_CALL_DEPTH} levels, in "
-                )?;
-                write_lossy_text(function_name, message_writer)?;
-                message_writer.write_str("()")
-            }
             CallFailure::FunctionRedeclared => {
                 message_writer.write_str("Cannot redeclare function ")?;
                 write_lossy_text(function_name, message_writer)?;
@@ -3360,16 +3487,33 @@ impl CallFailure {
                 }
                 Ok(())
             }
-            CallFailure::FramesTooLarge => {
-                write!(
-                    message_writer,
-                    "calls nested so deep that their variables take more than {} MiB, in ",
-                    FRAME_MEMORY_SIZE / (1024 * 1024)
-                )?;
-                write_lossy_text(function_name, message_writer)?;
-                message_writer.write_str("()")
+            CallFailure::CallsTooDeep | CallFailure::FramesTooLarge => {
+                self.write_limit(function_name, message_writer)
             }
         }
+    }
+
+    /// The message of a limit of nphp's own, the only ones the code of a
+    /// function that starts can come to.
+    pub fn write_limit(
+        self,
+        function_name: &[u8],
+        message_writer: &mut impl Write,
+    ) -> core::fmt::Result {
+        if self == CallFailure::FramesTooLarge {
+            write!(
+                message_writer,
+                "calls nested so deep that their variables take more than {} MiB, in ",
+                FRAME_MEMORY_SIZE / (1024 * 1024)
+            )?;
+        } else {
+            write!(
+                message_writer,
+                "calls nested deeper than {MAX_CALL_DEPTH} levels, in "
+            )?;
+        }
+        write_lossy_text(function_name, message_writer)?;
+        message_writer.write_str("()")
     }
 }
 
@@ -3460,7 +3604,36 @@ pub const COMBINED_FRACTION_NOTICE: &str =
 /// when one is NAN, and when both compare the same. No name finds them.
 pub const LEAST_PAIR_FUNCTION: i64 = -101;
 pub const GREATEST_PAIR_FUNCTION: i64 = -102;
-const LAST_NUMBER_FUNCTION: i64 = GREATEST_PAIR_FUNCTION;
+/// The first of the functions on types (`type_functions.rs`, epic 20, story
+/// 1), which are called as those on numbers: their numbers go down from it,
+/// in the order of its table.
+pub const FIRST_TYPE_FUNCTION: i64 = IS_ARRAY_FUNCTION;
+pub const IS_ARRAY_FUNCTION: i64 = -103;
+pub const IS_BOOL_FUNCTION: i64 = -104;
+pub const IS_DOUBLE_FUNCTION: i64 = -105;
+pub const IS_FLOAT_FUNCTION: i64 = -106;
+pub const IS_INT_FUNCTION: i64 = -107;
+pub const IS_INTEGER_FUNCTION: i64 = -108;
+pub const IS_LONG_FUNCTION: i64 = -109;
+pub const IS_NULL_FUNCTION: i64 = -110;
+pub const IS_NUMERIC_FUNCTION: i64 = -111;
+pub const IS_OBJECT_FUNCTION: i64 = -112;
+pub const IS_RESOURCE_FUNCTION: i64 = -113;
+pub const IS_SCALAR_FUNCTION: i64 = -114;
+pub const IS_STRING_FUNCTION: i64 = -115;
+pub const IS_COUNTABLE_FUNCTION: i64 = -116;
+pub const IS_ITERABLE_FUNCTION: i64 = -117;
+pub const GET_TYPE_FUNCTION: i64 = -118;
+pub const GET_DEBUG_TYPE_FUNCTION: i64 = -119;
+pub const INTEGER_VALUE_FUNCTION: i64 = -120;
+pub const FLOAT_VALUE_FUNCTION: i64 = -121;
+pub const DOUBLE_VALUE_FUNCTION: i64 = -122;
+pub const BOOLEAN_VALUE_FUNCTION: i64 = -123;
+pub const TEXT_VALUE_FUNCTION: i64 = -124;
+/// `settype`, which gives here what the variable becomes: only a call that
+/// writes the variable itself finds it.
+pub const SET_TYPE_FUNCTION: i64 = -125;
+const LAST_NUMBER_FUNCTION: i64 = SET_TYPE_FUNCTION;
 /// The most elements an array of PHP's has room for (`HT_MAX_SIZE`).
 pub const MOST_RANGE_COUNT: u64 = 1 << 30;
 /// PHP's functions on arrays (epic 21), from this number down: all are in
@@ -3498,7 +3671,12 @@ pub const UNSET_SEARCH_FUNCTION: i64 = -147;
 /// [`NAMED_KEY_FUNCTION`] when the variable given as the key has no value:
 /// PHP warns of that, and not that the key is `null` too.
 pub const UNSET_KEY_FUNCTION: i64 = -148;
+#[cfg(not(nphp_lacks_numbers))]
 const LAST_NAMED_FUNCTION: i64 = UNSET_KEY_FUNCTION;
+/// The runtime every program carries calls no function on numbers, nor one
+/// after those: their pieces have their names.
+#[cfg(nphp_lacks_numbers)]
+const LAST_NAMED_FUNCTION: i64 = FIRST_NUMBER_FUNCTION + 1;
 /// The looks (`array_looks.rs`): what the script asks of an array a
 /// function would make is worked out from what the function was given, and
 /// the array is not made. Each gives `null` when it can't tell; the
@@ -3681,6 +3859,24 @@ impl PointerUse {
     }
 }
 
+/// The error of a function that changes a variable it is given, called by a
+/// name that is found while the script runs: PHP gives it the variable
+/// itself there too, which nphp can't yet.
+pub fn find_dynamic_refusal(
+    function_number: i64,
+    find_kind: FindKind,
+) -> Option<FunctionFailure<'static>> {
+    if function_number == SET_TYPE_FUNCTION {
+        let is_check = matches!(find_kind, FindKind::ExistsCheck | FindKind::CallableCheck);
+        return (!is_check).then_some(FunctionFailure::MissingForm(
+            "settype() called by a name in a variable, or by another function",
+        ));
+    }
+    PointerUse::find_use(function_number)
+        .filter(|pointer_use| find_kind == FindKind::VariableCall && pointer_use.is_moving())
+        .map(PointerUse::refuse_dynamic_call)
+}
+
 /// Not a function: what compiler mode's runtime gives back once it has
 /// worked out what a call of one of nphp's own functions gives.
 #[allow(dead_code)]
@@ -3693,7 +3889,7 @@ pub const EVAL_FUNCTION_BASE: i64 = 1 << 40;
 
 /// The names of nphp's own functions, in lower case, with what a call by
 /// name finds.
-pub const OWN_FUNCTION_ITEMS: [(&str, i64); 103] = [
+pub const OWN_FUNCTION_ITEMS: [(&str, i64); 126] = [
     ("rand", RAND_FUNCTION),
     ("function_exists", EXISTS_FUNCTION),
     ("is_callable", CALLABLE_FUNCTION),
@@ -3780,6 +3976,29 @@ pub const OWN_FUNCTION_ITEMS: [(&str, i64); 103] = [
     ("getrandmax", LARGEST_RAND_FUNCTION),
     ("mt_getrandmax", LARGEST_MERSENNE_FUNCTION),
     ("lcg_value", COMBINED_FRACTION_FUNCTION),
+    ("is_array", IS_ARRAY_FUNCTION),
+    ("is_bool", IS_BOOL_FUNCTION),
+    ("is_double", IS_DOUBLE_FUNCTION),
+    ("is_float", IS_FLOAT_FUNCTION),
+    ("is_int", IS_INT_FUNCTION),
+    ("is_integer", IS_INTEGER_FUNCTION),
+    ("is_long", IS_LONG_FUNCTION),
+    ("is_null", IS_NULL_FUNCTION),
+    ("is_numeric", IS_NUMERIC_FUNCTION),
+    ("is_object", IS_OBJECT_FUNCTION),
+    ("is_resource", IS_RESOURCE_FUNCTION),
+    ("is_scalar", IS_SCALAR_FUNCTION),
+    ("is_string", IS_STRING_FUNCTION),
+    ("is_countable", IS_COUNTABLE_FUNCTION),
+    ("is_iterable", IS_ITERABLE_FUNCTION),
+    ("gettype", GET_TYPE_FUNCTION),
+    ("get_debug_type", GET_DEBUG_TYPE_FUNCTION),
+    ("intval", INTEGER_VALUE_FUNCTION),
+    ("floatval", FLOAT_VALUE_FUNCTION),
+    ("doubleval", DOUBLE_VALUE_FUNCTION),
+    ("boolval", BOOLEAN_VALUE_FUNCTION),
+    ("strval", TEXT_VALUE_FUNCTION),
+    ("settype", SET_TYPE_FUNCTION),
     ("in_array", IN_ARRAY_FUNCTION),
     ("array_search", SEARCH_FUNCTION),
     ("array_key_exists", HAS_KEY_FUNCTION),
@@ -4127,6 +4346,30 @@ pub fn list_own_parameters(function_number: i64) -> &'static [OwnParameter] {
                 ]
             }
         }
+        INTEGER_VALUE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("value", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("base", OwnDefault::IntegerNumber(10)),
+                ]
+            }
+        }
+        SET_TYPE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("var", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("type", OwnDefault::MustPass),
+                ]
+            }
+        }
+        TEXT_VALUE_FUNCTION..=FIRST_TYPE_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "value",
+                    OwnDefault::MustPass,
+                )]
+            }
+        }
         LEAST_FUNCTION | GREATEST_FUNCTION => {
             const {
                 &[
@@ -4404,6 +4647,14 @@ pub fn reads_values_late(function_number: i64) -> bool {
     )
 }
 
+/// The number of one of nphp's own functions, by its name in lower case.
+pub fn find_own_number(lower_name: &str) -> Option<i64> {
+    OWN_FUNCTION_ITEMS
+        .iter()
+        .find(|(own_name, _)| *own_name == lower_name)
+        .map(|&(_, own_number)| own_number)
+}
+
 /// Whether PHP's stack traces show no call for a function's error or
 /// warning: what runs it is an instruction of the code that calls it.
 #[inline]
@@ -4461,7 +4712,8 @@ const fn find_listed_name(function_number: i64) -> &'static str {
     while item_index > 0 {
         item_index -= 1;
         let (own_name, own_number) = OWN_FUNCTION_ITEMS[item_index];
-        assert!(own_number < 0 && own_number > -(OWN_START_COUNT as i64) + 1);
+        assert!(own_number < 0);
+        assert!(cfg!(nphp_lacks_numbers) || own_number >= LAST_NAMED_FUNCTION);
         if own_number == function_number {
             return own_name;
         }
@@ -4898,6 +5150,10 @@ pub enum FunctionFailure<'name> {
     /// A value of the right type that a number function refuses: what it
     /// must be.
     RefusedValue(ArgumentSpot, &'static str),
+    /// `strval` of an object.
+    ClosureText,
+    /// `settype` to "resource".
+    ResourceType,
     /// One of a function on arrays alone.
     #[cfg(not(nphp_lacks_arrays))]
     ArrayCall(ArrayCallFailure),
@@ -4985,6 +5241,7 @@ impl FunctionFailure<'_> {
             | FunctionFailure::ArrayCallback(FindKind::VariableCall, _)
             | FunctionFailure::UnknownParameter(_)
             | FunctionFailure::RepeatedParameter(_)
+            | FunctionFailure::ClosureText
             | FunctionFailure::ClassConstant(_) => Some(ThrownClass::Error),
             FunctionFailure::NoCallback(_)
             | FunctionFailure::ArrayCallback(..)
@@ -4997,9 +5254,9 @@ impl FunctionFailure<'_> {
             #[cfg(not(nphp_lacks_arrays))]
             FunctionFailure::ArrayCall(_) => Some(ThrownClass::ValueError),
             FunctionFailure::WrongType(..) => Some(ThrownClass::TypeError),
-            FunctionFailure::RefusedValue(..) | FunctionFailure::InfiniteBase(_) => {
-                Some(ThrownClass::ValueError)
-            }
+            FunctionFailure::RefusedValue(..)
+            | FunctionFailure::ResourceType
+            | FunctionFailure::InfiniteBase(_) => Some(ThrownClass::ValueError),
             FunctionFailure::WholeOverflow => Some(ThrownClass::ArithmeticError),
             FunctionFailure::WrongCount(..)
             | FunctionFailure::ArgumentMissing(_)
@@ -5053,6 +5310,10 @@ impl FunctionFailure<'_> {
             FunctionFailure::NotCallable(value_type) => {
                 write!(message_writer, "Value of type {value_type} is not callable")
             }
+            FunctionFailure::ResourceType => {
+                message_writer.write_str("Cannot convert to resource type")
+            }
+            FunctionFailure::ClosureText => ValueNotice::ClosureText.write_message(message_writer),
             FunctionFailure::UndefinedFunction(function_name) => {
                 message_writer.write_str("Call to undefined function ")?;
                 write_function_name(function_name, message_writer)?;
@@ -6518,6 +6779,63 @@ mod value_rules_tests {
         assert_ne!(hash_name_bytes(b"a"), hash_name_bytes(b"a\0"));
         assert_ne!(hash_name_bytes(b""), hash_name_bytes(b"\0"));
         assert_eq!(seen_hashes.len(), 21 + (1..=20).sum::<usize>());
+    }
+
+    /// Short numbers in strings are read as the longer ones are.
+    #[test]
+    fn reads_short_numbers() {
+        for number_text in [
+            "0",
+            "007",
+            "5.",
+            ".5",
+            "0.1",
+            "00.10",
+            "123456.789",
+            "0.00000000000001",
+            "99999999999999.9",
+            "999999999999999.",
+            ".999999999999999",
+            "9007199254.74099",
+            "123456789012345678",
+            "1234567890123.4567",
+        ] {
+            let short_number = read_short_number(number_text.as_bytes());
+            let expected_number = match number_text.contains('.') {
+                false => NumberValue::IntegerNumber(number_text.parse().unwrap()),
+                true => NumberValue::FloatNumber(number_text.parse().unwrap()),
+            };
+            if number_text.len() <= 16 || !number_text.contains('.') {
+                assert_eq!(short_number, Some(expected_number), "{number_text}");
+            }
+            assert_eq!(
+                parse_numeric_text(number_text.as_bytes()),
+                TextNumber::WholeText(expected_number),
+                "{number_text}"
+            );
+        }
+        let mut whole_digits: u64 = 7;
+        for _ in 0..100_000 {
+            whole_digits = whole_digits.wrapping_mul(6_364_136_223_846_793_005) + 1;
+            let mut number_text =
+                (whole_digits % 10u64.pow(whole_digits as u32 % 15 + 1)).to_string();
+            let point_index = whole_digits as usize / 7 % (number_text.len() + 1);
+            number_text.insert(point_index, '.');
+            assert_eq!(
+                read_short_number(number_text.as_bytes()),
+                Some(NumberValue::FloatNumber(number_text.parse().unwrap())),
+                "{number_text}"
+            );
+        }
+        for other_text in [
+            "", ".", "1.2.3", "1e5", " 1", "-1", "+1", "1 ", "a", "/", ":",
+        ] {
+            assert_eq!(
+                read_short_number(other_text.as_bytes()),
+                None,
+                "{other_text}"
+            );
+        }
     }
 
     /// Names that differ only in their last byte take different places of

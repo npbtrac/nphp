@@ -1,8 +1,8 @@
 <?php
 // Everything epic 20 built so far, in a loop of 1,000,000 turns: the
-// functions on numbers (story 6). Every value comes from rand(), so no
-// turn can use what another worked out. Totals that must be the same
-// are counted in two ways and printed in pairs.
+// functions on types (story 1) and on numbers (story 6). Every value
+// comes from rand(), so no turn can use what another worked out. Totals
+// that must be the same are counted in two ways and printed in pairs.
 $seed_total = 0;
 $seed_check = 0;
 $division_total = 0;
@@ -15,6 +15,8 @@ $float_total = 0;
 $float_check = 0;
 $base_total = 0;
 $base_check = 0;
+$type_total = 0;
+$type_check = 0;
 $turn_count = 0;
 for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $turn_count++;
@@ -26,6 +28,14 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $division_check += $division_number;
     $division_total += abs($division_number);
     $division_check += $division_number < 0 ? -$division_number : $division_number;
+
+    // What a value is, and a string made a number again.
+    $typed_value = $division_part > 500 ? "$division_number" : $division_number;
+    if (is_int($typed_value)) { $type_total++; }
+    if (is_string($typed_value)) { $type_total += 2; }
+    $type_check += $division_part > 500 ? 2 : 1;
+    $type_total += intval($typed_value);
+    $type_check += $division_number;
 
     // Rounding, of numbers with a fraction of eighths, and square roots.
     $eighth_count = rand(1, 800000);
@@ -82,6 +92,7 @@ for ($row_index = 0; $row_index < 1000000; $row_index++) { $seed_check += mt_ran
 
 totals
 <?php
+echo $type_total, ' ', $type_check, "\n";
 echo $division_total, ' ', $division_check, "\n";
 echo $round_total, ' ', $round_check, "\n";
 echo $extreme_total, ' ', $extreme_check, "\n";
