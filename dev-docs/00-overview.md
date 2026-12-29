@@ -518,6 +518,10 @@ or format, and a compiled program carries them in the same runtime piece
   it, until another is given, the string is used up or the script ends.
   It is the only one here that keeps anything between calls; code from
   `eval` shares it with the script.
+- **The sign of a comparison.** For two strings that differ, `strcmp`,
+  `strncmp` and `strcoll` give the difference of the first two bytes that
+  do. PHP gives what the C library's `memcmp` does, which on some
+  processors is another number: only its sign means anything.
 - **The C locale.** `strcoll` compares bytes as `strcmp` does, and
   `str_word_count` knows the letters from A to Z only, as in PHP when no
   locale is set: there is no `setlocale` yet.
