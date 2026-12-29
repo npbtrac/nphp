@@ -62,15 +62,18 @@ show('count part', substr_count($text, 'a', 1, 5));
 show('count part below zero', substr_count($text, 'a', -8, -2));
 
 echo "--- comparisons\n";
+// Only the sign of what strcmp, strncmp and strcoll give is the same
+// everywhere: PHP gives what the C library's memcmp does, which is another
+// number on another processor.
 $word_items = ['', 'a', 'A', 'b', 'abc', 'ABC', 'abd', "ab\0c", "ab\0d", 'img12', 'img10', 'IMG2', '1.5', '1.50', 'x 01', 'x 1', "\xff"];
 foreach ($word_items as $first_word) {
     foreach ($word_items as $second_word) {
         echo "'$first_word' '$second_word'";
-        echo ' ', strcmp($first_word, $second_word);
+        echo ' ', strcmp($first_word, $second_word) <=> 0;
         echo ' ', strcasecmp($first_word, $second_word);
-        echo ' ', strncmp($first_word, $second_word, 2);
+        echo ' ', strncmp($first_word, $second_word, 2) <=> 0;
         echo ' ', strncasecmp($first_word, $second_word, 2);
-        echo ' ', strcoll($first_word, $second_word);
+        echo ' ', strcoll($first_word, $second_word) <=> 0;
         echo ' ', strnatcmp($first_word, $second_word);
         echo ' ', strnatcasecmp($first_word, $second_word), "\n";
     }
