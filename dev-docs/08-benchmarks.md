@@ -3277,10 +3277,11 @@ The parts that gained the most:
 Of the parts that missed a goal `for-loops`, `inner-returns` and
 `colon-forms` now meet theirs, and so does `variables-by-name` with what
 `main` brought. These still miss, as they do on `main`: interpreted
-`defined-constants` (56.8%), `function-checks` (55.4%), `loop-jumps`
-(51.5%) and `shared-calls` (91.7%); compiled `defined-constants` (28.6%),
-`function-checks` (28.8%), `calls-by-name` (26.7%), `shared-calls` (143.7%),
-and of those with `eval` `eval-code` (34.0%) and `links-in-eval` (33.7%).
+`defined-constants` (56.8%), `function-checks` (55.4%) and `loop-jumps`
+(51.5%); compiled `defined-constants` (28.6%), `function-checks` (28.8%) and
+`calls-by-name` (26.7%). `shared-calls`, `eval-code` and `links-in-eval` did
+until the short functions called across `eval` ran with no interpreter
+([below](#epic-19-stories-3-and-5-functions-with--shared-across-eval)).
 Near their limit: compiled `nested-arrays` (24.3%), interpreted
 `made-closures` (48.8%).
 
@@ -3627,36 +3628,52 @@ calls between them that take longer. Interpreted, `eval-code.php` went from
 
 #### Epic 19, stories 3 and 5: functions with `&` shared across `eval`
 
-Measured on Dec 28, 2026, on a Xeon at 2.10 GHz, `php -n`, 9 rounds each.
-nphp refused the first part before. The limits of parts with `eval` are 70%
-and 30% of PHP's time. With epic 21's functions merged in and the piece for
-`eval` made smaller for them; `script-epic-12-include.php` before that.
+Measured on Dec 28, 2026, on a Xeon at 2.10 GHz, `php -n`, 5 rounds of PHP,
+interpreter mode and the compiled program in turn. The limits of parts with
+`eval` are 70% and 30% of PHP's time, 20% and 10% of its memory: **all meet
+them** since short functions called across `eval` run with no interpreter
+([03-functions.md](03-functions.md#short-functions-called-across-eval)).
 
 | Part | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| Functions with `&` called across `eval` (`shared-calls.php`) | 115.0 ms, 23,968 KiB | 108.0 ms (**94.0%**), 3,640 KiB (15.2%) | 166.8 ms (**145.1%**), 1,748 KiB (7.3%) |
-| `&`, `global` and `static` in `eval` (`links-in-eval.php`) | 277.3 ms, 24,160 KiB | 71.5 ms (25.8%), 3,224 KiB (13.3%) | 99.3 ms (**35.8%**), 1,144 KiB (4.7%) |
-| `parts-epic-15/eval-code.php` | 1,466.6 ms, 24,016 KiB | 388.9 ms (26.5%), 3,492 KiB (14.5%) | 518.4 ms (**35.3%**), 1,132 KiB (4.7%) |
-| `script-epic-15.php` | 3,532.3 ms, 23,916 KiB | 921.1 ms (26.1%), 3,760 KiB (15.7%) | 910.5 ms (25.8%), 1,424 KiB (6.0%) |
-| `script-epic-12-include.php` | 14.2 ms, 24,088 KiB | 5.1 ms (36.0%), 3,780 KiB (15.7%) | 0.6 ms (4.1%), 1,584 KiB (6.6%) |
-| `script-epic-19.php` | 1,225.4 ms, 24,104 KiB | 413.9 ms (33.8%), 3,812 KiB (15.8%) | 207.3 ms (16.9%), 580 KiB (2.4%) |
+| Functions with `&` called across `eval` (`shared-calls.php`) | 100.3 ms, 23,444 KiB | 45.0 ms (44.9%), 3,688 KiB (15.7%) | 27.7 ms (27.6%), 1,852 KiB (7.9%) |
+| `&`, `global` and `static` in `eval` (`links-in-eval.php`) | 259.6 ms, 23,532 KiB | 59.6 ms (23.0%), 3,280 KiB (13.9%) | 71.5 ms (27.6%), 1,044 KiB (4.4%) |
+| `parts-epic-15/eval-code.php` | 1,348.0 ms, 23,352 KiB | 169.7 ms (12.6%), 3,420 KiB (14.6%) | 178.9 ms (13.3%), 1,200 KiB (5.1%) |
+| `script-epic-15.php` | 3,173.6 ms, 23,396 KiB | 700.8 ms (22.1%), 3,816 KiB (16.3%) | 529.5 ms (16.7%), 1,368 KiB (5.8%) |
+| `script-epic-19.php` | 1,119.6 ms, 23,528 KiB | 339.0 ms (30.3%), 3,792 KiB (16.1%) | 166.3 ms (14.9%), 560 KiB (2.4%) |
+| `script-overall.php` | 3,858.1 ms, 23,520 KiB | 1,789.8 ms (46.4%), 4,112 KiB (17.5%) | 799.1 ms (20.7%), 1,048 KiB (4.5%) |
 
-**`shared-calls.php` misses both limits of time by far.** A call from the
-script to a function of `eval`'s code starts a run of its own, where PHP
-calls it as any other: that was so before `&` came to it, and no part
-measured it. nphp keeps the room of the last such run for the next, which
-took a third off; the rest needs one run for the code of both. For the same
-reason these lines are not in `script-epic-19.php`: a script with both `eval`
-and new references in each turn keeps all its variables in the general form,
+A call from the script to a function of `eval`'s code started a run of its
+own, where PHP calls it as any other, and so did the code of each `eval`.
+Before and after, both builds in turn on that machine:
+
+| | Before | Now |
+|---|---|---|
+| `shared-calls.php`, interpreted | 94 ms, 3,536 KiB | 46 ms, 3,688 KiB |
+| `shared-calls.php`, compiled | 146 ms, 1,724 KiB | 28 ms, 1,852 KiB |
+| `eval-code.php`, interpreted | 311 ms, 3,264 KiB | 174 ms, 3,420 KiB |
+| `eval-code.php`, compiled | 458 ms, 1,196 KiB | 180 ms, 1,200 KiB |
+| `links-in-eval.php`, interpreted | 62 ms, 3,120 KiB | 60 ms, 3,280 KiB |
+| `links-in-eval.php`, compiled | 89 ms, 1,048 KiB | 72 ms, 1,044 KiB |
+| `script-epic-15.php`, interpreted | 844 ms, 3,656 KiB | 702 ms, 3,816 KiB |
+| `script-epic-15.php`, compiled | 835 ms, 1,364 KiB | 529 ms, 1,368 KiB |
+
+About 150 KiB of the interpreter's memory here is code of nphp's own file
+that Linux maps in pieces of 64 KiB: what the scripts keep is 0 to 8 KiB
+more, and with the whole file in memory, as in CI, it is 24 KiB more.
+The middle runs of all 128 scripts add up to 16.99 s before and 16.72 s now
+interpreted, 9.42 and 8.70 s compiled. The whole scripts stay within 1%
+but for `script-epic-15.php`, and compiled `script-epic-17.php` (260 to
+264 ms) and `script-epic-21.php` (867 to 877 ms). Slower by more than the
+runs differ: interpreted `column-arrays.php` (148 to 154 ms),
+`string-joins.php` (160 to 166), `text-searches.php` (142 to 147) and
+`setting-calls.php` (252 to 259), compiled `key-lists.php` (53 to 56) and
+`key-lookups.php` (29 to 31), by where the same code lies in the file; all
+are far below their limits.
+
+These lines are not in `script-epic-19.php`: a script with both `eval` and
+new references in each turn keeps all its variables in the general form,
 which made the whole script three times slower.
-
-Against the build before, in instructions run, both without epic 21:
-`eval-code.php` 0.3% more
-interpreted and 4.9% more compiled (the kept room is looked at in each
-`eval`), `links-in-eval.php` 3.2% fewer and 3.0% more, `script-epic-15.php`
-7.3% and 5.1% more, `script-epic-12-include.php` 6.8% and 0.8% more (the
-names its files can call are read once more). `script-epic-12.php`,
-`script-epic-17.php` and `script-epic-19.php` run the same number.
 
 #### Epic 19, story 3: lists read and changed through `&` in turns
 
