@@ -76,6 +76,29 @@ pub const FIRST_BLOCK_MARK: u8 = TEXT_TAG;
 #[allow(dead_code)]
 pub const ARRAY_MARK: u8 = ARRAY_TAG;
 
+/// Makes a value that may take the block of the one it takes the place of.
+#[allow(dead_code)]
+#[inline(always)]
+pub fn lend_spare(
+    spare_item: &mut ItemValue,
+    give_value: impl FnOnce() -> Option<ItemValue>,
+) -> Option<ItemValue> {
+    #[cfg(nphp_takes_spares)]
+    let write_field = |spare_address: *mut ItemValue| {
+        // Safety: the field is the program's own, and has the address of
+        // what is borrowed here for this alone, or none.
+        unsafe {
+            *(crate::native_layout::SPARE_CELL_ADDRESS as *mut *mut ItemValue) = spare_address;
+        }
+    };
+    #[cfg(not(nphp_takes_spares))]
+    let write_field = |_: *mut ItemValue| {};
+    write_field(spare_item);
+    let given_value = give_value();
+    write_field(core::ptr::null_mut());
+    given_value
+}
+
 impl ItemValue {
     pub const NO_VALUE: ItemValue = ItemValue(ValueCell {
         cell_payload: 0,
@@ -409,14 +432,15 @@ impl ItemValue {
         self.read_letter_word()
     }
 
-    /// [`Self::read_letter_word`] of four values; `None` when one has none.
+    /// [`Self::read_letter_word`] of four strings, and lanes that are 0 where
+    /// each has one; `None` when one is no string.
     ///
     /// # Safety
     /// The processor has AVX2.
     #[allow(dead_code)]
     #[target_feature(enable = "avx2")]
     #[inline]
-    pub unsafe fn read_four_words(text_items: [&ItemValue; 4]) -> Option<__m256i> {
+    unsafe fn read_four_lanes(text_items: [&ItemValue; 4]) -> Option<(__m256i, __m256i)> {
         const _: () = assert!(
             size_of::<TextBlock>() == 16 && core::mem::offset_of!(TextBlock, text_length) == 8
         );
@@ -442,8 +466,21 @@ impl ItemValue {
                 _mm256_unpacklo_epi64(even_texts, odd_texts),
                 _mm256_set1_epi64x(i64::from(u32::MAX)),
             );
-            join_four_words(text_lengths, _mm256_unpackhi_epi64(even_texts, odd_texts))
+            Some(join_four_words(text_lengths, _mm256_unpackhi_epi64(even_texts, odd_texts)))
         }
+    }
+
+    /// [`Self::read_letter_word`] of four values; `None` when one has none.
+    ///
+    /// # Safety
+    /// The processor has AVX2.
+    #[allow(dead_code)]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub unsafe fn read_four_words(text_items: [&ItemValue; 4]) -> Option<__m256i> {
+        // Safety: the caller's promise.
+        let (key_words, other_lanes) = unsafe { ItemValue::read_four_lanes(text_items)? };
+        (_mm256_testz_si256(other_lanes, other_lanes) != 0).then_some(key_words)
     }
 
     /// [`Self::read_letter_word`] of a string's block.
@@ -744,12 +781,14 @@ unsafe fn read_words_widely(
     place_items: &[ItemValue],
     item_words: &mut [core::mem::MaybeUninit<u64>],
 ) -> Option<()> {
+    let mut other_lanes = _mm256_setzero_si256();
     let mut read_four =
         |word_chunk: &mut [core::mem::MaybeUninit<u64>; 4], item_chunk: &[ItemValue; 4]| {
             // Safety: the caller's promise; a chunk has room for four words.
             unsafe {
-                let key_words = ItemValue::read_four_words(item_chunk.each_ref())?;
+                let (key_words, wordless_lanes) = ItemValue::read_four_lanes(item_chunk.each_ref())?;
                 _mm256_storeu_si256(word_chunk.as_mut_ptr().cast(), key_words);
+                other_lanes = _mm256_or_si256(other_lanes, wordless_lanes);
             }
             Some(())
         };
@@ -758,35 +797,35 @@ unsafe fn read_words_widely(
     for (word_chunk, item_chunk) in word_chunks.iter_mut().zip(place_items.as_chunks::<4>().0) {
         read_four(word_chunk, item_chunk)?;
     }
-    read_four(item_words.last_chunk_mut()?, place_items.last_chunk()?)
+    if !place_items.len().is_multiple_of(4) {
+        read_four(item_words.last_chunk_mut()?, place_items.last_chunk()?)?;
+    }
+    (_mm256_testz_si256(other_lanes, other_lanes) != 0).then_some(())
 }
 
 /// The words of four strings ([`ItemValue::read_block_word`]) from their
-/// lengths and their first bytes; `None` when one has none.
+/// lengths and their first bytes, and lanes that are 0 where each has one.
 ///
 /// # Safety
 /// The processor has AVX2.
 #[allow(dead_code)]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn join_four_words(text_lengths: __m256i, first_words: __m256i) -> Option<__m256i> {
+unsafe fn join_four_words(text_lengths: __m256i, first_words: __m256i) -> (__m256i, __m256i) {
     let set_numbers = |lane_number: i64| _mm256_set1_epi64x(lane_number);
-    let long_lanes = _mm256_cmpgt_epi64(text_lengths, set_numbers(MOST_PACKED_KEY as i64));
-    let first_bytes = _mm256_and_si256(first_words, set_numbers(0xFF));
-    let digit_starts = _mm256_cmpgt_epi64(set_numbers(i64::from(b'9') + 1), first_bytes);
-    let empty_lanes = _mm256_cmpeq_epi64(text_lengths, _mm256_setzero_si256());
-    let other_lanes = _mm256_or_si256(_mm256_or_si256(long_lanes, digit_starts), empty_lanes);
-    if _mm256_testz_si256(other_lanes, other_lanes) == 0 {
-        return None;
-    }
-    // As `read_block_word` does it.
-    let unused_bits = _mm256_sub_epi64(set_numbers(64), _mm256_slli_epi64::<3>(text_lengths));
-    let text_bits = _mm256_srlv_epi64(
-        _mm256_sllv_epi64(first_words, unused_bits),
-        _mm256_sub_epi64(unused_bits, set_numbers(8)),
-    );
+    // The bits past the string's bytes, which start at the second byte.
+    // Kept below 64, the shift needs no look at strings too long for one.
+    let used_bits = _mm256_and_si256(_mm256_slli_epi64::<3>(text_lengths), set_numbers(0x38));
+    let unused_bits = _mm256_sllv_epi64(set_numbers(-0x100), used_bits);
+    let text_bits = _mm256_andnot_si256(unused_bits, _mm256_slli_epi64::<8>(first_words));
     let length_bits = _mm256_add_epi64(_mm256_add_epi64(text_lengths, text_lengths), set_numbers(1));
-    Some(_mm256_or_si256(text_bits, length_bits))
+    let key_words = _mm256_or_si256(text_bits, length_bits);
+    // More bytes than one has, or a first byte that is a digit or below:
+    // that of an empty string is 0 here.
+    const _: () = assert!(MOST_PACKED_KEY == 7);
+    let long_lanes = _mm256_srli_epi64::<3>(text_lengths);
+    let digit_starts = _mm256_subs_epu8(set_numbers((i64::from(b'9') + 1) << 8), key_words);
+    (key_words, _mm256_or_si256(long_lanes, digit_starts))
 }
 
 /// How a string that is looked for starts: its first 8 bytes, those it has.

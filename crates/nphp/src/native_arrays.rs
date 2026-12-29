@@ -377,21 +377,84 @@ impl JoinedKeyRead {
         {
             return None;
         }
-        let crate::value_rules::ValueView::TextBytes(left_bytes) =
-            view_constant(&bytecode_program.constant_items[constant_index as usize])
-        else {
-            return None;
-        };
-        // A key that begins so is never a whole number (`'8'` is 8).
-        let is_text_key = left_bytes
-            .first()
-            .is_some_and(|&first_byte| !first_byte.is_ascii_digit() && first_byte != b'-');
-        (is_text_key && left_bytes.len() <= MOST_JOINED_KEY).then(|| JoinedKeyRead {
+        Some(JoinedKeyRead {
             target_slot,
             container_slot,
             right_slot,
             read_kind,
-            left_bytes: left_bytes.to_vec(),
+            left_bytes: find_joined_text(bytecode_program, constant_index)?,
+        })
+    }
+}
+
+/// The constant a key is joined of, as a [`JoinedKeyRead`] and a
+/// [`JoinedKeyWrite`] take it: a string that begins as no whole number
+/// does (`'8'` is 8).
+fn find_joined_text(bytecode_program: &BytecodeProgram, constant_index: u32) -> Option<Vec<u8>> {
+    let crate::value_rules::ValueView::TextBytes(left_bytes) =
+        view_constant(&bytecode_program.constant_items[constant_index as usize])
+    else {
+        return None;
+    };
+    let is_text_key = left_bytes
+        .first()
+        .is_some_and(|&first_byte| !first_byte.is_ascii_digit() && first_byte != b'-');
+    (is_text_key && left_bytes.len() <= MOST_JOINED_KEY).then(|| left_bytes.to_vec())
+}
+
+/// `$container['<text>' . $right] = source`, joined and read as a
+/// [`JoinedKeyRead`]'s key is ([`NativeCompiler::emit_joined_key_write`]).
+#[derive(Debug, Clone)]
+pub(super) struct JoinedKeyWrite {
+    container_slot: u32,
+    right_slot: u32,
+    source_operand: ValueOperand,
+    is_moved: bool,
+    left_bytes: Vec<u8>,
+}
+
+impl JoinedKeyWrite {
+    /// The [`JoinedKeyWrite`] at `join_index`.
+    pub(super) fn find_write(
+        bytecode_program: &BytecodeProgram,
+        instruction_items: &[CodeInstruction],
+        join_index: usize,
+    ) -> Option<JoinedKeyWrite> {
+        let (
+            CodeInstruction::JoinValues {
+                target_slot: join_slot,
+                left_operand: ValueOperand::ConstantItem(constant_index),
+                right_operand: ValueOperand::SlotValue(right_slot),
+            },
+            CodeInstruction::WriteOffset {
+                result_slot: NO_RESULT_SLOT,
+                container_slot,
+                key_operand: ValueOperand::SlotValue(key_slot),
+                stored_operand,
+                is_moved,
+            },
+        ) = (
+            *instruction_items.get(join_index)?,
+            *instruction_items.get(join_index + 1)?,
+        )
+        else {
+            return None;
+        };
+        let source_operand = stored_operand.find_operand();
+        if key_slot != join_slot
+            || [right_slot, container_slot].contains(&join_slot)
+            || [join_slot, container_slot]
+                .iter()
+                .any(|&used_slot| source_operand == ValueOperand::SlotValue(used_slot))
+        {
+            return None;
+        }
+        Some(JoinedKeyWrite {
+            container_slot,
+            right_slot,
+            source_operand,
+            is_moved,
+            left_bytes: find_joined_text(bytecode_program, constant_index)?,
         })
     }
 }
@@ -494,7 +557,9 @@ pub(super) struct PathChange<'path> {
 }
 
 /// How many keys written in the script as strings the program looks
-/// elements up by: each keeps the place it found last.
+/// elements up by: each keeps the place it found last. Twice as many as the
+/// script has: a loop's code may be there twice (`crate::whole_loops`), and
+/// keys that share a place would each write over the other's.
 pub(super) fn count_place_hints(bytecode_program: &BytecodeProgram) -> u32 {
     let is_text_key = |value_operand: ValueOperand| match value_operand {
         ValueOperand::ConstantItem(constant_index) => matches!(
@@ -522,6 +587,7 @@ pub(super) fn count_place_hints(bytecode_program: &BytecodeProgram) -> u32 {
             _ => false,
         })
         .count() as u32
+        * 2
 }
 
 /// Whether the function only says whether an array has a key.
@@ -863,13 +929,6 @@ impl NativeCompiler<'_> {
         key_read: &JoinedKeyRead,
         after_label: CodeLabel,
     ) {
-        // The left part's length, then its bytes in as many as the
-        // runtime copies.
-        self.align_constants();
-        let left_offset = self.add_constant(&(key_read.left_bytes.len() as u64).to_le_bytes());
-        let mut record_bytes = [0; MOST_JOINED_KEY];
-        record_bytes[..key_read.left_bytes.len()].copy_from_slice(&key_read.left_bytes);
-        self.add_constant(&record_bytes);
         let general_label = self.code_assembler.create_label();
         let read_kind = key_read.read_kind;
         let missing_label = if read_kind.is_quiet() {
@@ -878,26 +937,8 @@ impl NativeCompiler<'_> {
             general_label
         };
         self.emit_integer_check(ValueOperand::SlotValue(key_read.right_slot), general_label);
-        let slot_base = self.slot_base;
-        let assembler = &mut self.code_assembler;
-        assembler.emit_compare_byte(
-            find_tag_field(slot_base, key_read.container_slot),
-            ARRAY_TAG,
-        );
-        assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
-        assembler.emit_load_memory(
-            RDI_REGISTER,
-            find_cell_field(slot_base, key_read.container_slot),
-        );
-        assembler.emit_load_address(RSI_REGISTER, left_offset);
-        assembler.emit_load_memory(
-            RDX_REGISTER,
-            find_cell_field(slot_base, key_read.right_slot),
-        );
-        assembler.emit_call_address(NPHP_FIND_JOINED_ITEM_ADDRESS);
-        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
-        assembler.emit_jump_if(EQUAL_CONDITION, missing_label);
-        assembler.emit_register_operation(MOV_OPCODE, RDX_REGISTER, RAX_REGISTER);
+        self.emit_array_load(key_read.container_slot, general_label);
+        self.emit_joined_search(&key_read.left_bytes, key_read.right_slot, missing_label);
         self.emit_found_read(
             bytecode_program,
             (key_read.target_slot, None),
@@ -907,6 +948,60 @@ impl NativeCompiler<'_> {
         let assembler = &mut self.code_assembler;
         assembler.emit_jump(after_label);
         assembler.place_label(general_label);
+    }
+
+    /// `$container['<text>' . $right] = source`, as
+    /// [`Self::emit_joined_key_read`], when the array is the variable's own
+    /// and has the key: on to `after_label` past the join and the write.
+    pub(super) fn emit_joined_key_write(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        key_write: &JoinedKeyWrite,
+        after_label: CodeLabel,
+    ) {
+        let general_label = self.code_assembler.create_label();
+        self.emit_integer_check(ValueOperand::SlotValue(key_write.right_slot), general_label);
+        self.emit_array_load(key_write.container_slot, general_label);
+        emit_own_check(&mut self.code_assembler, general_label);
+        self.emit_joined_search(&key_write.left_bytes, key_write.right_slot, general_label);
+        let assembler = &mut self.code_assembler;
+        emit_tag_compare(assembler, RDX_REGISTER, REFERENCE_TAG);
+        assembler.emit_jump_if(EQUAL_CONDITION, general_label);
+        self.emit_source_load(
+            bytecode_program,
+            key_write.source_operand,
+            key_write.is_moved,
+            general_label,
+        );
+        self.emit_item_store(match key_write.source_operand {
+            ValueOperand::SlotValue(source_slot) if key_write.is_moved => Some(source_slot),
+            _ => None,
+        });
+        let assembler = &mut self.code_assembler;
+        assembler.emit_jump(after_label);
+        assembler.place_label(general_label);
+    }
+
+    /// rdx = the element of the array rax points at whose key is the text
+    /// joined with the whole number of `right_slot`; on to `missing_label`
+    /// when there is none.
+    fn emit_joined_search(&mut self, left_bytes: &[u8], right_slot: u32, missing_label: CodeLabel) {
+        // The left part's length, then its bytes in as many as the
+        // runtime copies.
+        self.align_constants();
+        let left_offset = self.add_constant(&(left_bytes.len() as u64).to_le_bytes());
+        let mut record_bytes = [0; MOST_JOINED_KEY];
+        record_bytes[..left_bytes.len()].copy_from_slice(left_bytes);
+        self.add_constant(&record_bytes);
+        let right_field = find_cell_field(self.slot_base, right_slot);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_register_operation(MOV_OPCODE, RDI_REGISTER, RAX_REGISTER);
+        assembler.emit_load_address(RSI_REGISTER, left_offset);
+        assembler.emit_load_memory(RDX_REGISTER, right_field);
+        assembler.emit_call_address(NPHP_FIND_JOINED_ITEM_ADDRESS);
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(EQUAL_CONDITION, missing_label);
+        assembler.emit_register_operation(MOV_OPCODE, RDX_REGISTER, RAX_REGISTER);
     }
 
     /// `target = $left[<key>] . $right[<key>]` when both arrays are lists,

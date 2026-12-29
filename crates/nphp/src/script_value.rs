@@ -1060,6 +1060,15 @@ impl PackedText {
         (self.packed_bytes.to_le_bytes(), self.text_length)
     }
 
+    /// Its word as a key a table keeps in itself, when it is a short string
+    /// that begins as no whole number does.
+    #[inline(always)]
+    pub fn find_key_word(self) -> Option<u64> {
+        let first_word = self.packed_bytes as u64;
+        (self.text_length <= crate::key_texts::MOST_PACKED_KEY && first_word as u8 > b'9')
+            .then(|| crate::key_texts::join_key_word(first_word, self.text_length))
+    }
+
     /// The string as one of its own; `None` past a memory limit.
     pub fn create_text(self) -> Option<TextValue> {
         let mut text_value = TextValue::create_filled(self.text_length)?;

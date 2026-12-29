@@ -8,10 +8,13 @@
 //! ([`UNMADE_INDEX`]): most of these arrays are read a few times and let go
 //! of.
 
-use super::array_fillers::has_apart_words;
+use super::array_fillers::{copy_key_words, has_apart_words, has_rising_words, has_unlike_words};
 use super::*;
-use crate::array_items::{INTEGER_MARK, MARK_OFFSET};
-use crate::item_scans::copy_marked_items;
+use crate::array_items::{FIRST_BLOCK_MARK, INTEGER_MARK, MARK_OFFSET};
+use crate::item_scans::{
+    FEWEST_WIDE_PLACES, copy_items_over, copy_marked_items, find_most_mark, move_item_bytes,
+    write_run_over,
+};
 use crate::value_rules::float_power::has_fused_path;
 use core::arch::x86_64::*;
 use core::mem::MaybeUninit;
@@ -34,6 +37,82 @@ pub enum NewItems<'item> {
     RepeatedItem(&'item ItemValue),
     /// 0, 1, 2 and so on.
     PlaceNumbers,
+}
+
+/// The values the block of a new array still has, of the one whose block it
+/// is ([`ArrayValue::open_given`]): what writes the new ones lets go of
+/// them, or [`Self::release_all`] does, before anything else is done.
+#[must_use]
+pub struct HeldItems {
+    pub(super) held_count: usize,
+    /// The value the old array was.
+    pub(super) spare_item: Option<&'static mut ItemValue>,
+}
+
+impl HeldItems {
+    /// Lets go of the values of some places, which have none then.
+    ///
+    /// # Safety
+    /// They are the caller's, and among those that are held.
+    pub(crate) unsafe fn release_places(&mut self, first_place: *mut ItemValue, count: usize) {
+        // Safety: the caller's promise.
+        let place_items = unsafe { core::slice::from_raw_parts_mut(first_place, count) };
+        for held_item in place_items {
+            if !held_item.is_block() {
+                continue;
+            }
+            let held_item = core::mem::replace(held_item, ItemValue::NO_VALUE);
+            // What the new array is made of may be in an array this one
+            // had: that is kept until the new one takes its place.
+            if held_item.view_array().is_some()
+                && let Some(spare_item) = &mut self.spare_item
+            {
+                if spare_item.view_array().is_none() {
+                    spare_item.write_over(ItemValue::create_array(ArrayValue::create_empty()));
+                }
+                if let Some(kept_list) = spare_item.find_array_mut() {
+                    // Past the memory limit, which ends the script, it is
+                    // not let go of.
+                    let kept_item = core::mem::ManuallyDrop::new(held_item);
+                    let _ = kept_list
+                        .append_item(ItemValue::clone(&kept_item))
+                        .map(|()| {
+                            drop(core::mem::ManuallyDrop::into_inner(kept_item));
+                        });
+                }
+            }
+        }
+    }
+
+    /// Lets go of those from one place on.
+    ///
+    /// # Safety
+    /// `item_start` is the first place of the block.
+    #[inline(always)]
+    unsafe fn release_rest(&mut self, item_start: *mut ItemValue, first_place: usize) {
+        // Safety: the caller's promise; nothing reads them after.
+        unsafe {
+            let place_start = item_start.add(first_place);
+            let place_count = self.held_count - first_place;
+            match find_most_mark(core::slice::from_raw_parts(place_start, place_count)) {
+                ..FIRST_BLOCK_MARK => {}
+                FIRST_BLOCK_MARK => release_text_items(place_start, place_count),
+                _ => self.release_places(place_start, place_count),
+            }
+        }
+    }
+
+    /// Lets go of all.
+    ///
+    /// # Safety
+    /// As [`Self::release_rest`]'s.
+    #[inline(always)]
+    unsafe fn release_all(mut self, item_start: *mut ItemValue) {
+        if self.held_count != 0 {
+            // Safety: the caller's promise.
+            unsafe { self.release_rest(item_start, 0) };
+        }
+    }
 }
 
 /// The form PHP's array has for some whole numbers as its keys.
@@ -104,6 +183,54 @@ impl NewItems<'_> {
         }
     }
 
+    /// [`Self::write_items`] over the values a block still has, at its
+    /// first places: in one pass when those are as many.
+    ///
+    /// # Safety
+    /// As its own; `item_start` is the first place of the block.
+    #[inline(always)]
+    unsafe fn write_over(
+        self,
+        item_count: usize,
+        item_start: *mut ItemValue,
+        mut held_items: HeldItems,
+    ) {
+        // Safety: the caller's promise; the processor has AVX2 where that
+        // is asked for.
+        unsafe {
+            if item_count < FEWEST_WIDE_PLACES
+                || held_items.held_count < item_count
+                || !has_fused_path()
+            {
+                held_items.release_all(item_start);
+                return self.write_items(item_count, item_start);
+            }
+            match self {
+                NewItems::CopiedItems(place_items) => {
+                    let place_items = place_items.get_unchecked(..item_count);
+                    if copy_items_over(place_items, item_start, &mut held_items) >= FIRST_BLOCK_MARK
+                    {
+                        count_block_uses(place_items);
+                    }
+                }
+                NewItems::RepeatedItem(item_value) if !item_value.is_block() => {
+                    write_run_over((item_value, 0), item_count, item_start, &mut held_items);
+                }
+                NewItems::PlaceNumbers => {
+                    let first_number = ItemValue::create_integer(0);
+                    write_run_over((&first_number, 1), item_count, item_start, &mut held_items);
+                }
+                _ => {
+                    held_items.release_all(item_start);
+                    return self.write_items(item_count, item_start);
+                }
+            }
+            if held_items.held_count != item_count {
+                held_items.release_rest(item_start, item_count);
+            }
+        }
+    }
+
     fn create_item(self, item_index: usize) -> ItemValue {
         match self {
             NewItems::CopiedItems(place_items) => place_items[item_index].clone(),
@@ -146,6 +273,37 @@ unsafe fn copy_new_item(item_value: &ItemValue, item_place: *mut ItemValue) {
     unsafe { copy_item_bytes(core::slice::from_ref(item_value), item_place) };
     if item_value.is_block() {
         item_value.count_use();
+    }
+}
+
+/// Leaves the first `missing_count` places of a list without a value, four
+/// a step, so that their number is seldom what a jump waits for: those of
+/// the last step past them, among the `place_count` there are, are written
+/// next.
+///
+/// # Safety
+/// The places are the caller's to write.
+#[inline(always)]
+unsafe fn write_missing_items(
+    item_start: *mut ItemValue,
+    missing_count: usize,
+    place_count: usize,
+) {
+    // Safety: the caller's promise.
+    unsafe {
+        let wide_count = missing_count.next_multiple_of(4);
+        if wide_count > place_count {
+            for place_index in 0..missing_count {
+                item_start.add(place_index).write(ItemValue::NO_VALUE);
+            }
+            return;
+        }
+        for step_index in 0..wide_count / 4 {
+            item_start
+                .add(4 * step_index)
+                .cast::<[ItemValue; 4]>()
+                .write([ItemValue::NO_VALUE; 4]);
+        }
     }
 }
 
@@ -245,11 +403,12 @@ fn find_number_form(key_numbers: impl Iterator<Item = u64>, first_room: usize) -
 }
 
 /// Whether PHP's array for `item_count` elements stays packed when it gets
-/// them at the keys from `first_key` on.
+/// them at the keys from `first_key` on: when the first of them is in the
+/// room it has from the start.
 #[inline(always)]
 pub fn keeps_list(first_key: usize, item_count: usize) -> bool {
-    let key_numbers = (first_key as u64..).take(item_count);
-    find_number_form(key_numbers, item_count) != NumberForm::PlainTable
+    first_key == 0
+        || (first_key as u64) < (item_count as u64).next_power_of_two().max(FIRST_PHP_ROOM)
 }
 
 impl TableFiller {
@@ -291,14 +450,6 @@ impl TableFiller {
             NUMBER_KEYS_MARK
         };
         self.finish_full()
-    }
-
-    /// The places for the keys of a table made for `key_count`.
-    #[inline(always)]
-    fn find_key_places(&mut self, key_count: usize) -> &mut [MaybeUninit<u64>] {
-        debug_assert!(key_count <= self.room_count as usize);
-        // Safety: room for as many keys, which are only written through it.
-        unsafe { core::slice::from_raw_parts_mut(self.key_start.cast(), key_count) }
     }
 }
 
@@ -370,10 +521,10 @@ impl ArrayValue {
     /// A list of values, one at least.
     #[inline(always)]
     pub fn create_item_list(item_count: usize, new_items: NewItems<'_>) -> Option<ArrayValue> {
-        let array_value = ArrayValue::create_given(false, item_count)?;
+        let (array_value, held_items) = ArrayValue::open_given(false, item_count)?;
         // Safety: a list of ours, with room for as many.
         unsafe {
-            new_items.write_items(item_count, array_value.find_view().find_items());
+            new_items.write_over(item_count, array_value.find_view().find_items(), held_items);
             array_value.write_counts(item_count, item_count);
         }
         Some(array_value)
@@ -399,11 +550,11 @@ impl ArrayValue {
         (first_count, first_items): (usize, NewItems<'_>),
         (last_count, last_items): (usize, NewItems<'_>),
     ) -> Option<ArrayValue> {
-        let array_value = ArrayValue::create_given(false, first_count + last_count)?;
+        let (array_value, held_items) = ArrayValue::open_given(false, first_count + last_count)?;
         // Safety: a list of ours, with room for as many.
         unsafe {
             let item_start = array_value.find_view().find_items();
-            first_items.write_items(first_count, item_start);
+            first_items.write_over(first_count, item_start, held_items);
             last_items.write_items(last_count, item_start.add(first_count));
             array_value.write_counts(first_count + last_count, first_count + last_count);
         }
@@ -431,6 +582,33 @@ impl ArrayValue {
             array_value.write_counts(item_count, item_count);
         }
         Some(array_value)
+    }
+
+    /// The list as `array_merge` makes one of it and of other values, which
+    /// come before its own (`comes_first`) or after them: `false`, with
+    /// nothing done, when it is no list used once with room for them.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn join_in_place(&mut self, given_items: &[ItemValue], comes_first: bool) -> bool {
+        let array_header = self.find_view().find_header();
+        let own_count = array_header.used_count as usize;
+        let item_count = own_count + given_items.len();
+        if item_count > array_header.room_count as usize || !self.is_quick_list() {
+            return false;
+        }
+        // Safety: a list of the caller's own, with room for as many; the
+        // values are another array's, as this one is used once.
+        unsafe {
+            let item_start = self.find_view().find_items();
+            let mut given_start = item_start.add(own_count);
+            if comes_first {
+                move_item_bytes(item_start, item_start.add(given_items.len()), own_count);
+                given_start = item_start;
+            }
+            NewItems::CopiedItems(given_items).write_items(given_items.len(), given_start);
+            self.write_list_end(item_count as u32, find_room_marks(item_count as u32));
+        }
+        true
     }
 
     /// The values in lists of `chunk_size`, but for the last one, which may
@@ -478,7 +656,6 @@ impl ArrayValue {
             let array_header = array_view.find_header();
             array_header.use_count == 1
                 && array_header.block_form == LIST_FORM
-                && array_header.room_count as usize == item_count
                 && array_header.used_count as usize == item_count
         };
         let find_chunks = || place_items.chunks(chunk_size);
@@ -537,13 +714,11 @@ impl ArrayValue {
         }
         if is_list {
             let first_place = first_key as usize;
-            let array_value = ArrayValue::create_given(false, first_place + item_count)?;
+            let array_value = ArrayValue::create_holed(first_place + item_count)?;
             // Safety: a list of ours, with room for as many.
             unsafe {
                 let item_start = array_value.find_view().find_items();
-                for place_index in 0..first_place {
-                    item_start.add(place_index).write(ItemValue::NO_VALUE);
-                }
+                write_missing_items(item_start, first_place, first_place + item_count);
                 new_items.write_items(item_count, item_start.add(first_place));
                 array_value.write_counts(first_place + item_count, item_count);
             }
@@ -585,13 +760,13 @@ impl ArrayValue {
         find_word: impl Fn(usize) -> u64,
         new_items: NewItems<'_>,
     ) -> Option<ArrayValue> {
-        let table_filler = TableFiller::create_filler(key_count)?;
+        let (table_filler, held_items) = TableFiller::open_filler(key_count)?;
         // Safety: room for as many keys and values.
         Some(unsafe {
             for key_index in 0..key_count {
                 *table_filler.key_start.add(key_index) = find_word(key_index);
             }
-            new_items.write_items(key_count, table_filler.item_start);
+            new_items.write_over(key_count, table_filler.item_start, held_items);
             table_filler.finish_apart(key_count, true, NO_NEXT_KEY)
         })
     }
@@ -615,7 +790,7 @@ impl ArrayValue {
         // Safety: written above; the processor has AVX2.
         unsafe {
             let new_words = new_words.as_ptr().cast::<u64>();
-            if key_count > 1 && !has_apart_words(new_words, key_count) {
+            if key_count > 1 && !has_apart_words(new_words, key_count, true) {
                 return None;
             }
             ArrayValue::create_packed_table(
@@ -652,22 +827,37 @@ impl ArrayValue {
                 NumberForm::PlainTable => {}
             }
         }
-        let mut table_filler = TableFiller::create_filler(key_count)?;
-        let is_text = read_item_words(key_items, table_filler.find_key_places(key_count))?;
+        // Every key is looked at before anything is written: a warning of
+        // one may have the old array read.
         if key_count <= MOST_COMPARED_KEYS && has_fused_path() {
+            let mut key_words = [MaybeUninit::<u64>::uninit(); MOST_COMPARED_KEYS];
+            let is_text = read_item_words(key_items, &mut key_words[..key_count])?;
             // Safety: the keys are written; the processor has AVX2.
             unsafe {
-                if key_count == 1 || has_apart_words(table_filler.key_start, key_count) {
-                    new_items.write_items(key_count, table_filler.item_start);
+                let key_words = core::slice::from_raw_parts(key_words.as_ptr().cast(), key_count);
+                let is_rising = has_rising_words(key_words.as_ptr(), key_count, is_text);
+                if is_rising || has_unlike_words(key_words.as_ptr(), key_count) {
+                    let (table_filler, held_items) = TableFiller::open_filler(key_count)?;
+                    copy_key_words(key_words, table_filler.key_start);
+                    new_items.write_over(key_count, table_filler.item_start, held_items);
                     let next_key = if is_text {
                         NO_NEXT_KEY
+                    } else if is_rising {
+                        // The last is the greatest.
+                        find_later_key(key_words.last_chunk::<1>()?.as_ptr(), 1)
                     } else {
-                        find_later_key(table_filler.key_start, key_count)
+                        find_later_key(key_words.as_ptr(), key_count)
                     };
                     return Some(table_filler.finish_apart(key_count, is_text, next_key));
                 }
             }
         }
+        if !key_items.iter().all(|key_item| {
+            key_item.view_integer().is_some() || key_item.read_letter_word().is_some()
+        }) {
+            return None;
+        }
+        let table_filler = TableFiller::create_filler(key_count)?;
         table_filler.add_keyed_items(key_items, new_items)
     }
 
@@ -677,7 +867,7 @@ impl ArrayValue {
     #[inline(never)]
     fn create_holed_list(key_items: &[ItemValue], new_items: NewItems<'_>) -> Option<ArrayValue> {
         let last_key = key_items.last()?.view_integer()? as usize;
-        let array_value = ArrayValue::create_given(false, last_key + 1)?;
+        let array_value = ArrayValue::create_holed(last_key + 1)?;
         // Safety: a list of ours, with room for as many.
         unsafe {
             let item_start = array_value.find_view().find_items();
@@ -713,13 +903,13 @@ impl ArrayValue {
         if most_count > MOST_COMPARED_KEYS || !has_fused_path() {
             return None;
         }
-        let table_filler = TableFiller::create_filler(most_count)?;
+        let (table_filler, held_items) = TableFiller::open_filler(most_count)?;
         let (item_start, key_start) = (table_filler.item_start, table_filler.key_start);
         let mut key_count = first_keys.len();
         // Safety: room for the keys of all; the processor has AVX2.
         unsafe {
-            core::ptr::copy_nonoverlapping(first_keys.as_ptr(), key_start, key_count);
-            NewItems::CopiedItems(first_items).write_items(key_count, item_start);
+            copy_key_words(first_keys, key_start);
+            NewItems::CopiedItems(first_items).write_over(key_count, item_start, held_items);
             for (later_keys, later_items) in later_elements {
                 for (&key_word, later_item) in later_keys.iter().zip(later_items) {
                     match find_key_word(key_start, key_count, key_word) {
@@ -749,6 +939,94 @@ impl ArrayValue {
                 array_value.rebuild_block(true, fitting_room).ok()?;
             }
             Some(array_value)
+        }
+    }
+
+    /// The values of a list, then the later ones, which are moved there.
+    #[inline(always)]
+    pub fn create_longer_list(
+        place_items: &[ItemValue],
+        later_items: &mut [ItemValue],
+    ) -> Option<ArrayValue> {
+        let (first_count, item_count) = (place_items.len(), place_items.len() + later_items.len());
+        let (array_value, held_items) = ArrayValue::open_given(false, item_count)?;
+        // Safety: a list of ours, with room for as many.
+        unsafe {
+            let item_start = array_value.find_view().find_items();
+            NewItems::CopiedItems(place_items).write_over(first_count, item_start, held_items);
+            for (later_index, later_item) in later_items.iter_mut().enumerate() {
+                item_start
+                    .add(first_count + later_index)
+                    .write(core::mem::replace(later_item, ItemValue::NO_VALUE));
+            }
+            array_value.write_counts(item_count, item_count);
+        }
+        Some(array_value)
+    }
+
+    /// A copy of a list with some values written over, which are moved
+    /// there: `place_words` has the place of each, one of the list's.
+    #[inline(always)]
+    pub fn copy_written_list(
+        list_view: ArrayView<'_>,
+        place_words: &[u64],
+        written_pairs: &mut [[ItemValue; 2]],
+    ) -> Option<ArrayValue> {
+        let same_list = ArrayValue::copy_changed_list(
+            list_view,
+            core::iter::empty::<(usize, &ItemValue)>(),
+            |_, _| None,
+        )?;
+        // Safety: a list of ours, whose places all have a value.
+        unsafe {
+            let item_start = same_list.find_view().find_items();
+            for (&place_word, [_, value_item]) in place_words.iter().zip(written_pairs) {
+                (*item_start.add(place_word as usize))
+                    .write_over(core::mem::replace(value_item, ItemValue::NO_VALUE));
+            }
+        }
+        Some(same_list)
+    }
+
+    /// [`Self::create_merged_table`] with keys, each a packed string's word,
+    /// whose values are moved there.
+    #[inline(always)]
+    pub fn create_written_table(
+        (first_keys, first_items): (&[u64], &[ItemValue]),
+        next_key: i64,
+        new_words: &[u64],
+        written_pairs: &mut [[ItemValue; 2]],
+    ) -> Option<ArrayValue> {
+        let mut key_count = first_keys.len();
+        let most_count = key_count + new_words.len();
+        if most_count > MOST_COMPARED_KEYS || !has_fused_path() {
+            return None;
+        }
+        let (table_filler, held_items) = TableFiller::open_filler(most_count)?;
+        let (item_start, key_start) = (table_filler.item_start, table_filler.key_start);
+        // Safety: room for the keys of all; the processor has AVX2.
+        unsafe {
+            copy_key_words(first_keys, key_start);
+            NewItems::CopiedItems(first_items).write_over(key_count, item_start, held_items);
+            for (&key_word, [_, value_item]) in new_words.iter().zip(written_pairs) {
+                let new_item = core::mem::replace(value_item, ItemValue::NO_VALUE);
+                // Among the first table's keys, which were not written just
+                // now, and those added here, which are few.
+                let own_place = find_key_word(first_keys.as_ptr(), first_keys.len(), key_word)
+                    .or_else(|| {
+                        (first_keys.len()..key_count)
+                            .find(|&place_index| *key_start.add(place_index) == key_word)
+                    });
+                match own_place {
+                    Some(place_index) => (*item_start.add(place_index)).write_over(new_item),
+                    None => {
+                        *key_start.add(key_count) = key_word;
+                        item_start.add(key_count).write(new_item);
+                        key_count += 1;
+                    }
+                }
+            }
+            Some(table_filler.finish_apart(key_count, true, next_key))
         }
     }
 
@@ -809,7 +1087,7 @@ impl ArrayValue {
                 table_filler.finish_apart(item_count, false, last_place as i64 + 1)
             });
         }
-        let array_value = ArrayValue::create_given(false, last_place + 1)?;
+        let array_value = ArrayValue::create_holed(last_place + 1)?;
         // Safety: a list of ours, with room for as many.
         unsafe {
             let item_start = array_value.find_view().find_items();

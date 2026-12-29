@@ -444,7 +444,7 @@ fn refuse_wrong_arguments() {
 #[test]
 #[rustfmt::skip]
 fn refuse_wrong_builders() {
-    let script_start = "<?php\n$list = [1]; $text = \"abc\"; $last = [PHP_INT_MAX => 1];\n";
+    let script_start = "<?php\n$list = [1]; $text = \"abc\"; $last = [PHP_INT_MAX => 1]; $held = [\"k\" => [1]];\n";
     check_refused_calls("wrong-builder", script_start, &[
         ("array_merge(1)", "TypeError: array_merge(): Argument #1 must be of type array, int given", "array_merge(1)"),
         ("array_merge([1], null)", "TypeError: array_merge(): Argument #2 must be of type array, null given", "array_merge(Array, NULL)"),
@@ -453,6 +453,10 @@ fn refuse_wrong_builders() {
         ("array_replace()", "ArgumentCountError: array_replace() expects at least 1 argument, 0 given", "array_replace()"),
         ("array_replace([1], 2)", "TypeError: array_replace(): Argument #2 must be of type array, int given", "array_replace(Array, 2)"),
         ("array_replace_recursive([1], [2], 1.5)", "TypeError: array_replace_recursive(): Argument #3 must be of type array, float given", "array_replace_recursive(Array, Array, 1.5)"),
+        ("array_merge(5, [\"a\" => $text])", "TypeError: array_merge(): Argument #1 must be of type array, int given", "array_merge(5, Array)"),
+        ("array_merge($list, [\"a\" => [$list]], 7)", "TypeError: array_merge(): Argument #3 must be of type array, int given", "array_merge(Array, Array, 7)"),
+        ("array_replace(null, [$text => 1], [2])", "TypeError: array_replace(): Argument #1 ($array) must be of type array, null given", "array_replace(NULL, Array, Array)"),
+        ("array_replace_recursive([\"x\" => [\"k\" => $held]], [\"x\" => $held])", "Error: Recursion detected", "array_replace_recursive(Array, Array)"),
         ("array_combine([1, 2], [1])", "ValueError: array_combine(): Argument #1 ($keys) and argument #2 ($values) must have the same number of elements", "array_combine(Array, Array)"),
         ("array_combine([1])", "ArgumentCountError: array_combine() expects exactly 2 arguments, 1 given", "array_combine(Array)"),
         ("array_combine([1], 2)", "TypeError: array_combine(): Argument #2 ($values) must be of type array, int given", "array_combine(Array, 2)"),

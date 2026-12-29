@@ -758,6 +758,8 @@ fn replace_deeply(
         let Ok(mut inner_array) = new_array.take_element(own_place).0.take_array() else {
             unreachable!("the element was an array");
         };
+        // PHP marks the copy, not the array it shares with others.
+        inner_array.make_own().map_err(fail_array)?;
         let own_walk = WalkedArray {
             block_address: inner_array.find_view().find_address(),
             outer_array: walked_array,

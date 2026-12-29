@@ -75,11 +75,11 @@ use crate::scope_rules::{
 };
 use crate::script_bytecode::{
     BytecodeProgram, CallFailure, CodeBlock, CodeInstruction, FRAME_MEMORY_SIZE, GLOBAL_FRAME,
-    InlineSite, JOINED_PART_COUNT, MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand, RETURNED_VALUE,
-    SHORT_ARGUMENT_COUNT, SPREAD_CHANGE_BIT, STRICT_CALL_BIT, StoredOperand, ValueOperand,
-    compile_bytecode, find_character_jump, find_jump_target, find_once_read_texts, find_whole_cast,
-    find_written_slot, list_operands, list_shown_slots, read_direct_program, replace_operand,
-    view_constant,
+    INNER_PLACE_SHIFT, InlineSite, JOINED_PART_COUNT, MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand,
+    RETURNED_VALUE, SHORT_ARGUMENT_COUNT, SPREAD_CHANGE_BIT, STRICT_CALL_BIT, StoredOperand,
+    ValueOperand, compile_bytecode, find_character_jump, find_jump_target, find_once_read_texts,
+    find_whole_cast, find_written_slot, list_operands, list_shown_slots, read_direct_program,
+    replace_operand, view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{
@@ -143,7 +143,8 @@ use crate::value_rules::{
     PLAN_FLOATS_LOOK, PLAN_KEYS_LOOK, PLAN_MATCHES_LOOK, PLAN_RANGE_LOOK, PLAN_ROWS_LOOK,
     PLAN_VALUES_LOOK, PRODUCT_FUNCTION, RANGE_FUNCTION, READ_COLUMN_LOOK, READ_COUNTS_LOOK,
     READ_FLOATS_LOOK, READ_KEYS_LOOK, READ_RANGE_LOOK, READ_ROWS_LOOK, READ_VALUES_LOOK,
-    SEARCH_FUNCTION, SUM_COUNTS_LOOK, SUM_FUNCTION, gives_new_array, is_array_look,
+    SEARCH_FUNCTION, SUM_COUNTS_LOOK, SUM_FUNCTION, TAKE_INNER_FUNCTION, gives_new_array,
+    is_array_look, is_written_join,
 };
 use crate::value_rules::{GREATEST_FUNCTION, LEAST_FUNCTION};
 use crate::value_types::{
@@ -169,9 +170,11 @@ use item_steps::{
     read_nearby_known, read_nearby_value, read_path_at, read_path_quickly, read_pointed_value,
     read_slot_item, read_slot_slowly, remove_held_text, remove_quick_number, run_item_quickly,
     store_keyed_number, use_slot_pointer, walk_added_run, walk_to_compared, walk_to_next,
-    walk_whole_run, write_held_text, write_keyed_item, write_known_item, write_nearby_keyed,
-    write_nearby_known,
+    walk_whole_run, write_held_text, write_joined_item, write_keyed_item, write_known_item,
+    write_nearby_keyed, write_nearby_known,
 };
+#[cfg(not(nphp_runtime))]
+use item_steps::{pop_slot_item, push_slot_items, take_slot_array};
 #[cfg(nphp_runtime)]
 pub(crate) use quick_bodies::QuickValues;
 use quick_bodies::{QuickBody, QuickCode};
@@ -4358,12 +4361,14 @@ enum RunInstruction {
         target_index: u32,
     },
     /// `$text[<key>] = <character>;`: in place, when the string has that
-    /// character and nothing else uses it.
+    /// character and nothing else uses it. `is_key_moved` as in
+    /// [`RunInstruction::ReadCharacterSlot`].
     WriteCharacter {
         container_slot: u32,
         character_key: CharacterKey,
         stored_operand: StoredOperand,
         is_moved: bool,
+        is_key_moved: bool,
     },
     /// [`CodeInstruction::CallExtension`]
     CallExtension {
@@ -11154,6 +11159,7 @@ impl<'run> ScriptInterpreter<'run> {
                 character_key,
                 stored_operand,
                 is_moved,
+                ..
             } => {
                 if self.write_known_character(container_slot, character_key, stored_operand) {
                     Ok(())
@@ -15770,6 +15776,32 @@ impl<'run> ScriptInterpreter<'run> {
             .get_disjoint_mut([first_changed..first_changed + 1, argument_range.clone()])
             .expect("the array and the values are in slots of their own");
         let function_number = find_array_number(function_place);
+        #[cfg(not(nphp_runtime))]
+        if function_number == TAKE_INNER_FUNCTION {
+            take_slot_array(
+                &mut self.slot_cells,
+                [first_changed, first_argument],
+                usize::from(call_bits >> INNER_PLACE_SHIFT),
+            );
+            return Ok(());
+        }
+        #[cfg(not(nphp_runtime))]
+        if is_written_join(function_number) {
+            let is_done = crate::quick_builds::join_written_items(
+                function_number,
+                &mut changed_cells[0],
+                argument_cells,
+                call_bits,
+            );
+            return self.give_call_result(
+                target_slot,
+                if is_done {
+                    ScriptValue::BooleanValue(true)
+                } else {
+                    ScriptValue::NullValue
+                },
+            );
+        }
         if call_bits & SPREAD_CHANGE_BIT != 0
             && let [ScriptValue::ArrayItems(listed_values)] = &mut *argument_cells
         {
@@ -22570,7 +22602,13 @@ fn mark_moved_keys(
                     ..
                 },
             ),
-            Some(&RunInstruction::ReadCharacterSlot { offset_slot, .. }),
+            Some(
+                &RunInstruction::ReadCharacterSlot { offset_slot, .. }
+                | &RunInstruction::WriteCharacter {
+                    character_key: CharacterKey::SlotKey(offset_slot),
+                    ..
+                },
+            ),
         ) = (
             run_instruction_items.get(read_index - 1),
             run_instruction_items.get(read_index),
@@ -22584,8 +22622,10 @@ fn mark_moved_keys(
         let read_counts = read_counts
             .get_or_insert_with(|| count_slot_reads(code_block, inline_site_items, variable_count));
         if read_counts.get((offset_slot - variable_count) as usize) == Some(&1)
-            && let Some(RunInstruction::ReadCharacterSlot { is_key_moved, .. }) =
-                run_instruction_items.get_mut(read_index)
+            && let Some(
+                RunInstruction::ReadCharacterSlot { is_key_moved, .. }
+                | RunInstruction::WriteCharacter { is_key_moved, .. },
+            ) = run_instruction_items.get_mut(read_index)
         {
             *is_key_moved = true;
         }
@@ -27004,6 +27044,7 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
                 character_key,
                 stored_operand,
                 is_moved,
+                is_key_moved: false,
             }
         }
         CodeInstruction::JoinParts {

@@ -542,7 +542,10 @@ too, and are in the same runtime piece of a compiled program.
   ([tables](06-memory-design.md#why-the-index-starts-at-one-element)).
 - **A result written over the one before it.** As for the functions that
   look into an array, a loop that builds an array of the same size again
-  and again uses one block. `array_chunk` does so for the lists in its
+  and again uses one block. The old values are let go of in the pass that
+  writes the new ones. A list may also take the block of a longer one of
+  up to 64 places (1 KiB), so a variable whose lists have another length
+  each turn keeps one block too. `array_chunk` does so for the lists in its
   list, and the recursive functions for the arrays inside the settings
   they join (`array_renewals.rs`): what stays the same is not written.
 - **An array is changed where it is.** `array_push` and the others are an
@@ -555,6 +558,34 @@ too, and are in the same runtime piece of a compiled program.
 - **`[<key> => <value>]`**, which `array_replace` and `array_merge` are
   often given, makes its block once its key is known: before, it made one
   for a list and then another for a table.
+- **Arrays written in the call are not made.** In
+  `$x = array_merge($a, ['k' => $v])` and the same with `array_replace`,
+  up to 8 written elements in all go to the function as keys and values,
+  and are moved into the new array (`find_written_join` in
+  `script_bytecode.rs`, `join_written_items` in `quick_builds.rs`). A call
+  that has a spread, a reference or a key worked out by code with an effect
+  makes its arrays as before.
+- **A key made of a text and a variable makes no string.** In
+  `array_merge($a, ['k' . $n => $v])` the function gets the two parts, and
+  `$a['k' . $n] = $v` looks for the key by its bytes, in both modes: the
+  string is only made when the key is new or too long to be kept in the
+  table itself.
+- **A list joined into its own variable** in a compiled program,
+  `$list = array_merge($other, $list)` or the other way around, stays in
+  its block when that has room for both and nothing else uses it: its
+  values are moved up, or the others are written after them
+  (`nphp_join_own_list`).
+- **An array written inside another one** in a loop,
+  `$x = ['size' => ['height' => $h]]`, is written over the one that was at
+  the same place a turn before, when nothing else holds it
+  (`compile_nested`, `take_inner_array`): its keys are there already, so
+  only values are written.
+- **`array_push` and `array_pop` of a list are steps of the interpreter's
+  loop of numbers**, with no general call.
+- **Keys that rise need no comparing with each other.** The keys of most
+  arrays do, so that is looked at first (`has_rising_words` in
+  `array_fillers.rs`): whole numbers by what they are, strings by their
+  length and then their bytes.
 
 Nothing is kept from one call to the next, so none of this is a cache.
 

@@ -360,6 +360,82 @@ create_change_entries! {
     extern "C" fn nphp_splice_array(SPLICE_ARRAY_FUNCTION);
 }
 
+/// [`nphp_merge_arrays`] of two arrays, one of which is the target's, whose
+/// cell is [`native_layout::SPARE_CELL_FIELD`]'s
+/// ([`quick_builds::join_own_list`]).
+///
+/// # Safety
+/// As [`nphp_call_array`]'s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_join_own_list(
+    first_cell: *const ValueCell,
+    second_cell: *const ValueCell,
+    third_cell: *const ValueCell,
+    call_facts: u64,
+    function_number: i64,
+    fourth_cell: *const ValueCell,
+) -> NumberPair {
+    if let Some(own_item) = ItemValue::take_spare_item() {
+        let own_address = core::ptr::from_mut(own_item) as *const ValueCell;
+        let comes_first = own_address == second_cell;
+        let given_cell = if comes_first { first_cell } else { second_cell };
+        // Safety: the caller's promise; a value of an array is a cell, and
+        // this one is not the target's.
+        let given_item = unsafe { &*(given_cell as *const ItemValue) };
+        if let Some(joined_item) = quick_builds::join_own_list(own_item, given_item, comes_first) {
+            let joined_cell = joined_item.into_cell();
+            return number_cells::give_pair(joined_cell.cell_payload, joined_cell.cell_tag as u8);
+        }
+    }
+    // Safety: as this function's contract.
+    unsafe {
+        nphp_merge_arrays(
+            first_cell,
+            second_cell,
+            third_cell,
+            call_facts,
+            function_number,
+            fourth_cell,
+        )
+    }
+}
+
+/// The array of `$result = array_merge($array, ['key' => $value])` and the
+/// like, in the cell it goes to ([`quick_builds::join_written_items`]):
+/// `true`, or `null` when it can't tell. The low 16 bits of `call_facts` are
+/// the count of the cells, and the bits of the keys' parts come from
+/// [`native_layout::KEY_PARTS_SHIFT`] on.
+///
+/// # Safety
+/// As [`nphp_change_array`]'s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_join_written_items(
+    target_cell: *mut ValueCell,
+    given_cells: *mut ValueCell,
+    call_facts: u64,
+    function_number: i64,
+) -> NumberPair {
+    // Safety: the caller's promise; a cell is an item's.
+    let is_done = unsafe {
+        quick_builds::join_written_items(
+            function_number,
+            &mut *(target_cell as *mut ItemValue),
+            core::slice::from_raw_parts_mut(
+                given_cells as *mut ItemValue,
+                call_facts as u16 as usize,
+            ),
+            (call_facts >> native_layout::KEY_PARTS_SHIFT) as u8,
+        )
+    };
+    let done_cell = if is_done {
+        ItemValue::create_boolean(true)
+    } else {
+        ItemValue::NULL_VALUE
+    }
+    .into_cell();
+    number_cells::give_pair(done_cell.cell_payload, done_cell.cell_tag as u8)
+}
+
 /// The same function with its values in cells one after the other, however
 /// many there are: the call's file kept whether it has `strict_types`.
 ///

@@ -5,8 +5,6 @@
 //! size of a [`RunInstruction`], with every choice that is known before
 //! they run already made.
 
-#[cfg(not(nphp_runtime))]
-use super::choose_text;
 use super::direct_calls::{MOST_OPERANDS, NumberPlace, NumberRoutine, PackedOperand};
 use super::step_slots::{LoopSlots, StepSlot};
 use super::{
@@ -26,9 +24,11 @@ use super::{
     read_path_at, read_path_quickly, read_slot_item, read_slot_slowly, read_whole_value,
     remove_held_text, remove_quick_number, run_item_quickly, store_keyed_number, take_remainder,
     unset_slot_value, use_slot_pointer, walk_added_run, walk_to_compared, walk_to_next,
-    walk_whole_run, write_held_text, write_joined_text, write_keyed_item, write_known_character,
-    write_known_item, write_nearby_keyed, write_nearby_known,
+    walk_whole_run, write_held_text, write_joined_item, write_joined_text, write_keyed_item,
+    write_known_character, write_known_item, write_nearby_keyed, write_nearby_known,
 };
+#[cfg(not(nphp_runtime))]
+use super::{INNER_PLACE_SHIFT, choose_text, pop_slot_item, push_slot_items, take_slot_array};
 #[cfg(not(nphp_runtime))]
 use super::{call_quick_target, compare_many_parts, find_array_number, release_call_operands};
 #[cfg(not(nphp_runtime))]
@@ -43,12 +43,14 @@ use crate::script_bytecode::WholeCast;
 use crate::script_bytecode::{ClosureStep, STRICT_CALL_BIT};
 #[cfg(not(nphp_runtime))]
 use crate::script_value::TinyText;
-#[cfg(not(nphp_runtime))]
-use crate::value_rules::PICK_KEYS_FUNCTION;
 use crate::value_rules::float_power::convert_whole;
 use crate::value_rules::{
     CastKind, IS_FINITE_FUNCTION, IS_INFINITE_FUNCTION, IS_NAN_FUNCTION, MERSENNE_RAND_FUNCTION,
     NumberValue, ValueView, cast_value, is_integer_range, read_first_digits,
+};
+#[cfg(not(nphp_runtime))]
+use crate::value_rules::{
+    PICK_KEYS_FUNCTION, POP_VALUE_FUNCTION, PUSH_VALUES_FUNCTION, TAKE_INNER_FUNCTION,
 };
 use crate::value_types::TypeSet;
 use alloc::boxed::Box;
@@ -685,6 +687,30 @@ enum NumberStep {
         target_slot: StepSlot,
         source_slot: StepSlot,
         cache_index: u32,
+    },
+    /// `target = array_push($container, ...)` with the values in slots of
+    /// their own from `argument_slot` on; [`NO_READ_SLOT`] when nothing
+    /// looks at the count.
+    #[cfg(not(nphp_runtime))]
+    PushSlots {
+        argument_count: u8,
+        target_slot: StepSlot,
+        container_slot: StepSlot,
+        argument_slot: StepSlot,
+    },
+    /// `target = array_pop($container)`.
+    #[cfg(not(nphp_runtime))]
+    PopSlot {
+        target_slot: StepSlot,
+        container_slot: StepSlot,
+    },
+    /// The array at a place of the one a variable holds, in a slot of its
+    /// own ([`TAKE_INNER_FUNCTION`]).
+    #[cfg(not(nphp_runtime))]
+    TakeInner {
+        place_index: u8,
+        target_slot: StepSlot,
+        kept_slot: StepSlot,
     },
     /// `target = (array) $source`.
     CastToList {
@@ -2008,6 +2034,58 @@ fn find_slots<const SLOT_COUNT: usize>(
     Some(small_slots)
 }
 
+/// The step of its own that `array_push` or `array_pop` of a slot has.
+#[cfg(not(nphp_runtime))]
+fn create_list_change(item_step: CodeInstruction) -> Option<NumberStep> {
+    let CodeInstruction::ChangeArray {
+        target_slot,
+        changed_slot,
+        argument_slot,
+        argument_count,
+        function_place,
+        call_bits,
+    } = item_step
+    else {
+        return None;
+    };
+    if find_array_number(function_place) == TAKE_INNER_FUNCTION {
+        let [target_slot, kept_slot] = find_slots([changed_slot, argument_slot])?;
+        return Some(NumberStep::TakeInner {
+            place_index: call_bits >> INNER_PLACE_SHIFT,
+            target_slot,
+            kept_slot,
+        });
+    }
+    if call_bits != 0 {
+        return None;
+    }
+    let [container_slot] = find_slots([changed_slot])?;
+    let target_slot = if target_slot == NO_RESULT_SLOT {
+        NO_READ_SLOT
+    } else {
+        find_slots([target_slot])?[0]
+    };
+    match find_array_number(function_place) {
+        PUSH_VALUES_FUNCTION if argument_count != 0 => Some(NumberStep::PushSlots {
+            argument_count: u8::try_from(argument_count).ok()?,
+            target_slot,
+            container_slot,
+            argument_slot: find_slots([argument_slot])?[0],
+        }),
+        POP_VALUE_FUNCTION
+            if argument_count == 0
+                && target_slot != NO_READ_SLOT
+                && target_slot != container_slot =>
+        {
+            Some(NumberStep::PopSlot {
+                target_slot,
+                container_slot,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Where a look at a function's switch goes, when that can't change any
 /// more: a function that is on stays on, and no other of its name can be
 /// switched on then.
@@ -2503,6 +2581,7 @@ fn find_changed_copy(
             character_key,
             stored_operand: StoredOperand::SlotValue(stored_slot),
             is_moved: false,
+            ..
         },
         &RunInstruction::ItemStep(CodeInstruction::MoveValue {
             target_slot: kept_slot,
@@ -2740,6 +2819,7 @@ fn find_number_step(
             #[cfg(not(nphp_runtime))]
             if let Some(&RunInstruction::ItemStep(item_step)) = step_items.get(step_index) {
                 let table_step = match item_step {
+                    CodeInstruction::ChangeArray { .. } => create_list_change(item_step),
                     CodeInstruction::StartArray {
                         target_slot,
                         has_keys: true,
@@ -2925,6 +3005,7 @@ fn find_number_step(
             character_key,
             stored_operand,
             is_moved,
+            ..
         } => {
             let [container_slot] = find_slots([container_slot])?;
             match character_key {
@@ -4313,6 +4394,9 @@ fn is_wide_step(number_step: &NumberStep) -> bool {
     | NumberStep::ReadShared { .. }
     | NumberStep::WriteShared { .. }
     | NumberStep::RefillTable { .. }
+    | NumberStep::PushSlots { .. }
+    | NumberStep::PopSlot { .. }
+    | NumberStep::TakeInner { .. }
     | NumberStep::AddPlace { .. }
     | NumberStep::ReadConstantByte { .. } = number_step
     {
@@ -6186,8 +6270,8 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
 }
 
 /// `target = <all parts>`, for no more parts than the step holds. With
-/// the step after it, when that reads an element by this key and nothing
-/// else reads the key ([`NumberStep::JoinKeyParts`]).
+/// the step after it, when that reads or writes an element by this key and
+/// nothing else reads the key ([`NumberStep::JoinKeyParts`]).
 fn create_join_step(
     target_slot: u32,
     part_items: &[PartOperand],
@@ -6197,11 +6281,18 @@ fn create_join_step(
     step_parts
         .get_mut(..part_items.len())?
         .copy_from_slice(part_items);
-    if let Some(&RunInstruction::ReadCharacterSlot {
-        offset_slot,
-        is_key_moved: true,
-        ..
-    }) = next_step
+    if let Some(
+        &RunInstruction::ReadCharacterSlot {
+            offset_slot,
+            is_key_moved: true,
+            ..
+        }
+        | &RunInstruction::WriteCharacter {
+            character_key: CharacterKey::SlotKey(offset_slot),
+            is_key_moved: true,
+            ..
+        },
+    ) = next_step
         && offset_slot == target_slot
     {
         return Some(NumberStep::JoinKeyParts {
@@ -10501,6 +10592,23 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
                     step_place = pass_steps!(2);
                     go_on!();
                 }
+                if let NumberStep::WriteSlotItem {
+                    is_moved,
+                    container_slot,
+                    read_target: NO_READ_SLOT,
+                    stored_operand: StoredOperand::SlotValue(stored_slot),
+                    ..
+                } = *pass_steps!(1).read_step()
+                    && write_joined_item(
+                        slot_cells,
+                        aside_source.constant_values,
+                        part_items,
+                        (container_slot, stored_slot, is_moved),
+                    )
+                {
+                    step_place = pass_steps!(2);
+                    go_on!();
+                }
                 if !join_known_parts(
                     slot_cells,
                     aside_source.constant_values,
@@ -10611,6 +10719,45 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
             }
             #[cfg(not(nphp_runtime))]
             NumberStep::AddPlace { .. } if IS_WIDE => run_item!(),
+            #[cfg(not(nphp_runtime))]
+            NumberStep::PushSlots {
+                argument_count,
+                target_slot,
+                container_slot,
+                argument_slot,
+            } if IS_WIDE => {
+                let Some(new_count) =
+                    push_slot_items(slot_cells, container_slot, (argument_slot, argument_count))
+                else {
+                    run_item!()
+                };
+                if target_slot != NO_READ_SLOT {
+                    write_whole!(target_slot, i64::from(new_count));
+                }
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::TakeInner {
+                place_index,
+                target_slot,
+                kept_slot,
+            } if IS_WIDE => {
+                if !take_slot_array(
+                    slot_cells,
+                    [target_slot, kept_slot].map(usize::from),
+                    place_index.into(),
+                ) {
+                    break;
+                }
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::PopSlot {
+                target_slot,
+                container_slot,
+            } if IS_WIDE => {
+                if !pop_slot_item(slot_cells, target_slot, container_slot) {
+                    run_item!()
+                }
+            }
             NumberStep::RunItem | NumberStep::FillPlace { .. } if IS_WIDE => run_item!(),
             NumberStep::AppendSlot {
                 container_slot,
@@ -11820,7 +11967,7 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
                     Some(&ScriptValue::IntegerNumber(first_number)) => {
                         write_whole!(first_target, first_number);
                     }
-                    _ if !HAS_CLOSURES => break 'step_loop,
+                    _ if !IS_WIDE => break 'step_loop,
                     _ => unwrap_number!(copy_other_value(slot_cells, first_target, first_source)),
                 }
                 // The second step, as it is, for another value.
@@ -11828,7 +11975,7 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
                 let Some(&ScriptValue::IntegerNumber(second_number)) =
                     slot_cells.get(second_source)
                 else {
-                    if !HAS_CLOSURES {
+                    if !IS_WIDE {
                         break 'step_loop;
                     }
                     go_on!();

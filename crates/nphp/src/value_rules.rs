@@ -3565,7 +3565,23 @@ pub const KEEP_ARRAY_LOOK: i64 = -186;
 /// number and the array, with no string made; `null` when the number is
 /// none.
 pub const JOINED_KEY_LOOK: i64 = -187;
-const LAST_ARRAY_FUNCTION: i64 = JOINED_KEY_LOOK;
+/// `array_merge($array, [...])` and `array_replace($array, [...])`, where
+/// the elements of the arrays after the first are written in the call, as
+/// changes of what the result takes the place of
+/// (`quick_builds.rs`: `join_written_items`): the array and the elements are given one after
+/// the other, and no array is made of those. Each gives `true`, or `null`,
+/// with nothing done, when it can't tell; the function is then called. No
+/// name finds them. The first is for values with no key; the others have a
+/// key before each value.
+pub const MERGE_LISTED_JOIN: i64 = -188;
+pub const MERGE_KEYED_JOIN: i64 = -189;
+pub const REPLACE_KEYED_JOIN: i64 = -190;
+/// Takes the array out of one place of another one, for an array written
+/// in the script inside the one that is written over
+/// (`ArrayValue::take_inner_array`): as the joins above, but that the
+/// value it reads is a variable's, which keeps the rest. No name finds it.
+pub const TAKE_INNER_FUNCTION: i64 = -191;
+const LAST_ARRAY_FUNCTION: i64 = TAKE_INNER_FUNCTION;
 pub const CURRENT_FUNCTION: i64 = -36;
 /// `pos`, the same as `current`.
 pub const POSITION_FUNCTION: i64 = -37;
@@ -4553,7 +4569,7 @@ pub fn is_array_function(function_number: i64) -> bool {
 /// Whether a function on arrays is one of the looks (`array_looks.rs`).
 #[inline(always)]
 pub const fn is_array_look(function_number: i64) -> bool {
-    matches!(function_number, LAST_ARRAY_FUNCTION..=PLAN_KEYS_LOOK)
+    matches!(function_number, JOINED_KEY_LOOK..=PLAN_KEYS_LOOK)
 }
 
 /// Whether a function on arrays gives a new array, which may take the block
@@ -4570,6 +4586,13 @@ pub const fn gives_new_array(function_number: i64) -> bool {
             | RANGE_FUNCTION
             | CHANGE_CASE_FUNCTION..=MERGE_FUNCTION
     )
+}
+
+/// Whether it is a join of an array with elements written in the call
+/// ([`MERGE_LISTED_JOIN`]).
+#[inline(always)]
+pub const fn is_written_join(function_number: i64) -> bool {
+    matches!(function_number, REPLACE_KEYED_JOIN..=MERGE_LISTED_JOIN)
 }
 
 /// Whether a function changes the array of the variable that is its first

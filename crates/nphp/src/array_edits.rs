@@ -669,7 +669,7 @@ impl ArrayValue {
     /// Whether it is a list of the caller's own as `[1, 2]` makes one,
     /// which no `foreach` by reference walks.
     #[inline(always)]
-    fn is_quick_list(&self) -> bool {
+    pub(super) fn is_quick_list(&self) -> bool {
         self.has_quick_form(LIST_FORM) && {
             let array_header = self.find_view().find_header();
             array_header.next_key & NEXT_KEY_BITS == i64::from(array_header.used_count)
@@ -745,6 +745,66 @@ impl ArrayValue {
             let last_item = last_place.replace(ItemValue::NO_VALUE);
             self.write_list_end(old_count - 1, self.find_kept_marks(old_count));
             Some(last_item)
+        }
+    }
+
+    /// [`Self::take_last_quickly`] of a whole number, as it is.
+    #[cfg(not(nphp_runtime))]
+    #[inline(always)]
+    pub fn take_last_number(&mut self) -> Option<i64> {
+        let old_count = self.find_view().find_header().used_count;
+        if old_count == 0 || !self.is_quick_list() {
+            return None;
+        }
+        // Safety: a list of the caller's own, whose last value needs
+        // nothing let go of.
+        unsafe {
+            let last_place = self.find_view().find_items().add(old_count as usize - 1);
+            let last_number = (*last_place).read_whole()?;
+            ItemValue::NO_VALUE.write_new(last_place);
+            self.write_list_end(old_count - 1, self.find_kept_marks(old_count));
+            Some(last_number)
+        }
+    }
+
+    /// Adds values, none of them unset or a reference, to the end of a list
+    /// that has room for them, and gives how many elements it has then;
+    /// `None`, with nothing done, for any other. A whole number is copied
+    /// and stays where it was too; any other value is moved.
+    #[cfg(not(nphp_runtime))]
+    #[inline(always)]
+    pub fn push_quickly(&mut self, added_items: &mut [ItemValue]) -> Option<u32> {
+        let added_count = added_items.len() as u32;
+        let old_count = self.find_view().find_header().used_count;
+        if !self.is_quick_list()
+            || added_count > self.find_view().find_header().room_count - old_count
+        {
+            return None;
+        }
+        // Safety: a list of the caller's own with room for each value after
+        // its last one, and no value counts before each is there.
+        unsafe {
+            let end_place = self.find_view().find_items().add(old_count as usize);
+            for added_item in &*added_items {
+                if added_item.read_whole().is_none()
+                    && (added_item.is_unset() || added_item.is_reference())
+                {
+                    return None;
+                }
+            }
+            for (item_index, added_item) in added_items.iter_mut().enumerate() {
+                match added_item.read_whole() {
+                    Some(added_number) => ItemValue::create_integer(added_number),
+                    None => core::mem::replace(added_item, ItemValue::NO_VALUE),
+                }
+                .write_new(end_place.add(item_index));
+            }
+            let new_count = old_count + added_count;
+            let array_header = self.header_address.as_ptr();
+            (*array_header).element_count = new_count;
+            (*array_header).used_count = new_count;
+            (*array_header).next_key = i64::from(new_count);
+            Some(new_count)
         }
     }
 

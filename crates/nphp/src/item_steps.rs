@@ -25,10 +25,11 @@ use crate::item_crossing::{
 use crate::php_messages::NoticeList;
 use crate::script_bytecode::{CodeInstruction, NO_RESULT_SLOT, StoredOperand, ValueOperand};
 use crate::script_program::ScriptConstant;
-use crate::script_value::SplitValue;
+use crate::script_value::{PackedText, SplitValue};
 use crate::value_rules::{
     ArithmeticOperator, CastKind, NumberValue, OffsetReadKind, PointerUse, StepDirection,
-    ValueView, cast_value, compute_plain_numbers, find_text_key,
+    TAKE_INNER_FUNCTION, ValueView, cast_value, compute_plain_numbers, find_text_key,
+    is_written_join,
 };
 
 /// The interpreter's values: its variables and temporaries, and the
@@ -964,19 +965,105 @@ pub(super) fn read_joined_item(
     let Some(packed_text) = pack_known_parts(slot_cells, constant_values, part_items) else {
         return false;
     };
-    let (packed_bytes, key_length) = packed_text.read_bytes();
-    let (Some(key_bytes), Some(ScriptValue::ArrayItems(array_value))) = (
-        packed_bytes.get(..key_length),
-        slot_cells.get(usize::from(container_slot)),
-    ) else {
+    let Some(ScriptValue::ArrayItems(array_value)) = slot_cells.get(usize::from(container_slot))
+    else {
         return false;
     };
-    let found_item = array_value.find_view().find_item(find_text_key(key_bytes));
+    let array_view = array_value.find_view();
+    let found_item = match packed_text.find_key_word() {
+        Some(key_word) => array_view.find_word_quickly(key_word),
+        None => find_packed_place(array_view, packed_text)
+            .and_then(|place_index| array_view.find_place_value(place_index)),
+    };
     let Some(found_value) = give_found_item(found_item, read_kind) else {
         return false;
     };
     write_found_item(slot_cells, u32::from(target_slot), found_value);
     true
+}
+
+/// The place of a key put together from its parts.
+#[inline(never)]
+fn find_packed_place(array_view: ArrayView<'_>, packed_text: PackedText) -> Option<usize> {
+    let (packed_bytes, key_length) = packed_text.read_bytes();
+    array_view.find_key_place(find_text_key(packed_bytes.get(..key_length)?))
+}
+
+/// `$container[<parts joined>] = $stored` over an element that is there, in
+/// an array nothing else uses, as [`read_joined_item`]: the key is not made
+/// a string. `false`, with nothing done, for anything else.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+pub(super) fn write_joined_item(
+    slot_cells: &mut [ScriptValue],
+    constant_values: ConstantValues<'_>,
+    part_items: &[PartOperand],
+    (container_slot, stored_slot, is_moved): (StepSlot, u32, bool),
+) -> bool {
+    let container_place = usize::from(container_slot);
+    let Some(ScriptValue::ArrayItems(array_value)) = slot_cells.get(container_place) else {
+        return false;
+    };
+    let array_view = array_value.find_view();
+    if !array_value.is_unshared() || array_view.lacks_text_keys() {
+        return false;
+    }
+    let Some(packed_text) = pack_known_parts(slot_cells, constant_values, part_items) else {
+        return false;
+    };
+    let found_place = match packed_text.find_key_word() {
+        Some(key_word) => array_view.find_quick_word(key_word),
+        None => find_packed_place(array_view, packed_text),
+    };
+    let Some(item_place) = found_place else {
+        return false;
+    };
+    // The array itself as its own element is the general way's.
+    let Ok([ScriptValue::ArrayItems(array_value), stored_value]) =
+        slot_cells.get_disjoint_mut([container_place, stored_slot as usize])
+    else {
+        return false;
+    };
+    if matches!(stored_value, ScriptValue::NoValue) {
+        return false;
+    }
+    write_stored_value(
+        array_value.find_place_mut(item_place),
+        stored_value,
+        is_moved,
+    );
+    true
+}
+
+/// Code from `eval` in a compiled program writes the general way.
+#[cfg(nphp_runtime)]
+#[inline(always)]
+pub(super) fn write_joined_item(
+    _slot_cells: &mut [ScriptValue],
+    _constant_values: ConstantValues<'_>,
+    _part_items: &[PartOperand],
+    _write_place: (StepSlot, u32, bool),
+) -> bool {
+    false
+}
+
+/// Writes a slot's value over an element. A temporary string takes the
+/// place of a short one, which waits in the temporary slot, as in
+/// [`swap_moved_text`].
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn write_stored_value(held_item: &mut ScriptValue, stored_value: &mut ScriptValue, is_moved: bool) {
+    match (&*held_item, &*stored_value) {
+        (_, &ScriptValue::IntegerNumber(stored_number)) => {
+            held_item.write_over(ScriptValue::IntegerNumber(stored_number));
+        }
+        (ScriptValue::TextString(held_text), ScriptValue::TextString(_))
+            if is_moved && held_text.is_short_text() =>
+        {
+            core::mem::swap(held_item, stored_value);
+        }
+        _ => held_item.write_over(take_stored_value(stored_value, is_moved)),
+    }
 }
 
 /// Whether these parts, joined, are a key that is a string and no whole
@@ -1159,15 +1246,7 @@ pub(super) fn write_held_text(
                 held_item.write_over(ScriptValue::IntegerNumber(stored_number));
                 return true;
             }
-            let stored_value = &mut slot_cells[stored_slot as usize];
-            match (&*held_item, &*stored_value) {
-                (ScriptValue::TextString(held_text), ScriptValue::TextString(_))
-                    if is_moved && held_text.is_short_text() =>
-                {
-                    core::mem::swap(held_item, stored_value);
-                }
-                _ => held_item.write_over(take_stored_value(stored_value, is_moved)),
-            }
+            write_stored_value(held_item, &mut slot_cells[stored_slot as usize], is_moved);
             return true;
         }
         Err(missed_key) => missed_key,
@@ -1735,6 +1814,83 @@ pub(super) fn append_number(
         .is_none()
 }
 
+/// The array at a place of the one a variable holds, in a slot of its own
+/// ([`TAKE_INNER_FUNCTION`]); `null` there when it can't be taken.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+pub(super) fn take_slot_array(
+    slot_cells: &mut [ScriptValue],
+    [target_slot, kept_slot]: [usize; 2],
+    place_index: usize,
+) -> bool {
+    let Ok([target_cell, kept_cell]) = slot_cells.get_disjoint_mut([target_slot, kept_slot]) else {
+        return false;
+    };
+    let inner_array = kept_cell
+        .find_array_mut()
+        .and_then(|kept_array| kept_array.take_inner_array(place_index));
+    target_cell.write_over(match inner_array {
+        Some(inner_array) => ScriptValue::ArrayItems(inner_array),
+        None => ScriptValue::NullValue,
+    });
+    true
+}
+
+/// `array_push($container, ...)` of values in slots of their own, where
+/// the list has room for them: how many elements it has then. `None`, with
+/// nothing done, for any other. A whole number stays in its slot, which
+/// the next turn gives another with nothing to let go of.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+pub(super) fn push_slot_items(
+    slot_cells: &mut [ScriptValue],
+    container_slot: StepSlot,
+    (argument_slot, argument_count): (StepSlot, u8),
+) -> Option<u32> {
+    let first_argument = usize::from(argument_slot);
+    let first_container = usize::from(container_slot);
+    let Ok([container_cells, argument_cells]) = slot_cells.get_disjoint_mut([
+        first_container..first_container + 1,
+        first_argument..first_argument + usize::from(argument_count),
+    ]) else {
+        return None;
+    };
+    let ScriptValue::ArrayItems(changed_array) = &mut container_cells[0] else {
+        return None;
+    };
+    changed_array.push_quickly(argument_cells)
+}
+
+/// `target = array_pop($container)` of a list: `false`, with nothing done,
+/// for any other array and an empty one.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+pub(super) fn pop_slot_item(
+    slot_cells: &mut [ScriptValue],
+    target_slot: StepSlot,
+    container_slot: StepSlot,
+) -> bool {
+    let Ok([target_cell, container_cell]) =
+        slot_cells.get_disjoint_mut([usize::from(target_slot), usize::from(container_slot)])
+    else {
+        return false;
+    };
+    let ScriptValue::ArrayItems(changed_array) = container_cell else {
+        return false;
+    };
+    if let ScriptValue::IntegerNumber(target_number) = target_cell
+        && let Some(last_number) = changed_array.take_last_number()
+    {
+        *target_number = last_number;
+        return true;
+    }
+    let Some(last_item) = changed_array.take_last_quickly() else {
+        return false;
+    };
+    target_cell.write_split(SplitValue::create_split(last_item));
+    true
+}
+
 /// The turns of `for (...; $key < <limit>; $key++) { $total +=
 /// $list[$key]; }` from one key on, for as long as each element is a whole
 /// number of the list and the total stays one: the key after the last
@@ -1833,7 +1989,7 @@ fn change_item_array(
     slot_cells: &mut [ScriptValue],
     [target_slot, changed_slot]: [u32; 2],
     (argument_slot, argument_count): (u32, u32),
-    function_place: u8,
+    (function_place, call_bits): (u8, u8),
 ) -> bool {
     let first_changed = changed_slot as usize;
     let first_argument = argument_slot as usize;
@@ -1843,11 +1999,26 @@ fn change_item_array(
     else {
         return false;
     };
+    let function_number = super::find_array_number(function_place);
+    if is_written_join(function_number) {
+        let is_done = crate::quick_builds::join_written_items(
+            function_number,
+            &mut changed_cells[0],
+            argument_cells,
+            call_bits,
+        );
+        slot_cells[target_slot as usize].write_split(SplitValue::create_split(if is_done {
+            ScriptValue::BooleanValue(true)
+        } else {
+            ScriptValue::NullValue
+        }));
+        return true;
+    }
     let ScriptValue::ArrayItems(changed_array) = &mut changed_cells[0] else {
         return false;
     };
     let Some(given_value) = crate::quick_changes::change_quick_array(
-        super::find_array_number(function_place),
+        function_number,
         changed_array,
         argument_cells,
         target_slot != NO_RESULT_SLOT,
@@ -2408,6 +2579,7 @@ pub(super) fn run_item_quickly(
             character_key,
             stored_operand,
             is_moved,
+            ..
         } => write_item_at(
             slot_cells,
             constant_values,
@@ -2576,18 +2748,36 @@ pub(super) fn run_item_quickly(
             ),
             #[cfg(not(nphp_runtime))]
             CodeInstruction::ChangeArray {
+                changed_slot,
+                argument_slot,
+                function_place,
+                call_bits,
+                ..
+            } if super::find_array_number(function_place) == TAKE_INNER_FUNCTION => {
+                take_slot_array(
+                    slot_cells,
+                    [changed_slot as usize, argument_slot as usize],
+                    usize::from(call_bits >> super::INNER_PLACE_SHIFT),
+                )
+            }
+            #[cfg(not(nphp_runtime))]
+            CodeInstruction::ChangeArray {
                 target_slot,
                 changed_slot,
                 argument_slot,
                 argument_count,
                 function_place,
                 call_bits,
-            } if call_bits & super::SPREAD_CHANGE_BIT == 0 => change_item_array(
-                slot_cells,
-                [target_slot, changed_slot],
-                (argument_slot, argument_count),
-                function_place,
-            ),
+            } if call_bits & super::SPREAD_CHANGE_BIT == 0
+                || is_written_join(super::find_array_number(function_place)) =>
+            {
+                change_item_array(
+                    slot_cells,
+                    [target_slot, changed_slot],
+                    (argument_slot, argument_count),
+                    (function_place, call_bits),
+                )
+            }
             CodeInstruction::StartWalk {
                 list_slot,
                 source_operand,

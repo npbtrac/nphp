@@ -237,7 +237,17 @@ pub unsafe extern "C" fn nphp_release_cell(value_cell: *mut ValueCell) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nphp_copy_value(target_cell: *mut ValueCell, source_cell: *const ValueCell) {
     // Safety: the code's promise is copy_cell's.
-    unsafe { copy_cell(target_cell, source_cell) }
+    unsafe {
+        // An array where nothing is to be let go of: most often one that a
+        // call is given.
+        if value_cells::read_tag(source_cell) == ARRAY_TAG && value_cells::read_tag(target_cell) < TEXT_TAG {
+            let array_view = ArrayView::from_address((*source_cell).cell_payload);
+            (*target_cell).cell_payload = array_view.share_array().into_address();
+            (*target_cell).cell_tag = u64::from(ARRAY_TAG);
+            return;
+        }
+        copy_cell(target_cell, source_cell);
+    }
 }
 
 /// `target = source`, where an array is moved, and the source has `[]`.
@@ -1838,6 +1848,27 @@ pub unsafe extern "C" fn nphp_set_place(
         array_value
             .replace_item(place_index as usize, ItemValue::copy_from(source_cell))
             .map_or_else(|array_failure| write_failure(array_failure.into()), |_| 0)
+    }
+}
+
+/// Moves the array at a place of the one in `kept_cell` to `target_cell`
+/// ([`ArrayValue::take_inner_array`]); `null` there when it can't.
+///
+/// # Safety
+/// Both are cells.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_take_inner_array(
+    target_cell: *mut ValueCell,
+    kept_cell: *mut ValueCell,
+    place_index: u64,
+) {
+    // Safety: the caller's promise; a cell is an item's.
+    unsafe {
+        let inner_item = (*(kept_cell as *mut ItemValue))
+            .find_array_mut()
+            .and_then(|kept_array| kept_array.take_inner_array(place_index as usize))
+            .map_or(ItemValue::NULL_VALUE, ItemValue::create_array);
+        (*(target_cell as *mut ItemValue)).write_over(inner_item);
     }
 }
 

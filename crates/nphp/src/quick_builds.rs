@@ -12,12 +12,20 @@ use crate::array_blocks::{
     ArrayKey, ArrayValue, ArrayView, ElementRun, MOST_COMPARED_ITEMS, NO_NEXT_KEY, NewItems,
     find_first_places, is_flat_array, keeps_list,
 };
-use crate::array_items::ItemValue;
+use crate::array_items::{ItemValue, lend_spare};
+use crate::key_texts::{MOST_PACKED_KEY, join_key_word, pack_key_bytes};
 use crate::quick_arrays::list_quick_keys;
 use crate::value_rules::*;
 
 /// The most arrays of one call that are looked at here.
 const MOST_MERGED_ARRAYS: usize = 4;
+
+/// The most keys written in one call that are joined with an array.
+#[allow(dead_code)]
+pub const MOST_WRITTEN_PAIRS: usize = 8;
+
+/// The greatest number [`pack_long_number`] takes.
+const MOST_PACKED_NUMBER: u32 = 99_999_999;
 
 /// The most levels of arrays in arrays that are joined here.
 const MOST_JOINED_LEVELS: u32 = 16;
@@ -183,6 +191,169 @@ fn join_arrays(given_views: &[ArrayView<'_>], replaces_numbers: bool) -> Option<
     })
 }
 
+/// `$list = array_merge($list, $other)` and `array_merge($other, $list)`
+/// (`comes_first`), in the list's own block: `None`, with nothing done, when
+/// it has no room for the others, something else uses it, or one of the two
+/// is another kind of array.
+#[allow(dead_code)]
+#[inline(always)]
+pub fn join_own_list(
+    own_item: &mut ItemValue,
+    given_item: &ItemValue,
+    comes_first: bool,
+) -> Option<ItemValue> {
+    let given_view = given_item.view_array()?;
+    let given_items = given_view.read_whole_items()?;
+    (given_view.has_numbers_alone()
+        && own_item
+            .find_array_mut()?
+            .join_in_place(given_items, comes_first))
+    .then(|| core::mem::replace(own_item, ItemValue::NO_VALUE))
+}
+
+/// One of the joins with elements written in the call
+/// ([`is_written_join`]): of the array that is the first of `given_items`
+/// and what comes after it there: values, or each after its key. A key
+/// whose bit is set in `part_bits` is the end of one whose text, in the
+/// order of the keys, comes after all of those. The result takes the place of what is in
+/// `target_item`, in its block when it can, and nothing is left in the
+/// others. `false`, with nothing done, when it needs a warning, or is of
+/// other arrays than this file's functions take.
+#[allow(dead_code)]
+#[inline(always)]
+pub fn join_written_items(
+    function_number: i64,
+    target_item: &mut ItemValue,
+    given_items: &mut [ItemValue],
+    part_bits: u8,
+) -> bool {
+    let joined_item = lend_spare(target_item, || {
+        let (array_item, written_items) = given_items.split_first_mut()?;
+        let first_view = array_item.view_array()?;
+        let joined_array = match function_number {
+            MERGE_LISTED_JOIN => join_written_values(first_view, written_items),
+            _ => join_written_keys(
+                first_view,
+                written_items,
+                part_bits,
+                function_number == REPLACE_KEYED_JOIN,
+            ),
+        }?;
+        Some(ItemValue::create_array(joined_array))
+    });
+    let Some(joined_item) = joined_item else {
+        return false;
+    };
+    target_item.write_over(joined_item);
+    // The array, which most often something else uses too, and the keys: a
+    // number has nothing to let go of.
+    let Some((array_item, written_items)) = given_items.split_first_mut() else {
+        return true;
+    };
+    drop(core::mem::replace(array_item, ItemValue::NO_VALUE).take_array());
+    for given_item in written_items {
+        if given_item.is_block() {
+            given_item.write_over(ItemValue::NO_VALUE);
+        }
+    }
+    true
+}
+
+/// `array_merge` of an array and values with no key.
+#[inline(never)]
+fn join_written_values(
+    first_view: ArrayView<'_>,
+    written_items: &mut [ItemValue],
+) -> Option<ArrayValue> {
+    let first_items = first_view.read_whole_items()?;
+    if !first_view.has_numbers_alone()
+        || !written_items
+            .iter()
+            .all(|item_value| read_plain(item_value).is_some())
+    {
+        return None;
+    }
+    ArrayValue::create_longer_list(first_items, written_items)
+}
+
+/// `array_merge` or `array_replace` (`replaces_numbers`) of an array and
+/// values, each after its key.
+#[inline(never)]
+fn join_written_keys(
+    first_view: ArrayView<'_>,
+    written_items: &mut [ItemValue],
+    part_bits: u8,
+    replaces_numbers: bool,
+) -> Option<ArrayValue> {
+    let first_items = first_view.read_whole_items()?;
+    if replaces_numbers && first_view.find_pointer_place() != 0 {
+        return None;
+    }
+    let pair_end = written_items
+        .len()
+        .checked_sub(part_bits.count_ones() as usize)?;
+    let (written_items, text_items) = written_items.split_at_mut(pair_end);
+    let written_pairs = written_items.as_chunks_mut::<2>().0;
+    let mut key_words = [0; MOST_WRITTEN_PAIRS];
+    let key_words = key_words.get_mut(..written_pairs.len())?;
+    let Some(first_keys) = first_view.read_packed_keys() else {
+        if !replaces_numbers || !first_view.is_list() || part_bits != 0 {
+            return None;
+        }
+        for (key_word, [key_item, value_item]) in key_words.iter_mut().zip(&*written_pairs) {
+            read_plain(value_item)?;
+            *key_word = key_item.view_integer()? as u64;
+            if *key_word >= first_items.len() as u64 {
+                return None;
+            }
+        }
+        return ArrayValue::copy_written_list(first_view, key_words, written_pairs);
+    };
+    let mut text_items = text_items.iter();
+    for (key_index, [key_item, value_item]) in written_pairs.iter().enumerate() {
+        read_plain(value_item)?;
+        key_words[key_index] = if part_bits >> key_index & 1 != 0 {
+            join_key_parts(text_items.next()?, key_item)?
+        } else {
+            key_item.read_letter_word()?
+        };
+    }
+    ArrayValue::create_written_table(
+        (first_keys, first_items),
+        find_joined_next(first_view, replaces_numbers),
+        key_words,
+        written_pairs,
+    )
+}
+
+/// The word of the key a text and what comes after it make, joined, when a
+/// table keeps it in itself: the text is one
+/// [`ItemValue::read_letter_word`] takes, and the end a whole number of 0
+/// to 99,999,999 or a string.
+#[inline(always)]
+fn join_key_parts(text_item: &ItemValue, end_item: &ItemValue) -> Option<u64> {
+    let text_word = text_item.read_letter_word()?;
+    let text_length = usize::from(text_word as u8 / 2);
+    let (end_number, end_length) = match end_item.view_integer() {
+        Some(number_value) => {
+            let short_number = u32::try_from(number_value).ok()?;
+            if short_number > MOST_PACKED_NUMBER {
+                return None;
+            }
+            pack_long_number(short_number)
+        }
+        None => {
+            let ValueView::TextBytes(end_bytes) = end_item.view_value() else {
+                return None;
+            };
+            (pack_key_bytes(end_bytes) >> 8, end_bytes.len())
+        }
+    };
+    let key_length = text_length + end_length;
+    (key_length <= MOST_PACKED_KEY)
+        .then(|| join_key_word(text_word >> 8 | end_number << (8 * text_length), key_length))
+}
+
 /// The next key of a table made of another and of what comes after it:
 /// that of the first one in a copy of it, and none in a new array.
 #[inline(always)]
@@ -206,11 +377,9 @@ fn join_over_spare(
         && is_flat_array(given_views.0)
         && is_flat_array(given_views.1)
         && spare_array
-            .renew_deeply(
-                given_views,
-                (merges_values, false),
-                |inner_views, merges_values| join_deeply(inner_views, merges_values, 1),
-            )
+            .renew_deeply::<false>(given_views, merges_values, |inner_views, merges_values| {
+                join_deeply(inner_views, merges_values, 1)
+            })
             .is_some()
     {
         return core::mem::replace(spare_item, ItemValue::NO_VALUE)
