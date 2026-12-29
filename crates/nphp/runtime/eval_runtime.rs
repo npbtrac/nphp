@@ -90,8 +90,29 @@ mod value_sorts;
 mod array_functions;
 #[path = "../src/number_functions.rs"]
 mod number_functions;
+#[path = "../src/type_functions.rs"]
+mod type_functions;
 #[path = "../src/own_arguments.rs"]
 mod own_arguments;
+#[path = "../src/text_formats.rs"]
+mod text_formats;
+#[path = "../src/text_functions.rs"]
+mod text_functions;
+#[path = "../src/text_maker.rs"]
+mod text_maker;
+#[path = "../src/text_parts.rs"]
+#[allow(dead_code)]
+mod text_parts;
+#[path = "../src/text_scans.rs"]
+mod text_scans;
+#[path = "../src/text_searches.rs"]
+mod text_searches;
+#[path = "../src/value_printers.rs"]
+mod value_printers;
+#[path = "text_cells.rs"]
+mod text_cells;
+#[path = "late_code.rs"]
+mod late_code;
 #[path = "../src/script_interpreter.rs"]
 #[allow(dead_code)]
 mod script_interpreter;

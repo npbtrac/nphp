@@ -299,7 +299,7 @@ impl MarkKind {
 /// name: its place in [`WORD_ITEMS`], from 1; 0 for every other name, and
 /// for what is no name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WordKind(u8);
+pub struct WordKind(u16);
 
 /// The [`WordKind`] of a word written in lower case, worked out when nphp
 /// is built.
@@ -494,6 +494,70 @@ const WORD_ITEMS: &[(&str, u8)] = &[
     ("getrandmax", IS_OWN_CALL),
     ("mt_getrandmax", IS_OWN_CALL),
     ("lcg_value", IS_OWN_CALL),
+    ("is_array", IS_OWN_CALL),
+    ("is_bool", IS_OWN_CALL),
+    ("is_double", IS_OWN_CALL),
+    ("is_float", IS_OWN_CALL),
+    ("is_int", IS_OWN_CALL),
+    ("is_integer", IS_OWN_CALL),
+    ("is_long", IS_OWN_CALL),
+    ("is_null", IS_OWN_CALL),
+    ("is_numeric", IS_OWN_CALL),
+    ("is_object", IS_OWN_CALL),
+    ("is_resource", IS_OWN_CALL),
+    ("is_scalar", IS_OWN_CALL),
+    ("is_string", IS_OWN_CALL),
+    ("is_countable", IS_OWN_CALL),
+    ("is_iterable", IS_OWN_CALL),
+    ("gettype", IS_OWN_CALL),
+    ("get_debug_type", IS_OWN_CALL),
+    ("intval", IS_OWN_CALL),
+    ("floatval", IS_OWN_CALL),
+    ("doubleval", IS_OWN_CALL),
+    ("boolval", IS_OWN_CALL),
+    ("strval", IS_OWN_CALL),
+    ("settype", IS_OWN_CALL),
+    ("var_dump", IS_OWN_CALL),
+    ("print_r", IS_OWN_CALL),
+    ("var_export", IS_OWN_CALL),
+    ("printf", IS_OWN_CALL),
+    ("sprintf", IS_OWN_CALL),
+    ("vprintf", IS_OWN_CALL),
+    ("vsprintf", IS_OWN_CALL),
+    ("number_format", IS_OWN_CALL),
+    ("sscanf", IS_OWN_CALL),
+    ("strlen", IS_OWN_CALL),
+    ("substr", IS_OWN_CALL),
+    ("strpos", IS_OWN_CALL),
+    ("str_contains", IS_OWN_CALL),
+    ("str_starts_with", IS_OWN_CALL),
+    ("strstr", IS_OWN_CALL),
+    ("str_ends_with", IS_OWN_CALL),
+    ("stripos", IS_OWN_CALL),
+    ("strrpos", IS_OWN_CALL),
+    ("strripos", IS_OWN_CALL),
+    ("strchr", IS_OWN_CALL),
+    ("stristr", IS_OWN_CALL),
+    ("strrchr", IS_OWN_CALL),
+    ("strcmp", IS_OWN_CALL),
+    ("strncmp", IS_OWN_CALL),
+    ("strcasecmp", IS_OWN_CALL),
+    ("strncasecmp", IS_OWN_CALL),
+    ("strcoll", IS_OWN_CALL),
+    ("strnatcmp", IS_OWN_CALL),
+    ("strnatcasecmp", IS_OWN_CALL),
+    ("substr_compare", IS_OWN_CALL),
+    ("substr_count", IS_OWN_CALL),
+    ("substr_replace", IS_OWN_CALL),
+    ("strspn", IS_OWN_CALL),
+    ("strcspn", IS_OWN_CALL),
+    ("strpbrk", IS_OWN_CALL),
+    ("strtok", IS_OWN_CALL),
+    ("str_word_count", IS_OWN_CALL),
+    ("count_chars", IS_OWN_CALL),
+    ("ord", IS_OWN_CALL),
+    ("chr", IS_OWN_CALL),
+    ("version_compare", IS_OWN_CALL),
     ("in_array", IS_OWN_CALL),
     ("array_search", IS_OWN_CALL),
     ("array_key_exists", IS_OWN_CALL),
@@ -540,9 +604,9 @@ const PLACE_COUNT: usize = 1024;
 
 /// Each word's number, at the place [`find_word_place`] gives for it, or
 /// the next empty one.
-static WORD_PLACE_ITEMS: [u8; PLACE_COUNT] = find_word_places();
+static WORD_PLACE_ITEMS: [u16; PLACE_COUNT] = find_word_places();
 
-const fn find_word_places() -> [u8; PLACE_COUNT] {
+const fn find_word_places() -> [u16; PLACE_COUNT] {
     let mut place_items = [0; PLACE_COUNT];
     let mut word_index = 0;
     while word_index < WORD_ITEMS.len() {
@@ -550,7 +614,7 @@ const fn find_word_places() -> [u8; PLACE_COUNT] {
         while place_items[word_place] != 0 {
             word_place = (word_place + 1) % PLACE_COUNT;
         }
-        place_items[word_place] = word_index as u8 + 1;
+        place_items[word_place] = word_index as u16 + 1;
         word_index += 1;
     }
     place_items
@@ -662,7 +726,7 @@ impl WordKind {
                 same_count += 1;
             }
             if same_count == known_bytes.len() && same_count == word_text.len() {
-                return WordKind(word_index as u8 + 1);
+                return WordKind(word_index as u16 + 1);
             }
             word_index += 1;
         }

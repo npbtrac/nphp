@@ -48,6 +48,9 @@ mod quick_changes;
 #[path = "../src/number_functions.rs"]
 #[allow(dead_code)]
 mod number_functions;
+#[path = "../src/type_functions.rs"]
+#[allow(dead_code)]
+mod type_functions;
 #[path = "../src/own_arguments.rs"]
 #[allow(dead_code)]
 mod own_arguments;

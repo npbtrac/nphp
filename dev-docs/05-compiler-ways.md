@@ -29,6 +29,10 @@ to 66,930 bytes, and Script 1 to 68,182 (68,525 before epic 15).
 uses) and its interpreter (`script_interpreter.rs`) build without
 Rust's standard library, with `--cfg nphp_runtime`, into the runtime's
 piece for `eval` (`runtime/eval_runtime.rs`, with `runtime/eval_glue.rs`).
+PHP's functions on strings are in it as data, and become code that can
+run at their first call (`runtime/late_code.rs`): some machines read all
+the code of a program into memory when it starts, so code that a script
+never runs would count.
 nphp copies that piece into a program only when its script uses `eval`
 or an include with a worked-out path; it is linked at its own address
 below the program's memory, and its own allocations come from the

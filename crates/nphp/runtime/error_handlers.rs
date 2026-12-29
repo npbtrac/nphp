@@ -44,6 +44,9 @@ pub const DECLINED_LEVEL_FLAG: i64 = 1 << 40;
 /// gave the ones before it gives: its cell's address, then the value, a
 /// cell. It is put there once they are shown.
 pub const LATE_VALUE_FLAG: i64 = 1 << 41;
+/// The level of what is no message: bytes a function prints once the
+/// messages before them are (`text_cells.rs`).
+pub const LATE_OUTPUT_FLAG: i64 = 1 << 42;
 
 /// The routine that calls the handler (`error_level`, the bytes and the
 /// length of the entry the runtime kept, the record of the error's

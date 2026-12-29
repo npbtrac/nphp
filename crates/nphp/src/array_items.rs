@@ -50,6 +50,10 @@ thread_local! {
         const { core::cell::Cell::new(core::ptr::null_mut()) };
     /// The last key a large table was found not to have.
     static LAST_MISS: [core::cell::Cell<u64>; 4] = const { [const { core::cell::Cell::new(0) }; 4] };
+    /// What `strtok` keeps, let go of where the script ends
+    /// ([`take_token_state`]).
+    static TOKEN_STATE: core::cell::Cell<Option<core::mem::ManuallyDrop<TokenState>>> =
+        const { core::cell::Cell::new(None) };
     /// The value the array being made takes the place of, for one call
     /// ([`call_with_spare`]): null for none.
     static SPARE_ITEM: core::cell::Cell<*mut ScriptValue> =
@@ -103,6 +107,23 @@ pub fn read_walk_record() -> *mut WalkRecord {
 
 pub fn write_walk_record(walk_record: *mut WalkRecord) {
     WALK_RECORD.with(|kept_record| kept_record.set(walk_record));
+}
+
+/// What `strtok` keeps between calls: the string it was given last, and
+/// where in it the next call goes on.
+pub struct TokenState {
+    pub token_text: ScriptValue,
+    pub next_offset: usize,
+}
+
+/// What `strtok` kept, which is kept no more.
+pub fn take_token_state() -> Option<TokenState> {
+    TOKEN_STATE.take().map(core::mem::ManuallyDrop::into_inner)
+}
+
+pub fn put_token_state(token_state: TokenState) {
+    drop(take_token_state());
+    TOKEN_STATE.set(Some(core::mem::ManuallyDrop::new(token_state)));
 }
 
 /// What is kept of the short keys read last, at a place.

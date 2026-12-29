@@ -38,6 +38,11 @@ pub const NUMBERS_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x20_0000;
 /// (`runtime/arrays_runtime.rs`) is loaded, in a program that can call one:
 /// the 1 MiB below the piece for numbers.
 pub const ARRAYS_RUNTIME_ADDRESS: u64 = NUMBERS_RUNTIME_ADDRESS - 0x10_0000;
+/// Where the runtime's piece for PHP's functions that print a value or
+/// make a string from a format (`runtime/texts_runtime.rs`, epic 20, story
+/// 2) is loaded, in a program that can call one: the 1 MiB below the piece
+/// for arrays.
+pub const TEXTS_RUNTIME_ADDRESS: u64 = ARRAYS_RUNTIME_ADDRESS - 0x10_0000;
 /// With the count of a call's values the piece for arrays gets: the call's
 /// file has `strict_types`.
 #[allow(dead_code)]
@@ -121,7 +126,7 @@ pub const RETURN_CELL_ADDRESS: u64 = DATA_ADDRESS + RETURN_CELL_FIELD as u64;
 /// The strings' heap state ([`crate::text_heap::HeapState`]), at this
 /// offset of the program's memory, and what the runtime keeps after it.
 pub const HEAP_STATE_FIELD: u32 = 1024;
-pub const HEAP_STATE_SIZE: u32 = HEAP_LISTS_SIZE + 6120 + ASKED_SHARING_SIZE;
+pub const HEAP_STATE_SIZE: u32 = HEAP_LISTS_SIZE + 6160 + ASKED_SHARING_SIZE;
 /// The state itself: the lists of freed blocks, and three numbers. Other
 /// fields of the program follow it.
 pub const HEAP_LISTS_SIZE: u32 = 568;
@@ -337,10 +342,14 @@ pub const NUMBER_CALL_ADDRESS: u64 = DATA_ADDRESS + NUMBER_CALL_FIELD as u64;
 /// The same for a function on arrays (`runtime/arrays_runtime.rs`).
 pub const ARRAY_CALL_FIELD: u32 = NUMBER_CALL_FIELD + 8;
 pub const ARRAY_CALL_ADDRESS: u64 = DATA_ADDRESS + ARRAY_CALL_FIELD as u64;
+/// The same for a function that prints or formats
+/// (`runtime/texts_runtime.rs`).
+pub const TEXT_CALL_FIELD: u32 = ARRAY_CALL_FIELD + 8;
+pub const TEXT_CALL_ADDRESS: u64 = DATA_ADDRESS + TEXT_CALL_FIELD as u64;
 /// The address of the table of the extensions the program carries (epic
 /// 34, story 1; `runtime/extension_links.rs`), in its constant data; 0 for
 /// none.
-pub const EXTENSION_TABLE_FIELD: u32 = ARRAY_CALL_FIELD + 8;
+pub const EXTENSION_TABLE_FIELD: u32 = TEXT_CALL_FIELD + 8;
 pub const EXTENSION_TABLE_ADDRESS: u64 = DATA_ADDRESS + EXTENSION_TABLE_FIELD as u64;
 /// How many calls the extensions' functions make of the script's run
 /// inside each other (`MAX_CALLBACK_DEPTH`).
@@ -361,10 +370,23 @@ pub const SPARE_CELL_ADDRESS: u64 = DATA_ADDRESS + SPARE_CELL_FIELD as u64;
 pub const WALK_RECORD_FIELD: u32 = SPARE_CELL_FIELD + 8;
 #[allow(dead_code)]
 pub const WALK_RECORD_ADDRESS: u64 = DATA_ADDRESS + WALK_RECORD_FIELD as u64;
+/// What `strtok` keeps between calls (`TokenState` in
+/// `runtime/array_items.rs`): a cell with its string, no value for none,
+/// then where in it the next call goes on.
+pub const TOKEN_STATE_FIELD: u32 = WALK_RECORD_FIELD + 8;
+#[allow(dead_code)]
+pub const TOKEN_STATE_ADDRESS: u64 = DATA_ADDRESS + TOKEN_STATE_FIELD as u64;
+#[allow(dead_code)]
+pub const TOKEN_PLACE_ADDRESS: u64 = TOKEN_STATE_ADDRESS + 16;
+/// Whether the code of the functions on strings in the piece for `eval` can
+/// be run yet (`runtime/late_code.rs`): 0 until one is called.
+pub const LATE_CODE_FIELD: u32 = TOKEN_STATE_FIELD + 24;
+#[allow(dead_code)]
+pub const LATE_CODE_ADDRESS: u64 = DATA_ADDRESS + LATE_CODE_FIELD as u64;
 /// The call that calls a function of an extension with [`USER_CALL_FLAG`]
 /// (`UserCall` in `runtime/value_cells.rs`): right only until something
 /// else is called, so the extension's piece reads it first.
-pub const USER_CALL_FIELD: u32 = WALK_RECORD_FIELD + 8;
+pub const USER_CALL_FIELD: u32 = LATE_CODE_FIELD + 8;
 /// In place of the length of a name in the table of the script's
 /// functions: that of a closure, which no name finds.
 pub const HIDDEN_NAME_LENGTH: u32 = u32::MAX;
@@ -398,7 +420,7 @@ pub const USER_CALL_ADDRESS: u64 = DATA_ADDRESS + USER_CALL_FIELD as u64;
 /// The fields of the heap, of arrays, of scopes, of the piece for
 /// `eval` and of extensions, each with its size, in the order they are in: none may be where
 /// another is, and the last ends where the fields here do.
-const LAST_FIELD_ITEMS: [(u32, u32); 29] = [
+const LAST_FIELD_ITEMS: [(u32, u32); 32] = [
     (HEAP_STATE_FIELD, HEAP_LISTS_SIZE),
     (SETTINGS_STATE_FIELD, 8),
     (NAME_SHAPE_FIELD, 8),
@@ -423,11 +445,14 @@ const LAST_FIELD_ITEMS: [(u32, u32); 29] = [
     (SEEDED_STATE_FIELD, 8),
     (NUMBER_CALL_FIELD, 8),
     (ARRAY_CALL_FIELD, 8),
+    (TEXT_CALL_FIELD, 8),
     (EXTENSION_TABLE_FIELD, 8),
     (CALLBACK_DEPTH_FIELD, 8),
     (EVAL_SPOT_FIELD, 8),
     (SPARE_CELL_FIELD, 8),
     (WALK_RECORD_FIELD, 8),
+    (TOKEN_STATE_FIELD, 24),
+    (LATE_CODE_FIELD, 8),
 ];
 const _: () = {
     let mut field_index = 1;
@@ -520,6 +545,12 @@ pub const PLACE_LENGTH_MASK: u32 = INTERNAL_PLACE_FLAG - 1;
 /// Where a place's record has the address of its file's path.
 pub const PLACE_PATH_OFFSET: usize = 16;
 
+/// What a call of `runtime/texts_runtime.rs` that uses a cut string has in
+/// its facts, past the count of values: it is cast to a whole number.
+pub const CAST_PART_FACT: u64 = 1 << 8;
+/// It is compared as `==` does, not as `===` does.
+pub const LOOSE_PART_FACT: u64 = 1 << 9;
+
 /// The use count of a string that is never freed: one written in the
 /// script, kept in the program's constant data.
 pub const STATIC_COUNT: u64 = u64::MAX;
@@ -565,9 +596,9 @@ pub const USER_CALL_FLAG: u64 = 1 << 33;
 pub const EXTENSION_RECORD_LINE: u32 = u32::MAX;
 /// How many there can be: a program's headers, two for each, are in the
 /// page before the runtime every program carries.
-pub const MOST_EXTENSIONS: u64 = 28;
+pub const MOST_EXTENSIONS: u64 = 27;
 const _: () = assert!(
-    EXTENSION_PIECES_ADDRESS + MOST_EXTENSIONS * EXTENSION_PIECE_SIZE <= ARRAYS_RUNTIME_ADDRESS
+    EXTENSION_PIECES_ADDRESS + MOST_EXTENSIONS * EXTENSION_PIECE_SIZE <= TEXTS_RUNTIME_ADDRESS
 );
 
 /// The table of the functions a compiled program can find by name starts

@@ -1099,7 +1099,9 @@ impl PathCells {
     }
 
     /// The value of an item, with PHP's warning when it is a variable that
-    /// has none.
+    /// has none. Called, not copied into its callers: every compiled program
+    /// has this code.
+    #[inline(never)]
     fn view_item<'cell>(&self, item_index: usize) -> Option<value_rules::ValueView<'cell>> {
         let (value_cell, name_bytes) = self.find_item(item_index)?;
         if value_cells::read_tag(value_cell) == UNSET_TAG {
@@ -2870,23 +2872,9 @@ pub unsafe extern "C" fn nphp_cast_value(
     } else if source_tag == INTEGER_TAG && cast_kind == value_rules::CastKind::TextBytes {
         // Safety: the caller's promise, and the tag.
         let whole_number = unsafe { (*source_cell).cell_payload } as i64;
-        // Safety: the target's own block, when nothing else uses it.
-        if let short_number @ 0..10_000 = whole_number
-            && value_cells::read_tag(target_cell) == TEXT_TAG
-        {
-            let (digit_bytes, digit_count) =
-                value_rules::pack_short_number(short_number as u32);
-            unsafe {
-                let text_block = text_heap::reuse_text(
-                    find_heap_state(),
-                    (*target_cell).cell_payload as *mut TextBlock,
-                    digit_count as u64,
-                );
-                if !text_block.is_null() {
-                    write_last_digits(text_block, 0, digit_bytes, digit_count);
-                    return 0;
-                }
-            }
+        if let long_number @ 0..100_000_000 = whole_number {
+            // Safety: the target is a cell.
+            return unsafe { write_number_text(target_cell, long_number as u32) };
         }
         let mut integer_buffer = [0; 20];
         let number_text = value_rules::format_integer(whole_number, &mut integer_buffer);
@@ -2897,6 +2885,42 @@ pub unsafe extern "C" fn nphp_cast_value(
     }
     // Safety: the caller's promise.
     unsafe { cast_any_value(target_cell, source_cell, cast_kind) }
+}
+
+/// Puts the digits of a number below 100,000,000 in a cell, as
+/// [`write_joined_text`] puts a string there.
+///
+/// # Safety
+/// `target_cell` is a cell.
+#[inline(always)]
+unsafe fn write_number_text(target_cell: *mut ValueCell, long_number: u32) -> u64 {
+    let (digit_items, digit_count) = value_rules::pack_long_number(long_number);
+    let heap_state = find_heap_state();
+    // Safety: the tag says whether the payload is a live block, whose bytes
+    // are written over only when nothing else uses it.
+    unsafe {
+        let mut text_block = core::ptr::null_mut();
+        if value_cells::read_tag(target_cell) == TEXT_TAG {
+            text_block = text_heap::reuse_text(
+                heap_state,
+                (*target_cell).cell_payload as *mut TextBlock,
+                digit_count as u64,
+            );
+        }
+        if text_block.is_null() {
+            text_block = text_heap::allocate_text(heap_state, digit_count as u64);
+            if text_block.is_null() {
+                return write_failure(crate::script_memory::find_text_failure());
+            }
+            release_value(target_cell);
+            (*target_cell) = ValueCell {
+                cell_payload: text_block as u64,
+                cell_tag: u64::from(TEXT_TAG),
+            };
+        }
+        write_last_digits(text_block, 0, digit_items.to_le_bytes(), digit_count);
+    }
+    0
 }
 
 /// [`nphp_cast_value`] for the rest.
@@ -3205,7 +3229,7 @@ unsafe fn join_short_texts(
     true
 }
 
-/// `target = <string> . <number below 10,000>` or the other way round,
+/// `target = <string> . <number below 100,000,000>` or the other way round,
 /// written over the string the target holds as [`nphp_join_number`] does:
 /// `false`, with nothing done, for any other join.
 ///
@@ -3233,13 +3257,14 @@ unsafe fn join_short_number(
     // Safety: the tags say what the payloads are. The target's block is
     // used once, so the joined string's is another.
     unsafe {
-        let short_number = (*number_cell).cell_payload;
-        if short_number >= 10_000 {
+        let long_number = (*number_cell).cell_payload;
+        if long_number >= 100_000_000 {
             return false;
         }
         let part_block = (*text_cell).cell_payload as *mut TextBlock;
         let part_length = u64::from((*part_block).text_length);
-        let (digit_bytes, digit_count) = value_rules::pack_short_number(short_number as u32);
+        let (digit_items, digit_count) = value_rules::pack_long_number(long_number as u32);
+        let digit_bytes = digit_items.to_le_bytes();
         let text_block = text_heap::reuse_text(
             find_heap_state(),
             (*target_cell).cell_payload as *mut TextBlock,
@@ -3266,25 +3291,25 @@ unsafe fn join_short_number(
     true
 }
 
-/// The digits of a short number after the first `left_length` bytes of a
+/// The digits of a number after the first `left_length` bytes of a
 /// block: the bytes of 0 after them, inside the block, are nobody's.
 ///
 /// # Safety
 /// The block has room for the digits.
 #[inline(always)]
-unsafe fn write_last_digits(
+unsafe fn write_last_digits<const DIGIT_ROOM: usize>(
     text_block: *mut TextBlock,
     left_length: usize,
-    digit_bytes: [u8; 4],
+    digit_bytes: [u8; DIGIT_ROOM],
     digit_count: usize,
 ) {
-    // Safety: four bytes when the block has them, else the digits alone.
+    // Safety: all the bytes when the block has them, else the digits alone.
     unsafe {
         let last_bytes = text_heap::find_text_bytes(text_block).add(left_length);
-        if text_heap::TEXT_HEADER_SIZE as usize + left_length + 4
+        if text_heap::TEXT_HEADER_SIZE as usize + left_length + DIGIT_ROOM
             <= (*text_block).block_size as usize
         {
-            last_bytes.cast::<[u8; 4]>().write_unaligned(digit_bytes);
+            last_bytes.cast::<[u8; DIGIT_ROOM]>().write_unaligned(digit_bytes);
         } else {
             runtime_support::copy_text_part(last_bytes, digit_bytes.as_ptr(), digit_count);
         }

@@ -23,7 +23,7 @@ use crate::script_program::{
     SharedCall, SharedUse, SharingFunction, SpreadCall,
 };
 use crate::script_reader::is_php_function;
-use crate::value_rules::FindKind;
+use crate::value_rules::{FindKind, SCAN_VARIABLES_FUNCTION};
 
 /// What makes nphp refuse a script with `&` it can't run as PHP does yet.
 struct ReferenceRefusal {
@@ -809,6 +809,13 @@ fn share_found_values(
         });
     };
     let call_line = *line_number;
+    // One of nphp's own functions by its number, which takes no reference.
+    if matches!(
+        **name_value,
+        ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(SCAN_VARIABLES_FUNCTION))
+    ) {
+        return;
+    }
     if is_calling_name(name_value) {
         // The function it calls gets values, with a warning for each.
         let calls_other = match argument_items.first() {

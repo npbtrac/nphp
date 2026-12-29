@@ -221,6 +221,17 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $math_check += ($math_number < 0 ? -$math_number : $math_number) + $math_number + $math_part;
     $math_total += round($math_part / 2) + sqrt($math_part * $math_part) + hexdec(dechex($math_part));
     $math_check += ($math_part + $math_part % 2) / 2 + $math_part * 2;
+    // What a value is, and a string made a number (epic 20, story 1).
+    $typed_value = $math_part > 5 ? "$math_number" : $math_number;
+    $math_total += (is_int($typed_value) ? 1 : 2) + intval($typed_value);
+    $math_check += ($math_part > 5 ? 2 : 1) + $math_number;
+    // A string formatted, and its number read again (epic 20, story 2).
+    $math_total += intval(sprintf('%d of %s', $math_part, $typed_value));
+    $math_check += $math_part;
+    // A string searched and cut (epic 20, story 3).
+    $part_text = "part=$math_part;$typed_value";
+    $math_total += strpos($part_text, ';') + (int) substr($part_text, 7);
+    $math_check += 6 + $math_number;
 
     // Epic 21: functions that look into an array: a value and a key that
     // are in it, its last key and value, and the sum of its values.

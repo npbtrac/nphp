@@ -37,6 +37,7 @@ PIECE_NAMES = [
     "numbers_runtime",
     "arrays_runtime",
     "types_runtime",
+    "texts_runtime",
 ]
 # How often a script whose loop runs a function has run it, at least: the
 # loops have 1,000,000 turns.

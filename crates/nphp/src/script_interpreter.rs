@@ -52,11 +52,12 @@ use crate::number_functions::{
     GivenNumber, NumberCall, call_number_function, convert_shown_value, pick_extreme,
     pick_plain_number, write_digits,
 };
+use crate::own_arguments::OwnCall;
 use crate::path_store::PathStore;
 use crate::php_messages::{
     E_DEPRECATED, E_ERROR, E_NOTICE, E_USER_ERROR, E_WARNING, FrameItem, NoticeList, ReportHead,
-    SILENCE_MASK, ShowRule, THROWN_LEVEL, ThrownClass, UNHANDLED_LEVELS, ValueNotice,
-    write_call_frame, write_error_stream, write_fatal_report, write_log_message,
+    SILENCE_MASK, ShowRule, THROWN_LEVEL, TRACE_TEXT_LENGTH, ThrownClass, UNHANDLED_LEVELS,
+    ValueNotice, write_call_frame, write_error_stream, write_fatal_report, write_log_message,
     write_message_line, write_named_frame, write_trace_value, write_unmatched_message,
 };
 use crate::php_settings::{
@@ -65,6 +66,8 @@ use crate::php_settings::{
 };
 #[cfg(not(nphp_runtime))]
 use crate::quick_arrays::call_quick_array;
+#[cfg(not(nphp_runtime))]
+use crate::quick_texts::call_quick_text;
 use crate::random_source::{RandomSource, measure_range};
 use crate::reference_blocks::{ReferenceValue, SpreadSharing, find_unbuilt_text};
 use crate::scope_names::{ScopeNames, find_name_key, sort_by_order};
@@ -99,6 +102,9 @@ use crate::slot_paths::{
     describe_missing_key, find_unset_slot, give_read_value, read_slot_path,
 };
 use crate::source_files::{FileCheck, OpenedFile, read_file_second};
+use crate::text_functions::{
+    CallOutlet, call_text_function, convert_shown_text, count_shown_values, read_shown_value,
+};
 use crate::value_rules::MERSENNE_RAND_FUNCTION;
 use crate::value_rules::float_power::{choose_bits, convert_whole};
 use crate::value_rules::{
@@ -124,14 +130,14 @@ use crate::value_rules::{
     check_own_count, check_special_name, combine_text_bytes, compare_loosely, compare_number_text,
     compare_values, compute_arithmetic, compute_number_pair, compute_plain_numbers,
     convert_error_level, convert_exit_argument, convert_time_limit, convert_to_integer_argument,
-    convert_to_text_argument, count_items, find_array_key, find_given_name, find_log_target,
-    find_named_constant, find_named_function, find_own_default, find_own_name, find_own_place,
-    find_rest_failure, find_text_offset, find_usage_value, find_user_level, format_float,
-    format_integer, format_value, increment_text, is_array_function, is_changing_function,
-    is_number_function, is_text_operation, is_unshown_call, measure_text_operation,
-    raise_whole_number, read_digit_text, read_plain_number, refuse_call_values, refuse_change_name,
-    refuse_own_argument, refuse_plain_value, step_value, test_condition, warn_other_container,
-    warn_other_source, write_missing_argument, write_walk_warning,
+    convert_to_text_argument, count_items, find_array_key, find_dynamic_refusal, find_given_name,
+    find_log_target, find_named_constant, find_named_function, find_own_default, find_own_name,
+    find_own_place, find_rest_failure, find_text_offset, find_usage_value, find_user_level,
+    format_float, format_integer, format_value, increment_text, is_array_function,
+    is_number_function, is_text_function, is_text_operation, is_unshown_call,
+    measure_text_operation, raise_whole_number, read_digit_text, read_plain_number,
+    refuse_call_values, refuse_own_argument, refuse_plain_value, step_value, test_condition,
+    warn_other_container, warn_other_source, write_missing_argument, write_walk_warning,
 };
 #[cfg(not(nphp_runtime))]
 use crate::value_rules::{
@@ -495,6 +501,7 @@ pub fn run_script_program(
         settled_end.1
     });
     crate::script_clock::end_time_limit();
+    drop(crate::array_items::take_token_state());
     run_result?;
     match exit_status {
         EXIT_SUCCESS => Ok(()),
@@ -1022,6 +1029,8 @@ fn prepare_bytecode(
     let constant_values = share_constant_keys(constant_values);
     let direct_call_items = find_direct_calls(&script_program, &bytecode_program);
     let mut whole_cast_places = Vec::new();
+    #[cfg(not(nphp_runtime))]
+    let mut lone_test_places = Vec::new();
     let run_block_items = bytecode_program
         .block_items
         .iter()
@@ -1092,6 +1101,14 @@ fn prepare_bytecode(
                     &bytecode_program.constant_items,
                     &joined_range,
                 );
+                #[cfg(not(nphp_runtime))]
+                list_lone_tests(
+                    &mut lone_test_places,
+                    block_index,
+                    &bytecode_program,
+                    variable_count,
+                    &joined_range,
+                );
                 list_whole_casts(
                     &mut whole_cast_places,
                     block_index,
@@ -1135,6 +1152,8 @@ fn prepare_bytecode(
         number_program_list: NumberProgramList::create_list(
             run_block_items.len(),
             whole_cast_places.into_boxed_slice(),
+            #[cfg(not(nphp_runtime))]
+            lone_test_places.into_boxed_slice(),
         ),
         run_block_items,
         direct_call_items,
@@ -1322,6 +1341,7 @@ fn create_interpreter<'run>(
         notice_list: NoticeList::default(),
         pending_message_items: Vec::new(),
         user_message_text: None,
+        waiting_output: Vec::new(),
         late_result: None,
         running_block: 0,
         include_record_items: Vec::new(),
@@ -2373,6 +2393,20 @@ enum OutputTarget<'run> {
     /// What code from `eval` printed, until it goes to the interpreter
     /// that runs the `eval`: when that code ends, or calls back.
     OutputBuffer(Vec<u8>),
+}
+
+impl OutputTarget<'_> {
+    fn write_output(&mut self, output_bytes: &[u8]) -> Result<(), RunStop> {
+        match self {
+            OutputTarget::OutputSink(output_sink) => output_sink
+                .write_all_bytes(output_bytes)
+                .map_err(RunStop::OutputFailure),
+            OutputTarget::OutputBuffer(output_buffer) => {
+                output_buffer.extend_from_slice(output_bytes);
+                Ok(())
+            }
+        }
+    }
 }
 
 /// These values; `None` when a variable has none, or a memory limit is
@@ -6237,6 +6271,9 @@ struct ScriptInterpreter<'run> {
     /// index), kept as the script's string: its handler takes it with no
     /// copy, and the message waiting is empty.
     user_message_text: Option<(usize, TextValue)>,
+    /// What a function prints after the messages that wait
+    /// ([`InterpreterOutlet`]).
+    waiting_output: Vec<u8>,
     /// The slot and the value of a call that gave messages: written once
     /// they are shown, as an error handler may read or write the variable
     /// before.
@@ -14505,17 +14542,10 @@ impl<'run> ScriptInterpreter<'run> {
         find_kind: FindKind,
     ) -> Result<i64, InstructionFailure> {
         let found_number = self.find_any_function(name_view, find_kind)?;
-        if find_kind == FindKind::VariableCall
-            && let Some(pointer_use) = found_number.and_then(PointerUse::find_use)
-            && pointer_use.is_moving()
+        if let Some(function_failure) =
+            found_number.and_then(|found_number| find_dynamic_refusal(found_number, find_kind))
         {
-            return Err(describe_function_failure(pointer_use.refuse_dynamic_call()));
-        }
-        if find_kind == FindKind::VariableCall
-            && let Some(found_number) = found_number
-            && is_changing_function(found_number)
-        {
-            return Err(describe_function_failure(refuse_change_name(found_number)));
+            return Err(describe_function_failure(function_failure));
         }
         Ok(found_number.expect("a call finds a function, or fails"))
     }
@@ -15722,7 +15752,15 @@ impl<'run> ScriptInterpreter<'run> {
             is_strict: call_bits & STRICT_CALL_BIT != 0,
         };
         #[cfg(not(nphp_runtime))]
-        if let Some(given_value) = &mut call_quick_target(
+        if is_text_function(array_call.function_number) {
+            if let Some(given_value) =
+                self.call_text_quickly(target_slot, array_call, argument_items)
+            {
+                release_call_operands(&mut self.slot_cells, argument_items, call_bits);
+                self.write_slot(target_slot, given_value);
+                return Ok(());
+            }
+        } else if let Some(given_value) = &mut call_quick_target(
             array_call,
             (&mut self.slot_cells, target_slot),
             self.constant_values,
@@ -15743,18 +15781,33 @@ impl<'run> ScriptInterpreter<'run> {
         }
         let slot_cells = &self.slot_cells;
         let constant_values = &self.constant_values;
-        let given_value = give_array_value(
-            array_call,
-            &|argument_index| {
-                let argument_operand = &argument_items[argument_index as usize];
-                match argument_operand.find_slot() {
-                    Some(slot_index) => &slot_cells[slot_index as usize],
-                    None => &constant_values[argument_operand.find_constant_index()],
-                }
-            },
-            self.random_source,
-            &mut self.pending_message_items,
-        )?;
+        let find_cell = |argument_index: u32| {
+            let argument_operand = &argument_items[argument_index as usize];
+            match argument_operand.find_slot() {
+                Some(slot_index) => &slot_cells[slot_index as usize],
+                None => &constant_values[argument_operand.find_constant_index()],
+            }
+        };
+        let given_value = if is_text_function(array_call.function_number) {
+            give_late_value(
+                array_call,
+                &|argument_index| view_argument(find_cell(argument_index)),
+                &mut InterpreterOutlet {
+                    message_items: &mut self.pending_message_items,
+                    notice_list: &self.notice_list,
+                    output_target: &mut self.output_target,
+                    waiting_output: &mut self.waiting_output,
+                    output_failure: None,
+                },
+            )?
+        } else {
+            give_array_value(
+                array_call,
+                &find_cell,
+                self.random_source,
+                &mut self.pending_message_items,
+            )?
+        };
         release_call_operands(&mut self.slot_cells, argument_items, call_bits);
         self.give_call_result(target_slot, given_value)
     }
@@ -15858,6 +15911,56 @@ impl<'run> ScriptInterpreter<'run> {
             return self.check_messages();
         }
         self.give_call_result(target_slot, given_value)
+    }
+
+    /// [`call_quick_text`] with the values of a call's operands. A short
+    /// string only the target has is made that of the new one.
+    #[cfg(not(nphp_runtime))]
+    #[inline(always)]
+    fn call_text_quickly(
+        &mut self,
+        target_slot: u32,
+        text_call: ArrayCall,
+        argument_items: &[PartOperand],
+    ) -> Option<ScriptValue> {
+        let reads_target = argument_items
+            .iter()
+            .any(|argument_operand| argument_operand.find_slot() == Some(target_slot));
+        let mut spare_value = match &mut self.slot_cells[target_slot as usize] {
+            target_cell @ ScriptValue::TextString(_) if !reads_target => target_cell.take_value(),
+            _ => ScriptValue::NoValue,
+        };
+        let mut argument_cells = [&ScriptValue::NoValue; SHORT_ARGUMENT_COUNT];
+        for (argument_cell, argument_operand) in argument_cells.iter_mut().zip(argument_items) {
+            *argument_cell = match argument_operand.find_slot() {
+                Some(slot_index) => &self.slot_cells[slot_index as usize],
+                None => &self.constant_values[argument_operand.find_constant_index()],
+            };
+        }
+        let has_values = argument_cells[..argument_items.len()]
+            .iter()
+            .all(|argument_cell| !matches!(argument_cell, ScriptValue::NoValue));
+        let given_item = has_values.then_some(()).and_then(|()| {
+            call_quick_text(
+                text_call,
+                |argument_index| {
+                    view_argument(argument_cells[argument_index as usize % SHORT_ARGUMENT_COUNT])
+                },
+                |made_bytes| {
+                    if let ScriptValue::TextString(spare_text) = &mut spare_value
+                        && (spare_text.replace_short(&[made_bytes], made_bytes.len())
+                            || spare_text.replace_long(&[made_bytes], made_bytes.len()))
+                    {
+                        return Some(spare_value.take_value());
+                    }
+                    TextValue::copy_bytes(made_bytes).map(ScriptValue::TextString)
+                },
+            )
+        });
+        if given_item.is_none() && !matches!(spare_value, ScriptValue::NoValue) {
+            self.slot_cells[target_slot as usize] = spare_value;
+        }
+        given_item
     }
 
     /// Calls a function of an extension with the values of these slots,
@@ -16573,6 +16676,24 @@ impl<'run> ScriptInterpreter<'run> {
                 &|argument_index| &argument_values[argument_index as usize],
                 self.random_source,
                 &mut self.pending_message_items,
+            );
+        }
+        if is_text_function(function_number) {
+            let text_call = OwnCall {
+                function_number,
+                argument_count: argument_values.len() as u32,
+                is_strict,
+            };
+            return give_late_value(
+                text_call,
+                &|argument_index| view_argument(&argument_values[argument_index as usize]),
+                &mut InterpreterOutlet {
+                    message_items: &mut self.pending_message_items,
+                    notice_list: &self.notice_list,
+                    output_target: &mut self.output_target,
+                    waiting_output: &mut self.waiting_output,
+                    output_failure: None,
+                },
             );
         }
         let argument_view =
@@ -18604,6 +18725,7 @@ impl<'run> ScriptInterpreter<'run> {
         // given back for the next warnings.
         let mut message_items = core::mem::take(&mut self.pending_message_items);
         let mut user_message_text = self.user_message_text.take();
+        let waiting_output = core::mem::take(&mut self.waiting_output);
         for (message_index, (mut message_level, mut error_message)) in
             message_items.drain(..).enumerate()
         {
@@ -18649,6 +18771,9 @@ impl<'run> ScriptInterpreter<'run> {
         }
         if self.pending_message_items.is_empty() {
             self.pending_message_items = message_items;
+        }
+        if !waiting_output.is_empty() {
+            return self.write_output(&waiting_output);
         }
         Ok(())
     }
@@ -19301,15 +19426,7 @@ impl<'run> ScriptInterpreter<'run> {
     }
 
     fn write_output(&mut self, output_bytes: &[u8]) -> Result<(), RunStop> {
-        match &mut self.output_target {
-            OutputTarget::OutputSink(output_sink) => output_sink
-                .write_all_bytes(output_bytes)
-                .map_err(RunStop::OutputFailure),
-            OutputTarget::OutputBuffer(output_buffer) => {
-                output_buffer.extend_from_slice(output_bytes);
-                Ok(())
-            }
-        }
+        self.output_target.write_output(output_bytes)
     }
 
     /// Gives what code from `eval` printed so far to the interpreter that
@@ -20809,13 +20926,13 @@ fn give_number_value(
     .map_err(|function_failure| {
         let mut shown_values = argument_cells.to_vec();
         let mut value_buffer = ValueBuffer::default();
-        if let Some(shown_view) = convert_shown_value(
+        if let Some((shown_index, shown_view)) = convert_shown_value(
             number_call.function_number,
             &function_failure,
-            || view_argument(&argument_cells[0]),
+            |argument_index| view_argument(&argument_cells[argument_index as usize]),
             &mut value_buffer,
         ) {
-            shown_values[0] = create_view_value(shown_view);
+            shown_values[shown_index as usize] = create_view_value(shown_view);
         }
         fail_function_call(
             function_failure,
@@ -20847,6 +20964,28 @@ fn give_number_value(
         },
         GivenNumber::NumberDigits(digit_number, base_number) => {
             given_text(create_digit_text(digit_number, base_number))?
+        }
+        GivenNumber::ArgumentArray(argument_index) => {
+            match argument_cells[argument_index as usize].take_value() {
+                array_value @ ScriptValue::ArrayItems(_) => array_value,
+                other_value => ScriptValue::ArrayItems(
+                    create_item(other_value)
+                        .and_then(cast_to_array)
+                        .ok_or_else(create_text_failure)?,
+                ),
+            }
+        }
+        GivenNumber::NamedText(named_text) => {
+            given_text(TextValue::copy_bytes(named_text.as_bytes()))?
+        }
+        GivenNumber::NumberText(number_value) => {
+            let mut value_buffer = ValueBuffer::default();
+            let number_text = format_value(
+                number_value.into(),
+                &mut value_buffer,
+                &NoticeList::default(),
+            );
+            given_text(TextValue::copy_bytes(number_text))?
         }
         GivenNumber::SecureBytes(byte_count) => given_text(create_secure_text(byte_count))?,
     };
@@ -21261,6 +21400,9 @@ fn write_known_number(
         GivenNumber::NullValue
         | GivenNumber::ArgumentValue(_)
         | GivenNumber::ElementValue(_)
+        | GivenNumber::ArgumentArray(_)
+        | GivenNumber::NamedText(_)
+        | GivenNumber::NumberText(_)
         | GivenNumber::SecureBytes(_) => {
             return false;
         }
@@ -24936,6 +25078,44 @@ fn list_whole_casts(
     }
 }
 
+/// Adds the tests of a type (`is_int($value)`) that only the jump right
+/// after them reads, by block and step: the loop of numbers may go past
+/// several of one value at once ([`NumberStep::JumpType`]).
+#[cfg(not(nphp_runtime))]
+fn list_lone_tests(
+    lone_test_places: &mut Vec<(u32, u32)>,
+    block_index: usize,
+    bytecode_program: &BytecodeProgram,
+    variable_count: u32,
+    joined_range: &Range<usize>,
+) {
+    let code_block = &bytecode_program.block_items[block_index];
+    let is_test = |step_index: usize| {
+        matches!(
+            code_block.instruction_items[step_index..],
+            [
+                CodeInstruction::CastValue { cast_kind, .. },
+                CodeInstruction::JumpIfValue { .. },
+                ..
+            ] if cast_kind.is_type_test()
+        )
+    };
+    if !joined_range.clone().any(is_test) {
+        return;
+    }
+    let once_read_items = find_once_read_texts(
+        code_block,
+        &bytecode_program.inline_site_items,
+        variable_count,
+    );
+    lone_test_places.extend(
+        joined_range
+            .clone()
+            .filter(|&step_index| once_read_items[step_index] && is_test(step_index))
+            .map(|step_index| (block_index as u32, step_index as u32)),
+    );
+}
+
 /// A string joined and then only compared with a constant string
 /// ([`RunInstruction::JumpJoinedText`]): both in one step. The comparison
 /// stays after it, for a join of other values.
@@ -27463,6 +27643,106 @@ impl HandlerValue {
             (Some(handler_name), _) => ScriptValue::TextString(handler_name),
             (None, Some(closure_value)) => ScriptValue::ClosureItem(closure_value),
             (None, None) => ScriptValue::NullValue,
+        }
+    }
+}
+
+/// Where a function of `text_functions.rs` prints and warns: what it prints
+/// goes out at once, or after the messages that wait.
+struct InterpreterOutlet<'run, 'target> {
+    message_items: &'run mut Vec<(i64, String)>,
+    notice_list: &'run NoticeList,
+    output_target: &'run mut OutputTarget<'target>,
+    waiting_output: &'run mut Vec<u8>,
+    /// Why the output could not be written.
+    output_failure: Option<RunStop>,
+}
+
+impl CallOutlet for InterpreterOutlet<'_, '_> {
+    fn give_notices(&mut self, notice_list: &NoticeList) {
+        for value_notice in notice_list.take_notices() {
+            let mut error_message = String::new();
+            let _ = value_notice.write_message(&mut error_message);
+            self.message_items
+                .push((value_notice.find_level(), error_message));
+        }
+    }
+
+    fn print_bytes(&mut self, printed_bytes: &[u8]) {
+        if !self.message_items.is_empty() || self.notice_list.has_notices() {
+            self.waiting_output.extend_from_slice(printed_bytes);
+        } else if self.output_failure.is_none() {
+            self.output_failure = self.output_target.write_output(printed_bytes).err();
+        }
+    }
+}
+
+/// [`give_text_value`], in the piece for `eval` of a compiled program, where
+/// that is late code (`runtime/late_code.rs`).
+#[cfg(nphp_runtime)]
+#[inline(never)]
+#[unsafe(link_section = ".gate_text")]
+fn give_late_value<'value>(
+    text_call: OwnCall,
+    read_argument: &dyn Fn(u32) -> ValueView<'value>,
+    interpreter_outlet: &mut InterpreterOutlet<'_, '_>,
+) -> Result<ScriptValue, InstructionFailure> {
+    if !crate::late_code::open_late_code() {
+        return Err(create_text_failure());
+    }
+    give_text_value(text_call, read_argument, interpreter_outlet)
+}
+
+#[cfg(not(nphp_runtime))]
+use give_text_value as give_late_value;
+
+/// What a function that prints or formats gives, whose values are looked at
+/// where they are.
+#[inline(never)]
+fn give_text_value<'value>(
+    text_call: OwnCall,
+    read_argument: &dyn Fn(u32) -> ValueView<'value>,
+    interpreter_outlet: &mut InterpreterOutlet<'_, '_>,
+) -> Result<ScriptValue, InstructionFailure> {
+    let given_result = call_text_function(text_call, read_argument, interpreter_outlet);
+    if let Some(run_stop) = interpreter_outlet.output_failure.take() {
+        return Err(InstructionFailure::RunStopped(run_stop));
+    }
+    match given_result {
+        Ok(given_item) => take_item(given_item).ok_or_else(|| {
+            InstructionFailure::OperationFailed(crate::script_memory::find_text_failure())
+        }),
+        Err(function_failure) if is_unshown_call(text_call.function_number) => {
+            Err(describe_function_failure(function_failure))
+        }
+        Err(function_failure) => {
+            let shown_values: Vec<ScriptValue> = (0..count_shown_values(text_call, read_argument))
+                .map(|argument_index| {
+                    let value_view = read_shown_value(text_call, argument_index, read_argument);
+                    let mut value_buffer = ValueBuffer::default();
+                    let shown_view = convert_shown_text(
+                        text_call.function_number,
+                        &function_failure,
+                        argument_index,
+                        (value_view, &mut value_buffer),
+                    );
+                    match shown_view.unwrap_or(value_view) {
+                        // No more than tells that it is cut: there may be no
+                        // memory for another copy.
+                        ValueView::TextBytes(text_bytes) => {
+                            create_view_value(ValueView::TextBytes(
+                                &text_bytes[..text_bytes.len().min(TRACE_TEXT_LENGTH + 1)],
+                            ))
+                        }
+                        shown_view => create_view_value(shown_view),
+                    }
+                })
+                .collect();
+            Err(fail_function_call(
+                function_failure,
+                find_own_name(text_call.function_number).unwrap_or("?"),
+                &shown_values,
+            ))
         }
     }
 }

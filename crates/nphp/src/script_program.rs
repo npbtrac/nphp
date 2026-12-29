@@ -810,15 +810,6 @@ impl FunctionBody {
                 .any(|function_parameter| function_parameter.is_reference)
     }
 
-    /// Whether it says the type of a parameter, or of what it returns.
-    pub fn has_types(&self) -> bool {
-        self.returned_type.is_some()
-            || self
-                .parameter_items
-                .iter()
-                .any(|function_parameter| function_parameter.declared_type.is_some())
-    }
-
     /// Whether a call can leave out a parameter before its last value whose
     /// default value PHP works out before it checks the type of a parameter
     /// before that one.
@@ -2074,6 +2065,7 @@ impl ScriptExpression {
             | ScriptExpression::IncludePath { .. }
             | ScriptExpression::EvalCode { .. } => true,
             ScriptExpression::PipeValue { piped_call, .. } => piped_call.is_call_result(),
+            ScriptExpression::CastValue { cast_kind, .. } => cast_kind.is_call(),
             ScriptExpression::CallByName {
                 name_value,
                 argument_items,
@@ -2084,7 +2076,7 @@ impl ScriptExpression {
             {
                 !matches!(
                     (name_bytes.as_slice(), argument_items.as_slice()),
-                    (b"count" | b"sizeof" | b"dechex", [_])
+                    (b"count" | b"sizeof" | b"dechex" | b"gettype", [_])
                         | (b"min" | b"max", [_, _])
                         | (b"defined", [ScriptExpression::ConstantValue(_)])
                 )

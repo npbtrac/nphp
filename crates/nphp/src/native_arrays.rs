@@ -643,6 +643,38 @@ impl NativeCompiler<'_> {
         Some((general_label, given_label))
     }
 
+    /// `strlen` of a string in a slot; the labels as
+    /// [`Self::emit_end_look`]'s.
+    pub(super) fn emit_length_look(
+        &mut self,
+        function_number: i64,
+        argument_items: &[PartOperand],
+    ) -> Option<(CodeLabel, CodeLabel)> {
+        let [text_operand] = argument_items else {
+            return None;
+        };
+        let Some(ValueOperand::SlotValue(text_slot)) = text_operand.find_operand() else {
+            return None;
+        };
+        if find_part_number(function_number) != TEXT_LENGTH_FUNCTION {
+            return None;
+        }
+        let assembler = &mut self.code_assembler;
+        let general_label = assembler.create_label();
+        let given_label = assembler.create_label();
+        assembler.emit_compare_byte(find_tag_field(self.slot_base, text_slot), TEXT_TAG);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+        assembler.emit_load_memory(RAX_REGISTER, find_cell_field(self.slot_base, text_slot));
+        assembler.emit_base_operation(
+            LOAD_HALF,
+            RAX_REGISTER,
+            RAX_REGISTER,
+            TEXT_LENGTH_OFFSET as u8,
+        );
+        assembler.emit_load_constant(RDX_REGISTER, i64::from(INTEGER_TAG));
+        Some((general_label, given_label))
+    }
+
     /// `array_key_first`, `array_key_last`, `array_first`, `array_last` and
     /// `array_is_list` of an array in a variable, read from its block with
     /// no call. The general way has the rest: an array with no element or
@@ -790,8 +822,19 @@ impl NativeCompiler<'_> {
         key_operands: &[Option<ValueOperand>],
         read_kind: OffsetReadKind,
     ) -> Option<CodeLabel> {
-        let ValueOperand::SlotValue(container_slot) = container_operand else {
-            return None;
+        // An array written in the script, whose place is known.
+        let written_cell = match container_operand {
+            ValueOperand::SlotValue(_) => None,
+            ValueOperand::ConstantItem(constant_index) => match bytecode_program
+                .constant_items
+                .get(constant_index as usize)?
+            {
+                array_constant @ ScriptConstant::ArrayItems(_) => {
+                    Some(self.find_constant_cell(array_constant))
+                }
+                _ => return None,
+            },
+            ValueOperand::ConstantValue(_) => return None,
         };
         let item_keys = self.find_item_keys(bytecode_program, key_operands)?;
         let general_label = self.code_assembler.create_label();
@@ -800,7 +843,17 @@ impl NativeCompiler<'_> {
         } else {
             general_label
         };
-        self.emit_array_load(container_slot, general_label);
+        match (container_operand, written_cell) {
+            (ValueOperand::SlotValue(container_slot), _) => {
+                self.emit_array_load(container_slot, general_label);
+            }
+            (_, Some(cell_offset)) => {
+                let assembler = &mut self.code_assembler;
+                assembler.emit_load_address(RAX_REGISTER, cell_offset);
+                assembler.emit_base_operation(LOAD_WORD, RAX_REGISTER, RAX_REGISTER, 0);
+            }
+            _ => return None,
+        }
         for (key_index, &item_key) in item_keys.iter().enumerate() {
             if key_index > 0 {
                 let assembler = &mut self.code_assembler;
