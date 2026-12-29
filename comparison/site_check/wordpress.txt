@@ -1,4 +1,4 @@
-Missing in nphp: 431 functions, 53 classes, 179 constants, 2 settings
+Missing in nphp: 424 functions, 53 classes, 179 constants, 2 settings
 Core:
   function class_alias: 36 files, first wp-includes/Requests/src/Autoload.php:181
   function class_exists: 173 files, first wp-admin/includes/ajax-actions.php:1611
@@ -185,7 +185,6 @@ standard:
   function move_uploaded_file: 2 files, first wp-admin/includes/file.php:1021
   function natcasesort: 1 file, first wp-admin/includes/template.php:737
   function natsort: 1 file, first wp-admin/includes/class-wp-site-icon.php:161
-  function number_format: 11 files, first wp-admin/includes/dashboard.php:1677
   function ob_clean: 2 files, first wp-admin/includes/plugin.php:2537
   function ob_end_clean: 14 files, first wp-admin/includes/ajax-actions.php:2471
   function ob_end_flush: 1 file, first wp-includes/functions.php:5581
@@ -208,8 +207,6 @@ standard:
   function php_uname: 2 files, first wp-includes/PHPMailer/PHPMailer.php:4518
   function phpversion: 3 files, first wp-admin/includes/class-wp-debug-data.php:659
   function popen: 1 file, first wp-includes/PHPMailer/PHPMailer.php:1941
-  function print_r: 1 file, first wp-includes/PHPMailer/POP3.php:440
-  function printf: 246 files, first wp-activate.php:149
   function quoted_printable_decode: 1 file, first wp-mail.php:204
   function quoted_printable_encode: 1 file, first wp-includes/PHPMailer/PHPMailer.php:3930
   function rawurldecode: 3 files, first wp-includes/PHPMailer/PHPMailer.php:4743
@@ -235,8 +232,6 @@ standard:
   function socket_set_blocking: 1 file, first wp-includes/class-pop3.php:108
   function socket_set_timeout: 1 file, first wp-includes/class-snoopy.php:847
   function sort: 18 files, first wp-admin/includes/class-wp-privacy-policy-content.php:103
-  function sprintf: 577 files, first wp-activate.php:163
-  function sscanf: 2 files, first wp-admin/includes/class-ftp.php:211
   function stat: 4 files, first wp-admin/includes/file.php:1048
   function str_ireplace: 3 files, first wp-admin/includes/file.php:112
   function str_pad: 24 files, first wp-admin/includes/class-wp-filesystem-base.php:456
@@ -294,9 +289,7 @@ standard:
   function urlencode: 48 files, first wp-admin/admin.php:56
   function usleep: 1 file, first wp-admin/includes/file.php:2135
   function usort: 13 files, first wp-admin/includes/menu.php:343
-  function var_export: 6 files, first wp-admin/includes/class-wp-automatic-updater.php:453
   function version_compare: 36 files, first wp-admin/includes/class-core-upgrader.php:113
-  function vsprintf: 10 files, first wp-admin/includes/class-automatic-upgrader-skin.php:89
   function wordwrap: 1 file, first wp-includes/pomo/po.php:206
   constant ARRAY_FILTER_USE_BOTH: 1 file, first wp-includes/script-loader.php:2550
   constant CASE_LOWER: 1 file, first wp-includes/rss.php:114

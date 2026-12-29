@@ -1,4 +1,4 @@
-Missing in nphp: 575 functions, 173 classes, 547 constants, 11 settings
+Missing in nphp: 567 functions, 173 classes, 547 constants, 11 settings
 Core:
   function class_alias: 23 files, first vendor/laravel/framework/src/Illuminate/Foundation/AliasLoader.php:74
   function class_exists: 230 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:249
@@ -261,7 +261,6 @@ standard:
   function move_uploaded_file: 2 files, first vendor/guzzlehttp/psr7/src/UploadedFile.php:149
   function natcasesort: 4 files, first vendor/psy/psysh/src/Command/ListCommand/ClassEnumerator.php:113
   function nl2br: 1 file, first vendor/symfony/error-handler/Resources/views/exception.html.php:35
-  function number_format: 14 files, first vendor/guzzlehttp/guzzle/src/Client.php:1695
   function ob_end_clean: 9 files, first vendor/laravel/framework/src/Illuminate/Console/View/Components/Component.php:62
   function ob_end_flush: 4 files, first vendor/psy/psysh/src/ExecutionClosure.php:55
   function ob_flush: 2 files, first vendor/laravel/framework/src/Illuminate/Routing/ResponseFactory.php:163
@@ -286,8 +285,6 @@ standard:
   function pathinfo: 19 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3075
   function pfsockopen: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/SocketHandler.php:245
   function phpversion: 6 files, first vendor/laravel/framework/src/Illuminate/Cache/RedisStore.php:501
-  function print_r: 5 files, first vendor/laravel/framework/src/Illuminate/Foundation/Console/ConfigShowCommand.php:126
-  function printf: 1 file, first vendor/psy/psysh/src/Shell.php:2416
   function proc_close: 10 files, first vendor/laravel/prompts/src/Terminal.php:133
   function proc_get_status: 4 files, first vendor/nette/utils/src/Utils/Process.php:193
   function proc_open: 10 files, first vendor/laravel/prompts/src/Terminal.php:122
@@ -321,8 +318,6 @@ standard:
   function similar_text: 1 file, first vendor/laravel/framework/src/Illuminate/Foundation/Console/DocsCommand.php:261
   function sleep: 7 files, first vendor/laravel/framework/src/Illuminate/Queue/Listener.php:87
   function sort: 37 files, first vendor/dragonmantank/cron-expression/src/Cron/AbstractField.php:227
-  function sprintf: 755 files, first vendor/brick/math/src/Exception/IntegerOverflowException.php:39
-  function sscanf: 5 files, first vendor/laravel/framework/src/Illuminate/Support/Stringable.php:856
   function stat: 2 files, first vendor/laravel/serializable-closure/src/Support/ClosureStream.php:105
   function str_contains: 229 files, first vendor/brick/math/src/BigNumber.php:717
   function str_ends_with: 87 files, first vendor/guzzlehttp/guzzle/src/Handler/HostValidator.php:81
@@ -407,10 +402,7 @@ standard:
   function urlencode: 3 files, first vendor/guzzlehttp/psr7/src/Query.php:98
   function usleep: 23 files, first vendor/guzzlehttp/guzzle/src/Handler/Clock.php:28
   function usort: 22 files, first vendor/dragonmantank/cron-expression/src/Cron/CronExpression.php:520
-  function var_dump: 1 file, first vendor/nikic/php-parser/bin/php-parse:88
-  function var_export: 42 files, first vendor/guzzlehttp/psr7/src/Stream.php:195
   function version_compare: 29 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:1471
-  function vsprintf: 8 files, first vendor/laravel/framework/src/Illuminate/Database/Query/Grammars/PostgresGrammar.php:348
   function wordwrap: 6 files, first vendor/laravel/framework/src/Illuminate/Support/Str.php:2073
   class RoundingMode: 3 files, first vendor/brick/math/src/RoundingMode.php:134
   class __PHP_Incomplete_Class: 8 files, first vendor/laravel/framework/src/Illuminate/Cache/Repository.php:948

@@ -12,7 +12,7 @@
 use crate::array_blocks::RUN_STEP;
 use crate::array_blocks::{ArrayKey, ArrayValue, ArrayView, ListFiller};
 use crate::array_items::{ItemValue, create_text_key};
-use crate::own_arguments::{ArgumentReader, OwnFunction};
+use crate::own_arguments::{ArgumentReader, OwnCall, OwnFunction};
 use crate::php_messages::{ArrayNotice, NoticeList, ValueNotice};
 use crate::random_source::RandomSource;
 use crate::seeded_source::{is_seeded, pick_within, use_seeded};
@@ -49,13 +49,7 @@ const ARRAY_FUNCTION_ITEMS: [OwnFunction; 17] = [
 ];
 
 /// A call of an array function.
-#[derive(Clone, Copy)]
-pub struct ArrayCall {
-    pub function_number: i64,
-    pub argument_count: u32,
-    /// Whether the call is in code with `declare(strict_types=1)`.
-    pub is_strict: bool,
-}
+pub type ArrayCall = OwnCall;
 
 type GivenItem = Result<ItemValue, FunctionFailure<'static>>;
 

@@ -47,6 +47,8 @@ use crate::native_layout::{
 };
 use crate::number_cells::{NumberPair, call_number};
 use crate::array_cells::call_with_cells;
+use crate::own_arguments::OwnCall;
+use crate::text_cells::call_text_cells;
 use crate::array_functions::ArrayCall;
 use crate::number_functions::NumberCall;
 use crate::php_messages::{ReportHead, ThrownClass, shorten_first_frame, write_fatal_report, write_lossy_path};
@@ -1181,6 +1183,29 @@ pub unsafe extern "C" fn nphp_call_eval_array(
             view_cell(argument_cells.add(argument_index as usize))
         })
     }
+}
+
+/// As `nphp_call_text_list` for the functions that print or format, in such
+/// a program.
+///
+/// # Safety
+/// `argument_count` cells with values, of the program's memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_call_eval_text(
+    argument_cells: *const ValueCell,
+    argument_count: u64,
+    function_number: i64,
+) -> NumberPair {
+    let text_call = OwnCall {
+        function_number,
+        argument_count: argument_count as u32,
+        // Safety: the field is in the program's memory.
+        is_strict: unsafe { *(CALL_RULE_ADDRESS as *const u64) } == CallRule::StrictCode as u64,
+    };
+    // Safety: a function reads only the values it got.
+    call_text_cells(text_call, &|argument_index| unsafe {
+        view_cell(argument_cells.add(argument_index as usize))
+    })
 }
 
 /// As `nphp_pick_seeded`, in such a program: `rand(first_number,

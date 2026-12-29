@@ -1157,31 +1157,11 @@ pub fn round_float(float_value: f64, place_count: i32, round_mode: i64) -> f64 {
     let place_count = place_count.max(i32::MIN + 1);
     let ten_power = find_ten_power(place_count.unsigned_abs());
     let has_places = place_count > 0;
-    let shift_down = |shifted_value: f64| {
-        if has_places {
-            shifted_value / ten_power
-        } else {
-            shifted_value * ten_power
-        }
-    };
-    let shifted_value = if has_places {
-        float_value * ten_power
-    } else {
-        float_value / ten_power
-    };
-    let mut rounded_value = cut_fraction(shifted_value);
-    let sign_step = 1.0_f64.copysign(float_value);
-    // `0.285 * 10 ** 10` is a little below 2850000000: the next whole
-    // number is the right one when it gives the value back.
-    let next_value = rounded_value + sign_step;
-    if shift_down(next_value) == float_value {
-        rounded_value = next_value;
-    }
-    // Past a float's digits: there is nothing to round.
-    if rounded_value.abs() >= 1e16 {
+    let shift_down = |shifted_value: f64| shift_places(shifted_value, ten_power, has_places);
+    let Some(rounded_value) = round_shifted(float_value, (ten_power, has_places), round_mode)
+    else {
         return float_value;
-    }
-    rounded_value = round_to_mode(rounded_value, float_value, shift_down, round_mode);
+    };
     if place_count.unsigned_abs() < 23 {
         return shift_down(rounded_value);
     }
@@ -1205,6 +1185,58 @@ pub fn round_float(float_value: f64, place_count: i32, round_mode: i64) -> f64 {
         }
         _ => float_value,
     }
+}
+
+/// Takes a value that was shifted by `ten_power` back.
+#[inline(always)]
+fn shift_places(shifted_value: f64, ten_power: f64, has_places: bool) -> f64 {
+    if has_places {
+        shifted_value / ten_power
+    } else {
+        shifted_value * ten_power
+    }
+}
+
+/// A float shifted by `ten_power`, to the left when it `has_places`, and
+/// made a whole number; `None` past a float's digits, where there is nothing
+/// to round.
+#[inline(always)]
+fn round_shifted(
+    float_value: f64,
+    (ten_power, has_places): (f64, bool),
+    round_mode: i64,
+) -> Option<f64> {
+    let shift_down = |shifted_value: f64| shift_places(shifted_value, ten_power, has_places);
+    let mut rounded_value = cut_fraction(shift_places(float_value, ten_power, !has_places));
+    // `0.285 * 10 ** 10` is a little below 2850000000: the next whole
+    // number is the right one when it gives the value back.
+    let next_value = rounded_value + 1.0_f64.copysign(float_value);
+    if shift_down(next_value) == float_value {
+        rounded_value = next_value;
+    }
+    if rounded_value.abs() >= 1e16 {
+        return None;
+    }
+    Some(round_to_mode(
+        rounded_value,
+        float_value,
+        shift_down,
+        round_mode,
+    ))
+}
+
+/// A float from 0 on, rounded as `round` does to `place_count` digits after
+/// the point, 22 at most, and times as many powers of ten: a whole number.
+#[inline(always)]
+pub fn round_places(size_value: f64, place_count: u32) -> Option<f64> {
+    if size_value == 0.0 {
+        return Some(0.0);
+    }
+    round_shifted(
+        size_value,
+        (find_ten_power(place_count), true),
+        HALF_UP_MODE,
+    )
 }
 
 /// A shifted value's whole part, or the next one from 0 on

@@ -50,8 +50,9 @@ use crate::native_layout::{
     REACHES_GLOBALS_USE, RETURN_CELL_FIELD, ROOT_BUFFER_SIZE, RUNTIME_ADDRESS, SEEDED_STATE_FIELD,
     SETTINGS_BLOCK_FIELD, SHARED_PARAMETER_FLAG, SHARED_REST_FLAG, SHARED_RESULT_FLAG,
     SHOW_RULE_FIELD, SPARE_CELL_FIELD, STACK_MARGIN_SIZE, STATIC_COUNT, STORE_TAG,
-    STRICT_CALL_FACT, STRICT_PLACE_FLAG, STRICT_SCOPE_USE, TEXT_HEADER_SIZE, TEXT_LENGTH_OFFSET,
-    TEXT_TAG, TIME_PENDING_FIELD, TRACE_TABLE_FIELD, TRUE_TAG, TYPES_RUNTIME_ADDRESS, UNSET_TAG,
+    STRICT_CALL_FACT, STRICT_PLACE_FLAG, STRICT_SCOPE_USE, TEXT_CALL_FIELD, TEXT_HEADER_SIZE,
+    TEXT_LENGTH_OFFSET, TEXT_TAG, TEXTS_RUNTIME_ADDRESS, TIME_PENDING_FIELD, TRACE_TABLE_FIELD,
+    TRUE_TAG, TYPES_RUNTIME_ADDRESS, UNSET_TAG,
 };
 use crate::number_functions::BELOW_HALF_BITS;
 use crate::php_messages::{E_ALL, E_WARNING, SILENCE_MASK, ThrownClass};
@@ -101,7 +102,8 @@ use crate::value_rules::{
     TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION,
     ValueBuffer, ValueView, WRITE_BINARY_FUNCTION, WRITE_HEX_FUNCTION, WRITE_OCTAL_FUNCTION,
     find_own_name, format_value, gives_new_array, is_array_function, is_number_function,
-    is_text_operation, is_unshown_call, read_plain_number, write_missing_argument,
+    is_text_function, is_text_operation, is_unshown_call, read_plain_number,
+    write_missing_argument,
 };
 use crate::value_types::{CallRule, RefusedValue, StrictRule, TypeSet, write_type_refusal};
 use crate::whole_loops::{
@@ -129,7 +131,7 @@ const _: () = assert!(TYPES_RUNTIME_BYTES.len() as u64 <= DATA_ADDRESS - TYPES_R
 /// only a program that uses `eval` carries, at [`EVAL_RUNTIME_ADDRESS`].
 const EVAL_RUNTIME_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/eval_runtime.bin"));
 const _: () =
-    assert!(EVAL_RUNTIME_BYTES.len() as u64 <= ARRAYS_RUNTIME_ADDRESS - EVAL_RUNTIME_ADDRESS);
+    assert!(EVAL_RUNTIME_BYTES.len() as u64 <= TEXTS_RUNTIME_ADDRESS - EVAL_RUNTIME_ADDRESS);
 /// The runtime's piece for PHP's functions on numbers, which only a
 /// program that can call one carries, at [`NUMBERS_RUNTIME_ADDRESS`].
 const NUMBERS_RUNTIME_BYTES: &[u8] =
@@ -141,6 +143,11 @@ const _: () =
 const ARRAYS_RUNTIME_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/arrays_runtime.bin"));
 const _: () =
     assert!(ARRAYS_RUNTIME_BYTES.len() as u64 <= NUMBERS_RUNTIME_ADDRESS - ARRAYS_RUNTIME_ADDRESS);
+/// The runtime's piece for PHP's functions that print or format, which only
+/// a program that can call one carries, at [`TEXTS_RUNTIME_ADDRESS`].
+const TEXTS_RUNTIME_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/texts_runtime.bin"));
+const _: () =
+    assert!(TEXTS_RUNTIME_BYTES.len() as u64 <= ARRAYS_RUNTIME_ADDRESS - TEXTS_RUNTIME_ADDRESS);
 mod native_runtime_symbols {
     #![allow(dead_code)]
     include!(concat!(env!("OUT_DIR"), "/native_runtime_symbols.rs"));
@@ -151,19 +158,20 @@ use native_runtime_symbols::{
     NPHP_ASK_PARAMETER_ADDRESS, NPHP_BIND_RESULT_ADDRESS, NPHP_CALL_ARRAY_ADDRESS,
     NPHP_CALL_ARRAY_LIST_ADDRESS, NPHP_CALL_CONVERT_BASE_ADDRESS,
     NPHP_CALL_ERROR_REPORTING_ADDRESS, NPHP_CALL_EVAL_ARRAY_ADDRESS, NPHP_CALL_EVAL_NUMBER_ADDRESS,
-    NPHP_CALL_GET_HANDLER_ADDRESS, NPHP_CALL_GET_SETTING_ADDRESS, NPHP_CALL_GREATEST_ADDRESS,
-    NPHP_CALL_GREATEST_LIST_ADDRESS, NPHP_CALL_KNOWN_ADDRESS, NPHP_CALL_LEAST_ADDRESS,
-    NPHP_CALL_LEAST_LIST_ADDRESS, NPHP_CALL_LIMIT_TIME_ADDRESS, NPHP_CALL_LIST_FILES_ADDRESS,
-    NPHP_CALL_NUMBER_ADDRESS, NPHP_CALL_PARSE_QUANTITY_ADDRESS, NPHP_CALL_RAISE_ADDRESS,
-    NPHP_CALL_READ_BINARY_ADDRESS, NPHP_CALL_READ_HEX_ADDRESS, NPHP_CALL_READ_OCTAL_ADDRESS,
-    NPHP_CALL_READ_WHOLE_ADDRESS, NPHP_CALL_RESTORE_HANDLER_ADDRESS,
+    NPHP_CALL_EVAL_TEXT_ADDRESS, NPHP_CALL_GET_HANDLER_ADDRESS, NPHP_CALL_GET_SETTING_ADDRESS,
+    NPHP_CALL_GREATEST_ADDRESS, NPHP_CALL_GREATEST_LIST_ADDRESS, NPHP_CALL_KNOWN_ADDRESS,
+    NPHP_CALL_LEAST_ADDRESS, NPHP_CALL_LEAST_LIST_ADDRESS, NPHP_CALL_LIMIT_TIME_ADDRESS,
+    NPHP_CALL_LIST_FILES_ADDRESS, NPHP_CALL_NUMBER_ADDRESS, NPHP_CALL_PARSE_QUANTITY_ADDRESS,
+    NPHP_CALL_RAISE_ADDRESS, NPHP_CALL_READ_BINARY_ADDRESS, NPHP_CALL_READ_HEX_ADDRESS,
+    NPHP_CALL_READ_OCTAL_ADDRESS, NPHP_CALL_READ_WHOLE_ADDRESS, NPHP_CALL_RESTORE_HANDLER_ADDRESS,
     NPHP_CALL_RESTORE_SETTING_ADDRESS, NPHP_CALL_ROUND_ADDRESS, NPHP_CALL_SET_HANDLER_ADDRESS,
-    NPHP_CALL_SET_SETTING_ADDRESS, NPHP_CALL_TRIGGER_ERROR_ADDRESS, NPHP_CALL_WRITE_BINARY_ADDRESS,
-    NPHP_CALL_WRITE_HEX_ADDRESS, NPHP_CALL_WRITE_OCTAL_ADDRESS, NPHP_CAST_VALUE_ADDRESS,
-    NPHP_CHANGE_PATH_ADDRESS, NPHP_CHECK_ARRAY_LIST_ADDRESS, NPHP_CHECK_JOINED_NAME_ADDRESS,
-    NPHP_CHECK_NAME_ADDRESS, NPHP_CHECK_OFFSET_ADDRESS, NPHP_CHECK_TYPE_ADDRESS,
-    NPHP_CODE_START_ARRAYS_RUNTIME, NPHP_CODE_START_EVAL_RUNTIME, NPHP_CODE_START_NAMES_RUNTIME,
-    NPHP_CODE_START_NATIVE_RUNTIME, NPHP_CODE_START_NUMBERS_RUNTIME, NPHP_CODE_START_TYPES_RUNTIME,
+    NPHP_CALL_SET_SETTING_ADDRESS, NPHP_CALL_TEXT_ADDRESS, NPHP_CALL_TEXT_LIST_ADDRESS,
+    NPHP_CALL_TRIGGER_ERROR_ADDRESS, NPHP_CALL_WRITE_BINARY_ADDRESS, NPHP_CALL_WRITE_HEX_ADDRESS,
+    NPHP_CALL_WRITE_OCTAL_ADDRESS, NPHP_CAST_VALUE_ADDRESS, NPHP_CHANGE_PATH_ADDRESS,
+    NPHP_CHECK_ARRAY_LIST_ADDRESS, NPHP_CHECK_JOINED_NAME_ADDRESS, NPHP_CHECK_NAME_ADDRESS,
+    NPHP_CHECK_OFFSET_ADDRESS, NPHP_CHECK_TYPE_ADDRESS, NPHP_CODE_START_ARRAYS_RUNTIME,
+    NPHP_CODE_START_EVAL_RUNTIME, NPHP_CODE_START_NAMES_RUNTIME, NPHP_CODE_START_NATIVE_RUNTIME,
+    NPHP_CODE_START_NUMBERS_RUNTIME, NPHP_CODE_START_TEXTS_RUNTIME, NPHP_CODE_START_TYPES_RUNTIME,
     NPHP_COLLECT_ARRAY_COLUMN_ADDRESS, NPHP_COMPACT_SLOT_ADDRESS, NPHP_COMPARE_NUMBER_JOIN_ADDRESS,
     NPHP_COMPARE_PARTS_ADDRESS, NPHP_COMPARE_VALUES_ADDRESS, NPHP_COMPARE_WITH_ADDRESS,
     NPHP_COMPUTE_ARITHMETIC_ADDRESS, NPHP_COPY_IF_SET_ADDRESS, NPHP_COPY_VALUE_ADDRESS,
@@ -209,13 +217,13 @@ use native_runtime_symbols::{
     NPHP_TAKE_CAPTURED_ADDRESS, NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS,
     NPHP_USE_POINTER_ADDRESS, NPHP_USE_SCOPE_ADDRESS, NPHP_VALUES_END_ARRAYS_RUNTIME,
     NPHP_VALUES_END_EVAL_RUNTIME, NPHP_VALUES_END_NAMES_RUNTIME, NPHP_VALUES_END_NATIVE_RUNTIME,
-    NPHP_VALUES_END_NUMBERS_RUNTIME, NPHP_VALUES_END_TYPES_RUNTIME, NPHP_VIEW_TEXT_ADDRESS,
-    NPHP_WALK_SHARED_ADDRESS, NPHP_WALK_TURNS_ADDRESS, NPHP_WRAP_VALUE_ADDRESS,
-    NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_CHANGED_COPY_ADDRESS,
-    NPHP_WRITE_CHANGED_NUMBER_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
-    NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_KEY_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS,
-    NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_SHARED_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS,
-    NPHP_WRITE_UNMATCHED_ADDRESS,
+    NPHP_VALUES_END_NUMBERS_RUNTIME, NPHP_VALUES_END_TEXTS_RUNTIME, NPHP_VALUES_END_TYPES_RUNTIME,
+    NPHP_VIEW_TEXT_ADDRESS, NPHP_WALK_SHARED_ADDRESS, NPHP_WALK_TURNS_ADDRESS,
+    NPHP_WRAP_VALUE_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS,
+    NPHP_WRITE_CHANGED_COPY_ADDRESS, NPHP_WRITE_CHANGED_NUMBER_ADDRESS,
+    NPHP_WRITE_FEW_ARGUMENTS_ADDRESS, NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_KEY_ADDRESS,
+    NPHP_WRITE_OFFSET_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_SHARED_ADDRESS,
+    NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
 };
 
 /// The bits of an infinite float shifted left by one, which loses its
@@ -701,6 +709,8 @@ struct NumberUse {
     calls_functions: bool,
     /// It calls one on arrays: the program carries the piece for those.
     calls_array_functions: bool,
+    /// The same for one that prints or formats.
+    calls_text_functions: bool,
     /// One is called by its number, which the piece for names has: it asks
     /// [`NUMBER_CALL_FIELD`] and [`ARRAY_CALL_FIELD`] where they are.
     calls_by_number: bool,
@@ -723,6 +733,11 @@ impl NumberUse {
     /// The same for the piece for arrays.
     fn needs_array_piece(&self) -> bool {
         self.calls_array_functions || (self.calls_by_number && !self.runs_code)
+    }
+
+    /// The same for the piece for those that print or format.
+    fn needs_text_piece(&self) -> bool {
+        self.calls_text_functions || (self.calls_by_number && !self.runs_code)
     }
 
     /// The routine that gives the next number of a seed.
@@ -748,8 +763,12 @@ fn find_number_use(bytecode_program: &BytecodeProgram) -> NumberUse {
                     number_use.runs_code = true;
                     true
                 }
-                CodeInstruction::CallArray { .. } => {
-                    number_use.calls_array_functions = true;
+                CodeInstruction::CallArray { function_place, .. } => {
+                    if is_text_function(FIRST_ARRAY_FUNCTION - i64::from(function_place)) {
+                        number_use.calls_text_functions = true;
+                    } else {
+                        number_use.calls_array_functions = true;
+                    }
                     false
                 }
                 CodeInstruction::CallFound { .. } | CodeInstruction::CallNamed { .. } => {
@@ -792,7 +811,10 @@ fn find_number_use(bytecode_program: &BytecodeProgram) -> NumberUse {
                             let is_array = is_array_function(function_number);
                             number_use.calls_functions |= is_number;
                             number_use.calls_array_functions |= is_array;
-                            number_use.calls_by_number |= (is_number || is_array) && is_by_number;
+                            let is_text = is_text_function(function_number);
+                            number_use.calls_text_functions |= is_text;
+                            number_use.calls_by_number |=
+                                (is_number || is_array || is_text) && is_by_number;
                             number_use.may_give_seed |=
                                 matches!(function_number, SEED_FUNCTION | MERSENNE_SEED_FUNCTION);
                             false
@@ -1235,7 +1257,7 @@ const _: () = assert!(
 const PAGE_SIZE: u64 = 0x1000;
 /// The pieces of the runtime that only some programs carry: for names,
 /// for types, for functions on numbers, for those on arrays and for `eval`.
-const RUNTIME_PIECE_COUNT: usize = 5;
+const RUNTIME_PIECE_COUNT: usize = 6;
 /// Where the runtime starts in the file; the code follows it, from
 /// [`find_code_file_offset`].
 const RUNTIME_FILE_OFFSET: u64 = RUNTIME_ADDRESS - CODE_ADDRESS;
@@ -1679,6 +1701,7 @@ pub fn compile_native_program(
             uses_types_runtime,
             number_use.needs_piece(),
             number_use.needs_array_piece(),
+            number_use.needs_text_piece(),
             eval_labels.is_some() || number_use.runs_code,
         ],
         &carried_extensions,
@@ -2297,6 +2320,13 @@ impl NativeCompiler<'_> {
             };
             assembler.emit_load_constant(RAX_REGISTER, call_routine as i64);
             assembler.emit_store_memory(ARRAY_CALL_FIELD, RAX_REGISTER);
+            let call_routine = if self.number_use.needs_text_piece() {
+                NPHP_CALL_TEXT_LIST_ADDRESS
+            } else {
+                NPHP_CALL_EVAL_TEXT_ADDRESS
+            };
+            assembler.emit_load_constant(RAX_REGISTER, call_routine as i64);
+            assembler.emit_store_memory(TEXT_CALL_FIELD, RAX_REGISTER);
         }
         self.emit_scope_links(bytecode_program);
         // The settings it was compiled with (epic 16, story 4), when they
@@ -7504,14 +7534,20 @@ impl NativeCompiler<'_> {
             self.code_assembler.end_cold_code();
             return;
         }
-        if is_array_function(own_number) {
-            // With too many values, or too few: the error.
+        let is_text = is_text_function(own_number);
+        if is_text || is_array_function(own_number) {
+            // With too many values for a call that gives where each is,
+            // or too few: the error.
             let assembler = &mut self.code_assembler;
             assembler
                 .emit_load_effective(RDI_REGISTER, find_cell_field(self.slot_base, argument_slot));
             assembler.emit_load_constant(RSI_REGISTER, i64::from(argument_count));
             assembler.emit_load_constant(RDX_REGISTER, own_number);
-            assembler.emit_call_address(NPHP_CALL_ARRAY_LIST_ADDRESS);
+            assembler.emit_call_address(if is_text {
+                NPHP_CALL_TEXT_LIST_ADDRESS
+            } else {
+                NPHP_CALL_ARRAY_LIST_ADDRESS
+            });
             return self.emit_own_result(block_index, line_number, target_slot);
         }
         // An error handler or a function for the end is called through
@@ -8920,6 +8956,14 @@ impl NativeCompiler<'_> {
         (function_number, target_slot): (i64, u32),
         (argument_items, call_bits): (&[PartOperand], u8),
     ) {
+        if is_text_function(function_number) {
+            return self.emit_text_call(
+                bytecode_program,
+                (block_index, line_number),
+                (function_number, target_slot),
+                (argument_items, call_bits),
+            );
+        }
         debug_assert!(self.number_use.calls_array_functions);
         let key_way = if self.writes_ordinary_form {
             None
@@ -8967,6 +9011,31 @@ impl NativeCompiler<'_> {
             self.code_assembler.end_cold_code();
             self.code_assembler.place_label(given_label);
         }
+        self.emit_given_value(bytecode_program, block_index, target_slot, &moved_slots);
+    }
+
+    /// A call of a function that prints or formats, in the piece of the
+    /// runtime for them, with the addresses of its values.
+    fn emit_text_call(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        (block_index, line_number): (usize, u32),
+        (function_number, target_slot): (i64, u32),
+        (argument_items, call_bits): (&[PartOperand], u8),
+    ) {
+        let moved_slots =
+            self.emit_call_operands(bytecode_program, block_index, (argument_items, call_bits));
+        let mut call_facts = argument_items.len() as i32;
+        if call_bits & STRICT_CALL_BIT != 0 {
+            call_facts |= STRICT_CALL_FACT as i32;
+        }
+        let assembler = &mut self.code_assembler;
+        assembler.emit_bytes(&[0x49, 0xC7, 0xC0]); // mov r8, imm32
+        assembler.emit_bytes(&(function_number as i32).to_le_bytes());
+        assembler.emit_bytes(&[0x49, 0xC7, 0xC1]); // mov r9, imm32
+        assembler.emit_bytes(&call_facts.to_le_bytes());
+        assembler.emit_call_address(NPHP_CALL_TEXT_ADDRESS);
+        self.emit_result_checks(block_index, line_number);
         self.emit_given_value(bytecode_program, block_index, target_slot, &moved_slots);
     }
 
@@ -16565,6 +16634,11 @@ fn write_elf_file(
             ],
         ),
         (
+            TEXTS_RUNTIME_BYTES,
+            TEXTS_RUNTIME_ADDRESS,
+            [NPHP_VALUES_END_TEXTS_RUNTIME, NPHP_CODE_START_TEXTS_RUNTIME],
+        ),
+        (
             EVAL_RUNTIME_BYTES,
             EVAL_RUNTIME_ADDRESS,
             [NPHP_VALUES_END_EVAL_RUNTIME, NPHP_CODE_START_EVAL_RUNTIME],
@@ -16883,6 +16957,7 @@ mod native_compiler_tests {
             "names_runtime.elf",
             "numbers_runtime.elf",
             "arrays_runtime.elf",
+            "texts_runtime.elf",
             "eval_runtime.elf",
         ];
         let extension_pieces = extension_pieces.iter().map(String::as_str);

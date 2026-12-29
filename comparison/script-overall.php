@@ -225,6 +225,9 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $typed_value = $math_part > 5 ? "$math_number" : $math_number;
     $math_total += (is_int($typed_value) ? 1 : 2) + intval($typed_value);
     $math_check += ($math_part > 5 ? 2 : 1) + $math_number;
+    // A string formatted, and its number read again (epic 20, story 2).
+    $math_total += intval(sprintf('%d of %s', $math_part, $typed_value));
+    $math_check += $math_part;
 
     // Epic 21: functions that look into an array: a value and a key that
     // are in it, its last key and value, and the sum of its values.

@@ -35,23 +35,27 @@ use crate::script_program::{
 use crate::shared_variables::{
     SharedScope, SharedSlotMap, list_given_slots, list_shared_variables, mark_shared_variables,
 };
+use crate::text_functions::takes_text_count;
 use crate::type_functions::find_type_names;
 use crate::value_rules::{
     ARRAY_CALL_FUNCTION, ArithmeticOperator, COUNT_ARGUMENTS_FUNCTION, COUNT_FUNCTION, CastKind,
-    ComparisonOperator, FIRST_ARRAY_FUNCTION, FIRST_KEY_FUNCTION, FIRST_VALUE_FUNCTION, FindKind,
-    HAS_KEY_FUNCTION, IN_ARRAY_FUNCTION, INI_ALTER_FUNCTION, INI_RESTORE_FUNCTION,
-    INI_SET_FUNCTION, IS_LIST_FUNCTION, KEY_EXISTS_FUNCTION, KeyUse, LAST_KEY_FUNCTION,
-    LAST_VALUE_FUNCTION, LIST_ARGUMENTS_FUNCTION, MERSENNE_RAND_FUNCTION, NAMED_KEY_FUNCTION,
-    NAMED_SEARCH_FUNCTION, NumberValue, OWN_FUNCTION_ITEMS, OffsetReadKind, PICK_KEYS_FUNCTION,
+    ComparisonOperator, DUMP_VALUE_FUNCTION, EXPORT_VALUE_FUNCTION, FIRST_ARRAY_FUNCTION,
+    FIRST_KEY_FUNCTION, FIRST_VALUE_FUNCTION, FORMAT_LIST_FUNCTION, FORMAT_NUMBER_FUNCTION,
+    FORMAT_TEXT_FUNCTION, FindKind, HAS_KEY_FUNCTION, IN_ARRAY_FUNCTION, INI_ALTER_FUNCTION,
+    INI_RESTORE_FUNCTION, INI_SET_FUNCTION, IS_LIST_FUNCTION, KEY_EXISTS_FUNCTION, KeyUse,
+    LAST_KEY_FUNCTION, LAST_VALUE_FUNCTION, LIST_ARGUMENTS_FUNCTION, MERSENNE_RAND_FUNCTION,
+    NAMED_KEY_FUNCTION, NAMED_SEARCH_FUNCTION, NumberValue, OWN_FUNCTION_ITEMS, OffsetReadKind,
+    PICK_KEYS_FUNCTION, PRINT_FORMAT_FUNCTION, PRINT_LIST_FUNCTION, PRINT_VALUE_FUNCTION,
     PRODUCT_FUNCTION, ParameterPlace, PointerUse, READ_ARGUMENT_FUNCTION,
-    REGISTER_SHUTDOWN_FUNCTION, SEARCH_FUNCTION, SET_HANDLER_FUNCTION, SET_TYPE_FUNCTION,
-    SIZE_FUNCTION, SPREAD_ARRAY_CALL, SPREAD_CALL, SUM_FUNCTION, ScopeUse, StepDirection,
-    TIME_LIMIT_FUNCTION, TextNumber, UNSET_KEY_FUNCTION, UNSET_SEARCH_FUNCTION, USER_CALL_FUNCTION,
-    ValueBuffer, ValueView, cast_value, check_own_count, combine_text_bytes, compare_values,
-    compute_arithmetic, find_array_key, find_given_name, find_named_number, find_own_default,
-    find_own_name, find_own_place, format_value, is_array_function, is_integer_range,
-    is_listed_name, is_number_function, is_text_operation, measure_text_operation,
-    parse_numeric_text, reads_values_late, test_condition,
+    REGISTER_SHUTDOWN_FUNCTION, SCAN_TEXT_FUNCTION, SCAN_VARIABLES_FUNCTION, SEARCH_FUNCTION,
+    SET_HANDLER_FUNCTION, SET_TYPE_FUNCTION, SIZE_FUNCTION, SPREAD_ARRAY_CALL, SPREAD_CALL,
+    SUM_FUNCTION, ScopeUse, StepDirection, TIME_LIMIT_FUNCTION, TextNumber, UNSET_KEY_FUNCTION,
+    UNSET_SEARCH_FUNCTION, USER_CALL_FUNCTION, ValueBuffer, ValueView, cast_value, check_own_count,
+    combine_text_bytes, compare_values, compute_arithmetic, find_array_key, find_given_name,
+    find_named_number, find_own_default, find_own_name, find_own_place, format_value,
+    is_array_function, is_integer_range, is_listed_name, is_number_function, is_text_function,
+    is_text_operation, measure_text_operation, parse_numeric_text, reads_values_late,
+    test_condition,
 };
 #[cfg(not(nphp_runtime))]
 use crate::value_rules::{
@@ -1604,11 +1608,6 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         || script_program.uses_globals
             && script_program.finds_variables_by_name
             && !script_program.links_known_names;
-    block_compiler.known_types.is_watching = script_program
-        .function_items
-        .iter()
-        .filter_map(|script_function| script_function.function_body.as_ref())
-        .any(FunctionBody::has_types);
     block_compiler.has_references = script_program
         .function_items
         .iter()
@@ -2156,6 +2155,72 @@ fn find_own_number(name_value: &ScriptExpression) -> Option<i64> {
     find_named_own(name_bytes)
 }
 
+/// A part of what `sprintf` formats: text, or the next value as a string or
+/// as a whole number.
+enum FormatPart {
+    PlainText(Vec<u8>),
+    TextValue,
+    WholeValue,
+}
+
+/// Whether PHP makes a string with variables in it of a call of `sprintf`
+/// with this format: it then reads a variable only once all the values
+/// are worked out.
+pub fn is_joined_format(function_number: i64, format_bytes: &[u8], argument_count: usize) -> bool {
+    function_number == FORMAT_TEXT_FUNCTION
+        && argument_count > 1
+        && split_plain_format(format_bytes).is_some_and(|format_parts| {
+            let value_parts = format_parts
+                .iter()
+                .filter(|format_part| !matches!(format_part, FormatPart::PlainText(_)));
+            value_parts.count() == argument_count - 1
+        })
+}
+
+/// The parts of a format that has only `%s`, `%d` and `%%`; `None` for any
+/// other.
+fn split_plain_format(format_bytes: &[u8]) -> Option<Vec<FormatPart>> {
+    let mut format_parts = Vec::new();
+    let mut plain_bytes = Vec::new();
+    let mut left_bytes = format_bytes.iter();
+    while let Some(&format_byte) = left_bytes.next() {
+        let value_part = match (format_byte, left_bytes.as_slice().first()) {
+            (b'%', Some(b's')) => FormatPart::TextValue,
+            (b'%', Some(b'd')) => FormatPart::WholeValue,
+            (b'%', Some(b'%')) => {
+                left_bytes.next();
+                plain_bytes.push(b'%');
+                continue;
+            }
+            (b'%', _) => return None,
+            _ => {
+                plain_bytes.push(format_byte);
+                continue;
+            }
+        };
+        left_bytes.next();
+        if !plain_bytes.is_empty() {
+            format_parts.push(FormatPart::PlainText(core::mem::take(&mut plain_bytes)));
+        }
+        format_parts.push(value_part);
+    }
+    if !plain_bytes.is_empty() {
+        format_parts.push(FormatPart::PlainText(plain_bytes));
+    }
+    Some(format_parts)
+}
+
+/// The number of `sscanf` with variables, which a call by name has instead of
+/// a name (`create_text_scan`).
+fn find_scan_number(name_value: &ScriptExpression) -> Option<i64> {
+    match name_value {
+        ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(
+            own_number @ SCAN_VARIABLES_FUNCTION,
+        )) => Some(*own_number),
+        _ => None,
+    }
+}
+
 /// The number of nphp's own function a call by name can call, by its name.
 pub fn find_named_own(name_bytes: &[u8]) -> Option<i64> {
     OWN_FUNCTION_ITEMS
@@ -2241,6 +2306,109 @@ pub fn find_changed_target(script_expression: &ScriptExpression) -> Option<Assig
             _ => return None,
         }
     }
+}
+
+/// The variables and elements `sscanf` gives what it reads, when they are
+/// ones it can be given one after the other: none is there twice, or in a
+/// key of another, and a key is only written or a variable.
+pub fn find_scan_targets(given_items: &[ScriptExpression]) -> Option<Vec<AssignTarget>> {
+    // As many as a call can have.
+    if given_items.len() > 253 {
+        return None;
+    }
+    let mut assign_targets = Vec::with_capacity(given_items.len());
+    let mut plain_slots = Vec::new();
+    let mut element_slots = Vec::new();
+    let mut key_slots = Vec::new();
+    for given_value in given_items {
+        let assign_target = find_changed_target(given_value)?;
+        match &assign_target {
+            AssignTarget::VariableSlot(variable_slot) => {
+                if plain_slots.contains(variable_slot) {
+                    return None;
+                }
+                plain_slots.push(*variable_slot);
+            }
+            AssignTarget::TextOffset {
+                base_target,
+                key_items,
+                ..
+            } => {
+                let AssignTarget::VariableSlot(base_slot) = **base_target else {
+                    return None;
+                };
+                let mut has_variable_key = false;
+                for key_value in key_items {
+                    match key_value {
+                        Some(ScriptExpression::ConstantValue(_)) => {}
+                        Some(ScriptExpression::VariableRead { variable_slot, .. }) => {
+                            has_variable_key = true;
+                            key_slots.push(*variable_slot);
+                        }
+                        _ => return None,
+                    }
+                }
+                // Two of the same array are the same or one in the other
+                // only when their written keys are.
+                let is_repeated = element_slots.contains(&base_slot)
+                    && (has_variable_key
+                        || !key_slots.is_empty()
+                        || assign_targets.iter().any(|other_target| {
+                            shares_written_keys(other_target, base_slot, key_items)
+                        }));
+                if is_repeated {
+                    return None;
+                }
+                element_slots.push(base_slot);
+            }
+            _ => return None,
+        }
+        assign_targets.push(assign_target);
+    }
+    let is_mixed = plain_slots
+        .iter()
+        .any(|plain_slot| element_slots.contains(plain_slot) || key_slots.contains(plain_slot))
+        || element_slots
+            .iter()
+            .any(|element_slot| key_slots.contains(element_slot));
+    (!is_mixed).then_some(assign_targets)
+}
+
+/// Whether an element of this array has these written keys, or one of the two
+/// is in the other.
+fn shares_written_keys(
+    other_target: &AssignTarget,
+    base_slot: usize,
+    key_items: &[Option<ScriptExpression>],
+) -> bool {
+    let AssignTarget::TextOffset {
+        base_target,
+        key_items: other_keys,
+        ..
+    } = other_target
+    else {
+        return false;
+    };
+    matches!(**base_target, AssignTarget::VariableSlot(other_slot) if other_slot == base_slot)
+        && other_keys
+            .iter()
+            .zip(key_items)
+            .all(|(other_key, key_value)| match (other_key, key_value) {
+                (
+                    Some(ScriptExpression::ConstantValue(ScriptConstant::TextBytes(other_bytes))),
+                    Some(ScriptExpression::ConstantValue(ScriptConstant::TextBytes(key_bytes))),
+                ) => other_bytes == key_bytes,
+                (
+                    Some(ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(
+                        other_number,
+                    ))),
+                    Some(ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(
+                        key_number,
+                    ))),
+                ) => other_number == key_number,
+                // `'1'` is the key 1.
+                _ => true,
+            })
 }
 
 /// A variable with the keys after it, given from the last to the first.
@@ -2497,8 +2665,6 @@ struct BlockCompiler {
 /// place where a jump over it goes.
 #[derive(Default)]
 struct KnownTypes {
-    /// Whether any function has types: else nothing is followed.
-    is_watching: bool,
     /// By slot: the instruction that wrote it, by index, and the types;
     /// none when they aren't known.
     slot_items: Vec<(usize, TypeSet)>,
@@ -6266,7 +6432,10 @@ fn is_changing_variables(script_expression: &ScriptExpression) -> bool {
             argument_items,
             find_kind: FindKind::VariableCall,
             ..
-        } if find_own_number(name_value).is_some_and(is_array_function) => {
+        } if find_own_number(name_value).is_some_and(|own_number| {
+            is_array_function(own_number) || is_text_function(own_number)
+        }) =>
+        {
             argument_items.iter().any(is_changing_variables)
         }
         _ => true,
@@ -6844,9 +7013,7 @@ impl BlockCompiler {
                     last_index,
                 );
             }
-            if self.known_types.is_watching {
-                self.note_types(self.instruction_items[last_index]);
-            }
+            self.note_types(self.instruction_items[last_index]);
             self.release_body_values(&released_slots, None);
             return;
         }
@@ -6866,9 +7033,7 @@ impl BlockCompiler {
                 target_slot,
                 source_slot,
             };
-            if self.known_types.is_watching {
-                self.note_types(self.instruction_items[last_index]);
-            }
+            self.note_types(self.instruction_items[last_index]);
             self.built_array_end = self.instruction_items.len();
             self.release_body_values(&released_slots, None);
             return;
@@ -6947,9 +7112,7 @@ impl BlockCompiler {
                 *source_operand = ValueOperand::SlotValue(target_slot);
                 *is_moved = false;
             }
-            if self.known_types.is_watching {
-                self.note_types(retargeted_instruction);
-            }
+            self.note_types(retargeted_instruction);
         }
     }
 
@@ -7951,7 +8114,7 @@ impl BlockCompiler {
         self.returned_check = function_body
             .returned_type
             .map(|returned_type| (function_index, returned_type, is_copied));
-        if is_copied && self.known_types.is_watching {
+        if is_copied {
             // The parameters have been checked.
             for (parameter_slot, function_parameter) in (0..).zip(&function_body.parameter_items) {
                 if let Some(declared_type) = function_parameter.declared_type {
@@ -9501,10 +9664,28 @@ impl BlockCompiler {
         line_number: u32,
         target_slot: u32,
     ) {
+        let is_joined = match argument_items.first() {
+            Some(ScriptExpression::ConstantValue(ScriptConstant::TextBytes(format_bytes))) => {
+                is_joined_format(function_number, format_bytes, argument_items.len())
+            }
+            _ => false,
+        };
         let reads_late = reads_values_late(function_number);
-        let mut call_operands = self.compile_call_operands(argument_items, line_number, reads_late);
-        self.settle_written_search(&mut call_operands, function_number);
-        if reads_late && argument_items.iter().any(is_shared_read) {
+        let mut call_operands =
+            self.compile_call_operands(argument_items, line_number, is_joined || reads_late);
+        if is_joined {
+            // The join reads them now, in their order.
+            let late_items = call_operands.argument_items.map(|part_operand| {
+                part_operand
+                    .find_operand()
+                    .map(|value_operand| CompiledValue {
+                        value_operand,
+                        read_line: 0,
+                    })
+            });
+            self.settle_late_reads(&late_items);
+        } else if reads_late && argument_items.iter().any(is_shared_read) {
+            self.settle_written_search(&mut call_operands, function_number);
             self.emit_shared_call(
                 function_number,
                 argument_items,
@@ -9514,10 +9695,138 @@ impl BlockCompiler {
             );
             return;
         }
-        self.emit_instruction(
-            call_operands.create_array_call(function_number, target_slot),
+        let (mut call_instruction, call_place) =
+            self.create_placed_call(&mut call_operands, function_number, line_number);
+        call_instruction.set_target(target_slot);
+        self.emit_instruction(call_instruction, call_place);
+    }
+
+    /// The step of a call whose values are worked out, with no target yet;
+    /// what must run before it is emitted.
+    fn create_placed_call(
+        &mut self,
+        call_operands: &mut CallOperands,
+        function_number: i64,
+        line_number: u32,
+    ) -> (CodeInstruction, InstructionPlace) {
+        if function_number == FORMAT_TEXT_FUNCTION
+            && let Some(joined_parts) = self.join_written_format(call_operands, line_number)
+        {
+            return joined_parts;
+        }
+        self.settle_written_search(call_operands, function_number);
+        (
+            call_operands.create_array_call(function_number, 0),
             create_place(line_number, call_operands.operand_lines),
+        )
+    }
+
+    /// `sprintf` with a format the script writes there that has only `%s`,
+    /// `%d` and `%%`, one for each value: PHP makes a string with variables
+    /// in it of it too (`zend_compile_func_sprintf`).
+    fn join_written_format(
+        &mut self,
+        call_operands: &CallOperands,
+        line_number: u32,
+    ) -> Option<(CodeInstruction, InstructionPlace)> {
+        let argument_count = usize::from(call_operands.argument_count);
+        let value_items = call_operands.argument_items.get(1..argument_count)?;
+        let format_operand = call_operands.argument_items[0].find_operand()?;
+        let Some(ScriptConstant::TextBytes(format_bytes)) = self.find_constant(format_operand)
+        else {
+            return None;
+        };
+        let format_parts = split_plain_format(&format_bytes)?;
+        let is_value = |format_part: &&FormatPart| !matches!(format_part, FormatPart::PlainText(_));
+        if value_items.is_empty()
+            || format_parts.len() > JOINED_PART_COUNT
+            || format_parts.iter().filter(is_value).count() != value_items.len()
+        {
+            return None;
+        }
+        // Any other value written there is changed when the script runs.
+        let has_other_constant = format_parts.iter().filter(is_value).zip(value_items).any(
+            |(format_part, part_operand)| {
+                part_operand
+                    .find_operand()
+                    .and_then(|value_operand| self.find_constant(value_operand))
+                    .is_some_and(|written_value| match written_value {
+                        ScriptConstant::IntegerNumber(_) => false,
+                        ScriptConstant::TextBytes(_) => {
+                            matches!(format_part, FormatPart::WholeValue)
+                        }
+                        _ => true,
+                    })
+            },
         );
+        // The warning of a variable with no value has its own order.
+        let has_unset_value = value_items.iter().any(|part_operand| {
+            part_operand.find_slot().is_some_and(|slot_index| {
+                slot_index < self.variable_count && !self.surely_set_slots.contains(&slot_index)
+            })
+        });
+        if has_unset_value || has_other_constant {
+            return None;
+        }
+        // With no warning possible, nothing is changed before the join: it
+        // reads the values itself.
+        let is_quiet = format_parts.iter().filter(is_value).zip(value_items).all(
+            |(format_part, part_operand)| {
+                let quiet_types = match format_part {
+                    FormatPart::WholeValue => TypeSet::INTEGER_TYPE,
+                    _ => TypeSet::INTEGER_TYPE.join_types(TypeSet::TEXT_TYPE),
+                };
+                part_operand.find_operand().is_some_and(|value_operand| {
+                    quiet_types.has_types(self.find_operand_types(value_operand))
+                })
+            },
+        );
+        let mut value_operands = value_items
+            .iter()
+            .filter_map(|part_operand| part_operand.find_operand());
+        let last_whole = format_parts
+            .iter()
+            .rposition(|format_part| matches!(format_part, FormatPart::WholeValue))
+            .unwrap_or(0);
+        let mut joined_items = Vec::with_capacity(format_parts.len());
+        for (part_index, format_part) in format_parts.into_iter().enumerate() {
+            // A value that warns does so in its turn.
+            let cast_kind = match format_part {
+                FormatPart::PlainText(plain_bytes) => {
+                    joined_items.push(CompiledValue {
+                        value_operand: self.add_constant(ScriptConstant::TextBytes(plain_bytes)),
+                        read_line: 0,
+                    });
+                    continue;
+                }
+                FormatPart::TextValue if part_index < last_whole => Some(CastKind::JoinedPart),
+                FormatPart::TextValue => None,
+                FormatPart::WholeValue => Some(CastKind::IntegerNumber),
+            };
+            let source_operand = value_operands.next()?;
+            let value_operand = match cast_kind {
+                Some(cast_kind)
+                    if !is_quiet && matches!(source_operand, ValueOperand::SlotValue(_)) =>
+                {
+                    let target_slot = self.allocate_temporary();
+                    self.emit_instruction(
+                        CodeInstruction::CastValue {
+                            cast_kind,
+                            target_slot,
+                            source_operand,
+                        },
+                        create_place(line_number, [0, 0]),
+                    );
+                    ValueOperand::SlotValue(target_slot)
+                }
+                _ => source_operand,
+            };
+            joined_items.push(CompiledValue {
+                value_operand,
+                read_line: 0,
+            });
+        }
+        Some(self.create_joined_parts(None, &joined_items, Some(line_number), false))
     }
 
     /// The end of [`Self::compile_array_function`] with a variable used
@@ -10112,14 +10421,12 @@ impl BlockCompiler {
         // Only the copy's own jumps are in it: what it writes isn't known
         // after them, but for what its type says it gives.
         self.known_types.forget_after(start_index.saturating_sub(1));
-        if self.known_types.is_watching {
-            self.note_types(CodeInstruction::FinishCall {
-                function_index: inline_body.function_index,
-                argument_count: 0,
-                target_slot,
-                leaves_gap: false,
-            });
-        }
+        self.note_types(CodeInstruction::FinishCall {
+            function_index: inline_body.function_index,
+            argument_count: 0,
+            target_slot,
+            leaves_gap: false,
+        });
         released_slots
     }
 
@@ -10410,9 +10717,7 @@ impl BlockCompiler {
             self.settle_waiting_name(code_instruction, instruction_place.instruction_line);
         }
         self.forget_unset(code_instruction);
-        if self.known_types.is_watching {
-            self.note_types(code_instruction);
-        }
+        self.note_types(code_instruction);
         #[cfg(not(nphp_runtime))]
         self.extension_needs
             .note_instruction(code_instruction, &self.constant_items);
@@ -12099,9 +12404,7 @@ impl BlockCompiler {
             return false;
         }
         *taken_slot = target_slot;
-        if self.known_types.is_watching {
-            self.note_types(self.instruction_items[share_index]);
-        }
+        self.note_types(self.instruction_items[share_index]);
         true
     }
 
@@ -13062,9 +13365,7 @@ impl BlockCompiler {
             match (retargeted_instruction, source_operand) {
                 (Some(retargeted_instruction), _) => {
                     self.instruction_items[last_index] = retargeted_instruction;
-                    if self.known_types.is_watching {
-                        self.note_types(retargeted_instruction);
-                    }
+                    self.note_types(retargeted_instruction);
                 }
                 (None, ValueOperand::SlotValue(moved_slot)) if is_moved => {
                     self.emit_instruction(
@@ -15011,8 +15312,9 @@ impl BlockCompiler {
                 is_named: true,
                 line_number,
                 ..
-            } if let Some(function_number) = find_own_number(name_value)
-                && takes_count(function_number, argument_items.len() as u32) =>
+            } if let Some(function_number) =
+                find_own_number(name_value).or_else(|| find_scan_number(name_value))
+                && takes_placed_count(function_number, argument_items.len() as u32) =>
             {
                 self.compile_array_function(
                     find_named_number(function_number, argument_items.len() as u32),
@@ -19262,9 +19564,26 @@ pub fn find_array_refill(
     })
 }
 
-/// The types of what a function on arrays gives.
+/// Whether a call of one of nphp's own functions is a
+/// [`CodeInstruction::CallArray`]: it is one on arrays, or one that prints
+/// or formats, and takes as many values.
+pub fn takes_placed_count(function_number: i64, argument_count: u32) -> bool {
+    takes_count(function_number, argument_count)
+        || (argument_count as usize <= SHORT_ARGUMENT_COUNT
+            && takes_text_count(function_number, argument_count))
+}
+
+/// The types of what a function of a [`CodeInstruction::CallArray`] gives.
 pub fn find_array_types(function_number: i64) -> TypeSet {
     match function_number {
+        DUMP_VALUE_FUNCTION => TypeSet::NULL_TYPE,
+        PRINT_VALUE_FUNCTION => TypeSet::BOOLEAN_TYPE.join_types(TypeSet::TEXT_TYPE),
+        EXPORT_VALUE_FUNCTION => TypeSet::NULL_TYPE.join_types(TypeSet::TEXT_TYPE),
+        PRINT_FORMAT_FUNCTION | PRINT_LIST_FUNCTION => TypeSet::INTEGER_TYPE,
+        FORMAT_TEXT_FUNCTION | FORMAT_LIST_FUNCTION | FORMAT_NUMBER_FUNCTION => TypeSet::TEXT_TYPE,
+        SCAN_TEXT_FUNCTION => {
+            TypeSet::ARRAY_TYPE.join_types(TypeSet::NULL_TYPE.join_types(TypeSet::INTEGER_TYPE))
+        }
         SEARCH_FUNCTION => {
             TypeSet::FALSE_TYPE.join_types(TypeSet::INTEGER_TYPE.join_types(TypeSet::TEXT_TYPE))
         }

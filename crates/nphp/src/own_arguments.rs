@@ -54,6 +54,7 @@ impl OwnFunction {
                 (2, true) => "exactly 2 arguments",
                 (3, true) => "exactly 3 arguments",
                 (2, false) => "at most 2 arguments",
+                (4, false) => "at most 4 arguments",
                 _ => "at most 3 arguments",
             }
         } else {
@@ -65,6 +66,15 @@ impl OwnFunction {
             given_count,
         ))
     }
+}
+
+/// A call of one of those functions.
+#[derive(Clone, Copy)]
+pub struct OwnCall {
+    pub function_number: i64,
+    pub argument_count: u32,
+    /// Whether the call is in code with `declare(strict_types=1)`.
+    pub is_strict: bool,
 }
 
 /// Reads a call's values, as PHP converts them for its parameters.
@@ -111,7 +121,7 @@ impl<'value, ReadArgument: Fn(u32) -> ValueView<'value>> ArgumentReader<'_, Read
     }
 
     #[cold]
-    fn add_null_notice(&self, argument_index: u32, type_name: &'static str) {
+    pub(crate) fn add_null_notice(&self, argument_index: u32, type_name: &'static str) {
         self.notice_list.add_notice(ValueNotice::NullArgument(
             self.find_spot(argument_index),
             type_name,
@@ -194,6 +204,19 @@ impl<'value, ReadArgument: Fn(u32) -> ValueView<'value>> ArgumentReader<'_, Read
     where
         'value: 'text,
     {
+        self.convert_text(argument_index, "string", value_buffer)
+    }
+
+    /// A value for a parameter that takes a string, by its types' names.
+    pub fn convert_text<'text>(
+        &self,
+        argument_index: u32,
+        type_name: &'static str,
+        value_buffer: &'text mut ValueBuffer,
+    ) -> Result<&'text [u8], FunctionFailure<'static>>
+    where
+        'value: 'text,
+    {
         let value_view = (self.read_argument)(argument_index);
         let argument_spot = self.find_spot(argument_index);
         let is_refused = match value_view {
@@ -202,7 +225,7 @@ impl<'value, ReadArgument: Fn(u32) -> ValueView<'value>> ArgumentReader<'_, Read
             _ => self.is_strict,
         };
         if is_refused {
-            return Err(self.refuse_type(argument_index, "string", value_view));
+            return Err(self.refuse_type(argument_index, type_name, value_view));
         }
         Ok(convert_to_text_argument(
             argument_spot,

@@ -1481,12 +1481,15 @@ pub fn parse_numeric_text(text_bytes: &[u8]) -> TextNumber {
             byte_offset = exponent_offset + exponent_digits;
         }
     }
-    // Only ASCII so far, so this is text.
-    let number_text = core::str::from_utf8(&text_bytes[number_start..byte_offset]).unwrap_or("0");
-    let number_value = match number_text.parse::<i64>() {
-        Ok(integer_value) if !is_float => NumberValue::IntegerNumber(integer_value),
-        _ => NumberValue::FloatNumber(number_text.parse::<f64>().unwrap_or(0.0)),
-    };
+    let number_bytes = &text_bytes[number_start..byte_offset];
+    let number_value = read_short_number(number_bytes).unwrap_or_else(|| {
+        // Only ASCII so far, so this is text.
+        let number_text = core::str::from_utf8(number_bytes).unwrap_or("0");
+        match number_text.parse::<i64>() {
+            Ok(integer_value) if !is_float => NumberValue::IntegerNumber(integer_value),
+            _ => NumberValue::FloatNumber(number_text.parse::<f64>().unwrap_or(0.0)),
+        }
+    });
     while byte_offset < text_bytes.len() && is_space(text_bytes[byte_offset]) {
         byte_offset += 1;
     }
@@ -1503,7 +1506,8 @@ static SHORT_POWERS: [f64; 16] = [
 ];
 
 /// The number of a string of digits only, or of up to 15 digits with a `.`
-/// before, between or after them: most of the numbers in strings. Both the
+/// before, between or after them: most of the numbers in strings. `None` for
+/// any other string. Both the
 /// digits as a whole number and the power of ten are floats with nothing
 /// rounded, so their quotient is the float nearest to the number.
 #[inline(always)]
@@ -3671,12 +3675,6 @@ pub const UNSET_SEARCH_FUNCTION: i64 = -147;
 /// [`NAMED_KEY_FUNCTION`] when the variable given as the key has no value:
 /// PHP warns of that, and not that the key is `null` too.
 pub const UNSET_KEY_FUNCTION: i64 = -148;
-#[cfg(not(nphp_lacks_numbers))]
-const LAST_NAMED_FUNCTION: i64 = UNSET_KEY_FUNCTION;
-/// The runtime every program carries calls no function on numbers, nor one
-/// after those: their pieces have their names.
-#[cfg(nphp_lacks_numbers)]
-const LAST_NAMED_FUNCTION: i64 = FIRST_NUMBER_FUNCTION + 1;
 /// The looks (`array_looks.rs`): what the script asks of an array a
 /// function would make is worked out from what the function was given, and
 /// the array is not made. Each gives `null` when it can't tell; the
@@ -3710,6 +3708,29 @@ pub const KEEP_ARRAY_LOOK: i64 = -167;
 /// none.
 pub const JOINED_KEY_LOOK: i64 = -168;
 const LAST_ARRAY_FUNCTION: i64 = JOINED_KEY_LOOK;
+/// PHP's functions that print a value or make a string from a format
+/// (epic 20, story 2), from this number down: all are in
+/// `text_functions.rs`. A call has them as it has those on arrays.
+pub const FIRST_TEXT_FUNCTION: i64 = DUMP_VALUE_FUNCTION;
+pub const DUMP_VALUE_FUNCTION: i64 = -169;
+pub const PRINT_VALUE_FUNCTION: i64 = -170;
+pub const EXPORT_VALUE_FUNCTION: i64 = -171;
+pub const PRINT_FORMAT_FUNCTION: i64 = -172;
+pub const FORMAT_TEXT_FUNCTION: i64 = -173;
+pub const PRINT_LIST_FUNCTION: i64 = -174;
+pub const FORMAT_LIST_FUNCTION: i64 = -175;
+pub const FORMAT_NUMBER_FUNCTION: i64 = -176;
+pub const SCAN_TEXT_FUNCTION: i64 = -177;
+/// `sscanf` with variables: it gets the string, the format and how many
+/// they are, and gives an array of what `sscanf` gives and of what each
+/// variable gets. No name finds it.
+pub const SCAN_VARIABLES_FUNCTION: i64 = -178;
+#[cfg(not(nphp_lacks_numbers))]
+const LAST_NAMED_FUNCTION: i64 = SCAN_VARIABLES_FUNCTION;
+/// The runtime every program carries calls no function on numbers, nor one
+/// after those: their pieces have their names.
+#[cfg(nphp_lacks_numbers)]
+const LAST_NAMED_FUNCTION: i64 = FIRST_NUMBER_FUNCTION + 1;
 pub const CURRENT_FUNCTION: i64 = -36;
 /// `pos`, the same as `current`.
 pub const POSITION_FUNCTION: i64 = -37;
@@ -3889,7 +3910,7 @@ pub const EVAL_FUNCTION_BASE: i64 = 1 << 40;
 
 /// The names of nphp's own functions, in lower case, with what a call by
 /// name finds.
-pub const OWN_FUNCTION_ITEMS: [(&str, i64); 126] = [
+pub const OWN_FUNCTION_ITEMS: [(&str, i64); 135] = [
     ("rand", RAND_FUNCTION),
     ("function_exists", EXISTS_FUNCTION),
     ("is_callable", CALLABLE_FUNCTION),
@@ -3999,6 +4020,15 @@ pub const OWN_FUNCTION_ITEMS: [(&str, i64); 126] = [
     ("boolval", BOOLEAN_VALUE_FUNCTION),
     ("strval", TEXT_VALUE_FUNCTION),
     ("settype", SET_TYPE_FUNCTION),
+    ("var_dump", DUMP_VALUE_FUNCTION),
+    ("print_r", PRINT_VALUE_FUNCTION),
+    ("var_export", EXPORT_VALUE_FUNCTION),
+    ("printf", PRINT_FORMAT_FUNCTION),
+    ("sprintf", FORMAT_TEXT_FUNCTION),
+    ("vprintf", PRINT_LIST_FUNCTION),
+    ("vsprintf", FORMAT_LIST_FUNCTION),
+    ("number_format", FORMAT_NUMBER_FUNCTION),
+    ("sscanf", SCAN_TEXT_FUNCTION),
     ("in_array", IN_ARRAY_FUNCTION),
     ("array_search", SEARCH_FUNCTION),
     ("array_key_exists", HAS_KEY_FUNCTION),
@@ -4435,6 +4465,58 @@ pub fn list_own_parameters(function_number: i64) -> &'static [OwnParameter] {
                 )]
             }
         }
+        DUMP_VALUE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("value", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("values", OwnDefault::RestValues),
+                ]
+            }
+        }
+        PRINT_VALUE_FUNCTION | EXPORT_VALUE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("value", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("return", OwnDefault::FalseValue),
+                ]
+            }
+        }
+        PRINT_FORMAT_FUNCTION | FORMAT_TEXT_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("format", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("values", OwnDefault::RestValues),
+                ]
+            }
+        }
+        PRINT_LIST_FUNCTION | FORMAT_LIST_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("format", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("values", OwnDefault::MustPass),
+                ]
+            }
+        }
+        FORMAT_NUMBER_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("num", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("decimals", OwnDefault::IntegerNumber(0)),
+                    // `null` is as good as the default there.
+                    OwnParameter::create_parameter("decimal_separator", OwnDefault::NullValue),
+                    OwnParameter::create_parameter("thousands_separator", OwnDefault::NullValue),
+                ]
+            }
+        }
+        SCAN_TEXT_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("format", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("vars", OwnDefault::RestValues),
+                ]
+            }
+        }
         IN_ARRAY_FUNCTION | SEARCH_FUNCTION => {
             const {
                 &[
@@ -4665,13 +4747,21 @@ pub fn is_unshown_call(function_number: i64) -> bool {
     )
 }
 
+/// Whether the function prints a value or formats one.
+#[inline]
+pub fn is_text_function(function_number: i64) -> bool {
+    (LAST_NAMED_FUNCTION..=FIRST_TEXT_FUNCTION).contains(&function_number)
+}
+
 /// Whether a name in lower case is that of a function that checks how many
-/// values it gets itself: one on numbers or on arrays.
+/// values it gets itself: one on numbers, on arrays or that formats.
 pub fn is_checked_name(lower_name: &str) -> bool {
     lower_name == "rand"
         || OWN_FUNCTION_ITEMS.iter().any(|&(own_name, own_number)| {
             own_name == lower_name
-                && (is_number_function(own_number, 0) || is_array_function(own_number))
+                && (is_number_function(own_number, 0)
+                    || is_array_function(own_number)
+                    || is_text_function(own_number))
         })
 }
 
@@ -4705,6 +4795,7 @@ const fn find_listed_name(function_number: i64) -> &'static str {
         GREATEST_PAIR_FUNCTION => return "max",
         NAMED_KEY_FUNCTION | UNSET_KEY_FUNCTION => return "array_key_exists",
         NAMED_SEARCH_FUNCTION | UNSET_SEARCH_FUNCTION => return "in_array",
+        SCAN_VARIABLES_FUNCTION => return "sscanf",
         _ => {}
     }
     // From the last one on: the last name listed for a number is its own.
@@ -5157,6 +5248,9 @@ pub enum FunctionFailure<'name> {
     /// One of a function on arrays alone.
     #[cfg(not(nphp_lacks_arrays))]
     ArrayCall(ArrayCallFailure),
+    /// Of a function that formats a value.
+    #[cfg(not(nphp_lacks_texts))]
+    TextCall(TextCallFailure),
     /// `intdiv(PHP_INT_MIN, -1)`.
     WholeOverflow,
     /// `base_convert` of a number too large for a float: the new base.
@@ -5179,6 +5273,60 @@ pub enum FunctionFailure<'name> {
 /// Why a call of one of PHP's functions on arrays fails, but for what other
 /// functions' calls fail for too. The pieces of a compiled program that
 /// have none of these functions are built without it.
+/// The errors of PHP's functions that format a value (`text_functions.rs`).
+#[cfg(not(nphp_lacks_texts))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TextCallFailure {
+    /// ValueError with this message.
+    WrongFormat(&'static str),
+    /// `%y`, a letter PHP has no format for.
+    UnknownLetter(u8),
+    /// The same of `sscanf`.
+    UnknownConversion(u8),
+    /// The format asks for more values than the call has: how many of the
+    /// call's it needs, and how many there are.
+    MissingValues(i64, i64),
+    /// The same of an array's values.
+    ShortArray(i64, i64),
+}
+
+#[cfg(not(nphp_lacks_texts))]
+impl TextCallFailure {
+    #[cold]
+    fn write_message(self, message_writer: &mut impl Write) -> core::fmt::Result {
+        let (message_start, wrong_letter) = match self {
+            TextCallFailure::WrongFormat(error_message) => {
+                return message_writer.write_str(error_message);
+            }
+            TextCallFailure::MissingValues(needed_count, given_count) => {
+                return write!(
+                    message_writer,
+                    "{needed_count} arguments are required, {given_count} given"
+                );
+            }
+            TextCallFailure::ShortArray(needed_count, given_count) => {
+                return write!(
+                    message_writer,
+                    "The arguments array must contain {needed_count} items, {given_count} given"
+                );
+            }
+            TextCallFailure::UnknownLetter(wrong_letter) => {
+                ("Unknown format specifier \"", wrong_letter)
+            }
+            TextCallFailure::UnknownConversion(wrong_letter) => {
+                ("Bad scan conversion character \"", wrong_letter)
+            }
+        };
+        message_writer.write_str(message_start)?;
+        // PHP's message ends at a zero byte.
+        if wrong_letter != 0 {
+            write_lossy_text(&[wrong_letter], message_writer)?;
+            message_writer.write_str("\"")?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(not(nphp_lacks_arrays))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ArrayCallFailure {
@@ -5253,6 +5401,12 @@ impl FunctionFailure<'_> {
             }
             #[cfg(not(nphp_lacks_arrays))]
             FunctionFailure::ArrayCall(_) => Some(ThrownClass::ValueError),
+            #[cfg(not(nphp_lacks_texts))]
+            FunctionFailure::TextCall(TextCallFailure::MissingValues(..)) => {
+                Some(ThrownClass::ArgumentCountError)
+            }
+            #[cfg(not(nphp_lacks_texts))]
+            FunctionFailure::TextCall(_) => Some(ThrownClass::ValueError),
             FunctionFailure::WrongType(..) => Some(ThrownClass::TypeError),
             FunctionFailure::RefusedValue(..)
             | FunctionFailure::ResourceType
@@ -5494,6 +5648,8 @@ impl FunctionFailure<'_> {
             }
             #[cfg(not(nphp_lacks_arrays))]
             FunctionFailure::ArrayCall(call_failure) => call_failure.write_text(message_writer),
+            #[cfg(not(nphp_lacks_texts))]
+            FunctionFailure::TextCall(call_failure) => call_failure.write_message(message_writer),
             FunctionFailure::WholeOverflow => {
                 message_writer.write_str("Division of PHP_INT_MIN by -1 is not an integer")
             }
@@ -6914,6 +7070,7 @@ mod value_rules_tests {
                 GREATEST_PAIR_FUNCTION => Some("max"),
                 NAMED_KEY_FUNCTION | UNSET_KEY_FUNCTION => Some("array_key_exists"),
                 NAMED_SEARCH_FUNCTION | UNSET_SEARCH_FUNCTION => Some("in_array"),
+                SCAN_VARIABLES_FUNCTION => Some("sscanf"),
                 _ => listed_name,
             };
             assert_eq!(

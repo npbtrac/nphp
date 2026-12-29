@@ -15,7 +15,7 @@
 //! `runtime/call_places.rs`.
 
 use crate::error_handlers::{
-    DECLINED_LEVEL_FLAG, HANDLER_ANSWER_MASK, HANDLER_FAILED, HANDLER_NONE, HANDLER_TAKEN, LATE_VALUE_FLAG, find_handler_state,
+    DECLINED_LEVEL_FLAG, HANDLER_ANSWER_MASK, HANDLER_FAILED, HANDLER_NONE, HANDLER_TAKEN, LATE_OUTPUT_FLAG, LATE_VALUE_FLAG, find_handler_state,
 };
 use crate::native_layout::{
     DATA_ADDRESS, ERROR_LEVEL_ADDRESS, EXIT_STATUS_ADDRESS, INCLUDE_TOP_FIELD, 
@@ -730,6 +730,10 @@ unsafe fn write_notices(output_writer: &mut OutputWriter, place_record: *const u
                     cell_tag: *late_words.add(2),
                 };
             }
+            continue;
+        }
+        if notice_level == LATE_OUTPUT_FLAG {
+            output_writer.write_bytes(notice_bytes);
             continue;
         }
         let is_declined = notice_level & DECLINED_LEVEL_FLAG != 0;

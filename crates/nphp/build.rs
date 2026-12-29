@@ -37,6 +37,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(nphp_shares_writers)");
     println!("cargo::rustc-check-cfg=cfg(nphp_lacks_arrays)");
     println!("cargo::rustc-check-cfg=cfg(nphp_lacks_numbers)");
+    println!("cargo::rustc-check-cfg=cfg(nphp_lacks_texts)");
     println!("cargo::rerun-if-changed=used_runtime_functions.txt");
     println!("cargo::rerun-if-changed=runtime_profile.profdata");
     println!("cargo::rerun-if-changed=hot_runtime_functions.txt");
@@ -74,6 +75,11 @@ fn main() {
         (
             "arrays_runtime",
             native_layout::ARRAYS_RUNTIME_ADDRESS,
+            &[][..],
+        ),
+        (
+            "texts_runtime",
+            native_layout::TEXTS_RUNTIME_ADDRESS,
             &[][..],
         ),
         (
@@ -145,11 +151,20 @@ fn build_runtime_piece(
                 "--cfg",
                 "nphp_shares_writers",
             ][..],
-            "arrays_runtime" => &["--cfg", "nphp_takes_spares"],
-            // The other pieces have none of PHP's functions on arrays, and
-            // this one has none on numbers either.
-            "native_runtime" => &["--cfg", "nphp_lacks_arrays", "--cfg", "nphp_lacks_numbers"],
-            _ => &["--cfg", "nphp_lacks_arrays"],
+            "arrays_runtime" => &["--cfg", "nphp_takes_spares", "--cfg", "nphp_lacks_texts"],
+            "texts_runtime" => &["--cfg", "nphp_lacks_arrays"],
+            // The other pieces have none of PHP's functions on arrays, nor
+            // of those that print or format, and this one has none on
+            // numbers either.
+            "native_runtime" => &[
+                "--cfg",
+                "nphp_lacks_arrays",
+                "--cfg",
+                "nphp_lacks_numbers",
+                "--cfg",
+                "nphp_lacks_texts",
+            ],
+            _ => &["--cfg", "nphp_lacks_arrays", "--cfg", "nphp_lacks_texts"],
         })
         .arg(format!("runtime/{source_name}.rs"))
         .arg(format!("--emit=link={}", library_path.display()))
@@ -181,7 +196,22 @@ fn build_runtime_piece(
             };
             format!("{symbol_name},{attribute_name}\n")
         });
-        let size_lines: String = rare_lines.chain(measured_lines).collect();
+        // Nor are rare functions copied into others, unless that is no larger
+        // than the call: 50 KiB less in the piece for `eval`.
+        let copied_lines = list_used_functions(rare_text)
+            .filter(|_| piece_name == "eval_runtime")
+            .filter(|symbol_name| {
+                !COPIED_NAMES
+                    .iter()
+                    .any(|copied_name| symbol_name.contains(copied_name))
+            })
+            .map(|symbol_name| {
+                format!("{symbol_name},function-inline-threshold={RARE_COPY_COST}\n")
+            });
+        let size_lines: String = rare_lines
+            .chain(measured_lines)
+            .chain(copied_lines)
+            .collect();
         std::fs::write(&size_path, size_lines).expect("OUT_DIR is writable");
         library_command.arg("-C").arg(format!(
             "llvm-args=-forceattrs-csv-path={}",
@@ -361,6 +391,23 @@ const SMALL_PIECE_FLAGS: [&str; 4] = [
     "-Cllvm-args=-align-loops=1",
 ];
 
+/// The most a rare function may cost, as the compiler counts it, to be
+/// copied into another function of the piece for `eval`: its own limit where
+/// it makes code small, which `-inline-threshold` puts out of use.
+const RARE_COPY_COST: u32 = 5;
+
+/// The small functions that count as rare only because the measured loops
+/// have copies of them, as the names in the compiled code have them: an
+/// `eval` of new code takes 8% longer when it calls them.
+const COPIED_NAMES: [&str; 6] = [
+    "15try_allocate_in",
+    "7dealloc",
+    "9view_cell",
+    "7RefCell",
+    "9drop_glue",
+    "20copy_from_slice_impl",
+];
+
 /// Set for a build whose compiled programs count how often each branch of
 /// the runtime is taken, for `write_runtime_profile.py`: only that script
 /// can run them, which gives them the memory for the counts.
@@ -369,12 +416,13 @@ const COUNTING_VARIABLE: &str = "NPHP_COUNTS_RUNTIME";
 /// The pieces built with a profile, in the order of their counts in memory.
 /// Not the one for `eval`, which is made small: with a profile the compiler
 /// took 14 GiB of memory for it.
-const PROFILED_PIECES: [&str; 5] = [
+const PROFILED_PIECES: [&str; 6] = [
     "native_runtime",
     "names_runtime",
     "numbers_runtime",
     "arrays_runtime",
     "types_runtime",
+    "texts_runtime",
 ];
 
 /// How the pieces with a profile are compiled, and those that count for it.

@@ -8,7 +8,8 @@ use core::cell::Cell;
 use core::fmt::Write;
 
 use crate::value_rules::{
-    ArgumentSpot, FloatBuffer, LogTarget, ShortText, StepDirection, ValueView, format_float,
+    ArgumentSpot, FloatBuffer, IntegerBuffer, LogTarget, ShortText, StepDirection, ValueView,
+    format_float, format_integer,
 };
 
 pub const E_ERROR: i64 = 1;
@@ -259,9 +260,24 @@ pub enum ValueNotice {
     /// One of a function on arrays alone.
     #[cfg(not(nphp_lacks_arrays))]
     ArrayCall(ArrayNotice),
+    /// One of a function that formats a value.
+    #[cfg(not(nphp_lacks_texts))]
+    TextCall(TextNotice),
     /// `count($list, COUNT_RECURSIVE)` came to an array it is in: the
     /// function's name.
     FoundRecursion(&'static str),
+}
+
+/// What PHP's functions that format a value warn of (`text_functions.rs`),
+/// but for what others do too: [`ArrayNotice`]'s way.
+#[cfg(not(nphp_lacks_texts))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TextNotice {
+    /// More digits after the point than PHP works out: the function, and
+    /// how many were asked for.
+    LongPrecision(&'static str, i64),
+    /// `var_export` of an array inside itself.
+    CircularValue,
 }
 
 /// What PHP's functions on arrays warn of, but for what others do too. The
@@ -317,6 +333,8 @@ impl ValueNotice {
             | ValueNotice::NullArrayKey
             | ValueNotice::ZeroNegativePower => E_DEPRECATED,
             ValueNotice::ClosureText | ValueNotice::ClosureContainer => THROWN_LEVEL,
+            #[cfg(not(nphp_lacks_texts))]
+            ValueNotice::TextCall(TextNotice::LongPrecision(..)) => E_NOTICE,
             _ => E_WARNING,
         }
     }
@@ -430,6 +448,17 @@ impl ValueNotice {
             }
             #[cfg(not(nphp_lacks_arrays))]
             ValueNotice::ArrayCall(array_notice) => array_notice.write_text(message_writer),
+            #[cfg(not(nphp_lacks_texts))]
+            ValueNotice::TextCall(TextNotice::LongPrecision(function_name, given_precision)) => {
+                write!(
+                    message_writer,
+                    "{function_name}(): Requested precision of {given_precision} digits was truncated to PHP maximum of 53 digits"
+                )
+            }
+            #[cfg(not(nphp_lacks_texts))]
+            ValueNotice::TextCall(TextNotice::CircularValue) => {
+                message_writer.write_str("var_export does not handle circular references")
+            }
             ValueNotice::EmptyDecrement => {
                 message_writer.write_str("Decrement on empty string is deprecated as non-numeric")
             }
@@ -497,6 +526,42 @@ fn is_upper_half(float_value: f64, digit_items: &[u8], decimal_count: i32) -> bo
         && binary_count as f64 / (1u64 << (decimal_count + 1)) as f64 == float_value
 }
 
+/// Writes a float with up to three digits after its point and 15 in all,
+/// most of those in scripts; whether it is one. No other number of so few
+/// digits gives the same float, so these are the fewest.
+#[inline(always)]
+fn write_short_float(float_value: f64, float_buffer: &mut TextBuffer) -> bool {
+    let size_value = float_value.abs();
+    for (decimal_count, ten_power) in [(0, 1.0), (1, 10.0), (2, 100.0), (3, 1000.0)] {
+        let shifted_value = size_value * ten_power;
+        if shifted_value >= 1e15 {
+            return false;
+        }
+        // `4.35 * 100` is a little below 435.
+        let whole_number = (shifted_value + 0.5) as u64;
+        if whole_number as f64 / ten_power != size_value {
+            continue;
+        }
+        let ten_number = ten_power as u64;
+        let sign_text = if float_value < 0.0 { "-" } else { "" };
+        let mut integer_buffer = IntegerBuffer::default();
+        let whole_bytes = format_integer((whole_number / ten_number) as i64, &mut integer_buffer);
+        let _ = float_buffer.write_str(sign_text);
+        let _ = float_buffer.write_str(core::str::from_utf8(whole_bytes).unwrap_or("0"));
+        if decimal_count > 0 {
+            // The digit before them is a 1 that isn't written.
+            let mut integer_buffer = IntegerBuffer::default();
+            let fraction_number = ten_number + whole_number % ten_number;
+            let fraction_bytes = format_integer(fraction_number as i64, &mut integer_buffer);
+            let _ = float_buffer.write_char('.');
+            let _ =
+                float_buffer.write_str(core::str::from_utf8(&fraction_bytes[1..]).unwrap_or("0"));
+        }
+        return true;
+    }
+    false
+}
+
 /// A float as PHP writes it where it must be exact (`var_dump`, the
 /// message of a conversion): the fewest digits that give it back, with
 /// `E` when the exponent is below -4 or above 17 (`%.*H` with
@@ -514,6 +579,10 @@ pub fn write_exact_float(float_value: f64, message_writer: &mut impl Write) -> c
         } else {
             "0"
         });
+    }
+    let mut short_buffer = TextBuffer::default();
+    if cfg!(not(nphp_shares_writers)) && write_short_float(float_value, &mut short_buffer) {
+        return message_writer.write_str(short_buffer.find_text());
     }
     // Rust's `{:e}` gives the shortest digits that give the float back:
     // `d.ddde<exponent>`.
@@ -618,7 +687,7 @@ impl Write for TextBuffer {
 
 /// How many bytes of a string a stack trace shows (PHP's
 /// `zend.exception_string_param_max_len`).
-const TRACE_TEXT_LENGTH: usize = 15;
+pub const TRACE_TEXT_LENGTH: usize = 15;
 
 /// A value as a stack trace shows it among a call's arguments: a string
 /// in quotes, its first 15 bytes with the ones that are not printable
