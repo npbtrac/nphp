@@ -2062,13 +2062,16 @@ fn read_loop_end(run_instruction: &RunInstruction, step_index: usize) -> Option<
             compare_index: last_index,
             turns_numbers,
             ..
-        }
-        | RunInstruction::AddTwiceLoop {
+        } => Some((target_index, last_index, turns_numbers)),
+        // It says where the run goes on after the loop. That step is not
+        // one of the loop's: it may need steps after it, which are not
+        // there when the steps end with it.
+        RunInstruction::AddTwiceLoop {
             target_index,
-            end_index: last_index,
+            end_index,
             turns_numbers,
             ..
-        } => Some((target_index, last_index, turns_numbers)),
+        } => Some((target_index, end_index - 1, turns_numbers)),
         // A `foreach` ends where it looks for its next element.
         #[cfg(not(nphp_runtime))]
         RunInstruction::WalkShared {
