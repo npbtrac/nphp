@@ -168,8 +168,14 @@ use item_steps::{
     walk_whole_run, write_held_text, write_keyed_item, write_known_item, write_nearby_keyed,
     write_nearby_known,
 };
+#[cfg(nphp_runtime)]
+pub(crate) use quick_bodies::QuickValues;
+use quick_bodies::{QuickBody, QuickCode};
+pub(crate) use quick_bodies::{SlotPlace, run_quick_function};
 #[path = "number_steps.rs"]
 mod number_steps;
+#[path = "quick_bodies.rs"]
+mod quick_bodies;
 #[cfg(not(nphp_runtime))]
 #[path = "quick_shared.rs"]
 mod quick_shared;
@@ -585,7 +591,7 @@ pub(crate) fn write_fatal_output(
 
 /// A program ready to run: the script's, or code `eval` ran, whose
 /// functions can be called while the script runs.
-struct PreparedProgram {
+pub(crate) struct PreparedProgram {
     /// Shared by the pieces of code an `eval` read at one place, when
     /// they are the same ([`EvalCodeStore`]).
     script_program: Rc<ScriptProgram>,
@@ -611,6 +617,11 @@ struct PreparedProgram {
     has_run: Cell<bool>,
     /// What its last run left for the next one.
     kept_run: Cell<Option<Box<KeptRun>>>,
+    /// How its own code can run with no interpreter, once it was asked
+    /// for again, and how the body of each of its functions can, by index,
+    /// once other code called one (`quick_bodies.rs`).
+    quick_code: core::cell::OnceCell<QuickCode>,
+    quick_body_items: core::cell::OnceCell<Box<[QuickBody]>>,
 }
 
 impl PreparedProgram {
@@ -724,6 +735,7 @@ impl PreparedProgram {
                 .map(Vec::len)
                 .sum::<usize>()
             + self.direct_call_items.len() * size_of::<Option<DirectCall>>()
+            + self.count_quick_bytes()
             + self.constant_values.capacity() * size_of::<ScriptValue>()
             + self
                 .constant_values
@@ -1136,6 +1148,8 @@ fn prepare_bytecode(
         place_counts,
         has_run: Cell::new(false),
         kept_run: Cell::new(None),
+        quick_code: core::cell::OnceCell::new(),
+        quick_body_items: core::cell::OnceCell::new(),
     }
 }
 
@@ -2366,6 +2380,37 @@ enum OutputTarget<'run> {
     OutputBuffer(Vec<u8>),
 }
 
+/// These values; `None` when a variable has none, or a memory limit is
+/// near.
+pub(crate) fn read_given_arguments<HostKind: EvalHost + ?Sized>(
+    eval_host: &mut HostKind,
+    given_items: &[GivenArgument<'_>],
+) -> Option<Vec<ScriptValue>> {
+    let mut argument_values = Vec::with_capacity(given_items.len());
+    for given_item in given_items {
+        argument_values.push(match *given_item {
+            GivenArgument::WrittenValue(written_value) => written_value.clone(),
+            GivenArgument::WholeNumber(whole_number) => ScriptValue::IntegerNumber(whole_number),
+            GivenArgument::ScopeVariable {
+                slot_index,
+                is_shared,
+            } => match eval_host.read_scope_value(slot_index, is_shared) {
+                Ok(ScriptValue::NoValue) | Err(_) => return None,
+                Ok(argument_value) => argument_value,
+            },
+        });
+    }
+    Some(argument_values)
+}
+
+/// A value for [`EvalHost::call_host_values`].
+#[derive(Clone, Copy)]
+pub(crate) enum GivenArgument<'given> {
+    WrittenValue(&'given ScriptValue),
+    WholeNumber(i64),
+    ScopeVariable { slot_index: u32, is_shared: bool },
+}
+
 /// The interpreter that runs code from `eval` (or calls one of its
 /// functions), as that code sees it.
 pub(crate) trait EvalHost {
@@ -2399,6 +2444,17 @@ pub(crate) trait EvalHost {
     fn take_host_messages(&mut self) -> Vec<(i64, String)> {
         Vec::new()
     }
+    /// [`EvalHost::call_host_function`] with these values; `None`, with
+    /// nothing done, when a variable has none.
+    fn call_host_values(
+        &mut self,
+        lower_name: &[u8],
+        given_items: &[GivenArgument<'_>],
+        call_rule: CallRule,
+    ) -> Option<Result<ScriptValue, InstructionFailure>> {
+        let argument_values = read_given_arguments(self, given_items)?;
+        Some(self.call_host_function(lower_name, argument_values, call_rule))
+    }
     /// Puts the variables of the scope that runs the code into
     /// `slot_cells`, by slot ([`ScriptValue::NoValue`] for none yet): those
     /// in `shared_slots`, or all of them. They come back when the code
@@ -2413,6 +2469,23 @@ pub(crate) trait EvalHost {
         &mut self,
         shared_slots: Option<&[u32]>,
         slot_cells: &mut [ScriptValue],
+    ) -> Result<(), InstructionFailure>;
+    /// Where the whole number of a variable of the scope is, or of its
+    /// reference; a variable with no such value has no place.
+    fn find_scope_number(&mut self, slot_index: u32) -> SlotPlace;
+    /// A copy of the value of a variable of the scope, or with `is_shared`
+    /// its reference, which it has from then on;
+    /// [`ScriptValue::NoValue`], and no reference, when it has no value.
+    fn read_scope_value(
+        &mut self,
+        slot_index: u32,
+        is_shared: bool,
+    ) -> Result<ScriptValue, InstructionFailure>;
+    /// Gives a variable of the scope, or its reference, a value.
+    fn write_scope_value(
+        &mut self,
+        slot_index: u32,
+        new_value: ScriptValue,
     ) -> Result<(), InstructionFailure>;
     /// Whether a variable of the scope that runs the code, which has
     /// `variable_count` slots, is a reference, or may be.
@@ -12356,7 +12429,7 @@ impl<'run> ScriptInterpreter<'run> {
             } => {
                 let code_value = self.read_operand_value(code_operand)?;
                 let eval_value = self.run_arriving_code(
-                    CodeSource::EvalCode(&code_value),
+                    CodeSource::EvalCode(view_argument(&code_value)),
                     (frame_index, file_index),
                     line_number,
                 )?;
@@ -14777,6 +14850,24 @@ impl<'run> ScriptInterpreter<'run> {
             file_name: &running_file.file_name,
             file_path: &running_file.canonical_path,
             line_number,
+            site_number: 0,
+        };
+        let code_source = match code_source {
+            CodeSource::EvalCode(ValueView::TextBytes(code_bytes)) => {
+                match find_quick_value(
+                    self,
+                    &shared_world,
+                    random_seed,
+                    code_bytes,
+                    &eval_place,
+                    &variable_names,
+                )? {
+                    QuickAnswer::GivenValue(given_value) => return Ok(given_value),
+                    QuickAnswer::KeptCode(kept_program) => CodeSource::KeptCode(kept_program),
+                    QuickAnswer::NewCode => code_source,
+                }
+            }
+            _ => code_source,
         };
         let eval_outcome = run_eval_in(
             self,
@@ -19123,7 +19214,10 @@ const MOST_SEARCHED_NAMES: usize = 64;
 /// What arrives while the script runs: the code of an `eval`, or a file
 /// an include with a worked-out path names (the path, and the word).
 pub(crate) enum CodeSource<'source> {
-    EvalCode(&'source ScriptValue),
+    /// Code that [`find_quick_value`] did not find.
+    EvalCode(ValueView<'source>),
+    /// Code that [`find_quick_value`] found, and could not run.
+    KeptCode(Rc<PreparedProgram>),
     IncludedFile(&'source ScriptValue, IncludeKind),
 }
 
@@ -19132,6 +19226,8 @@ pub(crate) struct EvalPlace<'place> {
     pub(crate) file_name: &'place str,
     pub(crate) file_path: &'place str,
     pub(crate) line_number: u32,
+    /// A number only this file and line have; 0 for none known.
+    pub(crate) site_number: usize,
 }
 
 /// What the code `eval` ran leaves.
@@ -19163,40 +19259,20 @@ pub(crate) fn run_eval_in(
 ) -> Result<EvalOutcome, InstructionFailure> {
     let variable_count = scope_names.count_names();
     let is_script_scope = eval_host.is_script_running();
-    // A function the code calls may link the script's own variables.
-    let is_linked = {
-        let shared_world = shared_world.borrow();
-        is_script_scope && shared_world.links_globals
-            || shared_world.makes_references && eval_host.has_references(variable_count)
-    };
+    let is_linked = is_scope_linked(eval_host, shared_world, scope_names);
     let mut value_buffer = ValueBuffer::default();
     let notice_list = NoticeList::default();
     // The include's word and file, for a stack trace.
     let mut include_frame = None;
     let (prepared_program, value_when_none) = 'find_program: {
         match code_source {
-            CodeSource::EvalCode(code_value) => {
-                let code_bytes =
-                    format_value(view_argument(code_value), &mut value_buffer, &notice_list);
+            CodeSource::EvalCode(code_view) => {
+                let code_bytes = format_value(code_view, &mut value_buffer, &notice_list);
                 // PHP gives `false` for no code at all.
                 if code_bytes.is_empty() {
                     return Ok(create_plain_outcome(ScriptValue::BooleanValue(false)));
                 }
-                let eval_spot = EvalSpot {
-                    file_name: eval_place.file_name,
-                    file_path: eval_place.file_path,
-                    line_number: eval_place.line_number,
-                    scope_names,
-                    is_linked,
-                };
-                // The same text at the same place was read before.
-                let kept_program = shared_world
-                    .borrow_mut()
-                    .eval_code
-                    .find_code(code_bytes, eval_spot);
-                if let Some(kept_program) = kept_program {
-                    break 'find_program (kept_program, ScriptValue::NullValue);
-                }
+                let eval_spot = create_eval_spot(eval_place, scope_names, is_linked);
                 let (code_names, name_length) = name_eval_code(eval_place);
                 let (code_name, code_path) = code_names.split_at(name_length);
                 let prepared_program = read_new_code(
@@ -19220,6 +19296,7 @@ pub(crate) fn run_eval_in(
                 );
                 (prepared_program, ScriptValue::NullValue)
             }
+            CodeSource::KeptCode(kept_program) => (kept_program, ScriptValue::NullValue),
             CodeSource::IncludedFile(path_value, include_kind) => {
                 let included_code = find_included_code(
                     shared_world,
@@ -19300,22 +19377,7 @@ pub(crate) fn run_eval_in(
         let give_result = eval_host.map_or(Ok(()), |eval_host| {
             eval_host.give_scope_slots(shared_slot_items, &mut left_cells[..variable_count])
         });
-        run_result.map_err(|run_stop| match run_stop {
-            // The `eval` (or include) is a frame of the stack trace.
-            RunStop::PhpFatal(mut fatal_report) => {
-                if fatal_report.added_level != u32::MAX {
-                    fatal_report.frame_items.push(TraceFrame {
-                        call_place: Some((
-                            String::from(eval_place.file_path),
-                            eval_place.line_number,
-                        )),
-                        call_text: describe_eval_frame(include_frame),
-                    });
-                }
-                InstructionFailure::RunStopped(RunStop::PhpFatal(fatal_report))
-            }
-            run_stop => InstructionFailure::RunStopped(run_stop),
-        })?;
+        run_result.map_err(|run_stop| add_eval_frame(run_stop, eval_place, include_frame))?;
         flush_result.map_err(InstructionFailure::RunStopped)?;
         give_result?;
         // The variables the code made, by name.
@@ -19353,6 +19415,99 @@ pub(crate) fn run_eval_in(
         left_values,
         message_items: Vec::new(),
     })
+}
+
+/// What [`find_quick_value`] found.
+pub(crate) enum QuickAnswer {
+    /// It ran, and gave this.
+    GivenValue(ScriptValue),
+    /// It was read before, and has to run in an interpreter.
+    KeptCode(Rc<PreparedProgram>),
+    NewCode,
+}
+
+/// Runs the code of an `eval` that was read before with no interpreter, if
+/// it can ([`quick_bodies`]).
+#[inline]
+pub(crate) fn find_quick_value(
+    eval_host: &mut dyn EvalHost,
+    shared_world: &Rc<RefCell<SharedWorld>>,
+    random_seed: u64,
+    code_bytes: &[u8],
+    eval_place: &EvalPlace<'_>,
+    scope_names: &Rc<ScopeNames>,
+) -> Result<QuickAnswer, InstructionFailure> {
+    let is_linked = is_scope_linked(eval_host, shared_world, scope_names);
+    let kept_program = shared_world.borrow_mut().eval_code.find_code(
+        code_bytes,
+        create_eval_spot(eval_place, scope_names, is_linked),
+    );
+    let Some(kept_program) = kept_program else {
+        return Ok(QuickAnswer::NewCode);
+    };
+    let quick_value = quick_bodies::run_quick_code(
+        eval_host,
+        shared_world,
+        random_seed,
+        &kept_program,
+        scope_names.count_names() as u32,
+    )
+    .map_err(|run_stop| add_eval_frame(run_stop, eval_place, None))?;
+    Ok(match quick_value {
+        Some(quick_value) => QuickAnswer::GivenValue(quick_value),
+        None => QuickAnswer::KeptCode(kept_program),
+    })
+}
+
+/// Whether code that arrives in this scope looks for a reference in the
+/// scope's variables.
+fn is_scope_linked(
+    eval_host: &mut dyn EvalHost,
+    shared_world: &RefCell<SharedWorld>,
+    scope_names: &ScopeNames,
+) -> bool {
+    let shared_world = shared_world.borrow();
+    // A function the code calls may link the script's own variables.
+    shared_world.links_globals && eval_host.is_script_running()
+        || shared_world.makes_references && eval_host.has_references(scope_names.count_names())
+}
+
+fn create_eval_spot<'spot>(
+    eval_place: &EvalPlace<'spot>,
+    scope_names: &'spot Rc<ScopeNames>,
+    is_linked: bool,
+) -> EvalSpot<'spot> {
+    EvalSpot {
+        file_name: eval_place.file_name,
+        file_path: eval_place.file_path,
+        line_number: eval_place.line_number,
+        site_number: eval_place.site_number,
+        scope_names,
+        is_linked,
+    }
+}
+
+/// The failure of code that arrived: the `eval` (or include) is a frame of
+/// the stack trace.
+#[cold]
+#[inline(never)]
+fn add_eval_frame(
+    run_stop: RunStop,
+    eval_place: &EvalPlace<'_>,
+    include_frame: Option<(&str, Rc<str>)>,
+) -> InstructionFailure {
+    match run_stop {
+        RunStop::PhpFatal(mut fatal_report) => {
+            if fatal_report.added_level != u32::MAX {
+                fatal_report.frame_items.push(TraceFrame {
+                    call_place: Some((String::from(eval_place.file_path), eval_place.line_number)),
+                    call_text: describe_eval_frame(include_frame),
+                });
+            }
+            InstructionFailure::RunStopped(RunStop::PhpFatal(fatal_report))
+        }
+        run_stop => InstructionFailure::RunStopped(run_stop),
+    }
 }
 
 /// What an include finds ([`find_included_code`]).
@@ -19710,9 +19865,17 @@ pub(crate) fn call_eval_function(
     eval_host: &mut dyn EvalHost,
     shared_world: &Rc<RefCell<SharedWorld>>,
     random_seed: u64,
-    (eval_place, argument_values): (u32, Vec<ScriptValue>),
+    (eval_place, mut argument_values): (u32, Vec<ScriptValue>),
     call_rule: CallRule,
 ) -> Result<ScriptValue, InstructionFailure> {
+    if let Some(given_value) = run_quick_function(
+        shared_world,
+        eval_place,
+        argument_values.len() as u32,
+        &mut argument_values,
+    ) {
+        return Ok(given_value);
+    }
     let (prepared_program, function_index) = {
         let shared_world = shared_world.borrow();
         let eval_function = &shared_world.eval_functions.function_items[eval_place as usize];
@@ -20094,6 +20257,40 @@ impl EvalHost for ScriptInterpreter<'_> {
                 .any(|&slot_index| self.slot_cells[slot_index as usize].is_reference()),
         } {
             crate::reference_blocks::note_link();
+        }
+        Ok(())
+    }
+
+    fn find_scope_number(&mut self, slot_index: u32) -> SlotPlace {
+        quick_bodies::find_slot_number(&mut self.slot_cells[slot_index as usize])
+    }
+
+    fn read_scope_value(
+        &mut self,
+        slot_index: u32,
+        is_shared: bool,
+    ) -> Result<ScriptValue, InstructionFailure> {
+        match &mut self.slot_cells[slot_index as usize] {
+            ScriptValue::NoValue => Ok(ScriptValue::NoValue),
+            scope_cell if is_shared => shared_steps::share_cell(scope_cell),
+            ScriptValue::SharedValue(shared_value) => {
+                read_item(shared_value.find_value()).ok_or_else(create_text_failure)
+            }
+            scope_cell => Ok(scope_cell.clone()),
+        }
+    }
+
+    fn write_scope_value(
+        &mut self,
+        slot_index: u32,
+        new_value: ScriptValue,
+    ) -> Result<(), InstructionFailure> {
+        match &self.slot_cells[slot_index as usize] {
+            ScriptValue::SharedValue(shared_value) => {
+                let shared_value = shared_value.clone();
+                shared_value.replace_value(create_item(new_value).ok_or_else(create_text_failure)?);
+            }
+            _ => self.slot_cells[slot_index as usize] = new_value,
         }
         Ok(())
     }

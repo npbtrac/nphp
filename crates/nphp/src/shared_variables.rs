@@ -287,8 +287,8 @@ pub struct SharedScope {
     call_items: Vec<SharingCall>,
     /// Those a `foreach` by reference goes over.
     walked_slots: VariableSet,
-    /// Whether the code links one to something other than a variable of the
-    /// scope, as `$list[0] = &$given;` and `static $given;` do, or gives one
+    /// Whether the code links one to something, as `$other = &$given;`,
+    /// `$list[0] = &$given;` and `static $given;` do, or gives one
     /// to a function that is only known when the call runs: that one needs
     /// a reference of its own.
     links_others: bool,
@@ -766,12 +766,11 @@ fn collect_shared_slots(
                 ..
             } = script_expression
             {
+                // `$given = &$given;` as well.
+                shared_scope.links_others = true;
                 for shared_target in [assign_target, source_target] {
-                    match shared_target {
-                        AssignTarget::VariableSlot(variable_slot) => {
-                            shared_scope.shared_slots.insert(*variable_slot);
-                        }
-                        _ => shared_scope.links_others = true,
+                    if let AssignTarget::VariableSlot(variable_slot) = shared_target {
+                        shared_scope.shared_slots.insert(*variable_slot);
                     }
                 }
             }
