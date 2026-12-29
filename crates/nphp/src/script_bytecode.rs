@@ -19008,10 +19008,12 @@ pub const MOST_REFILLED_PLACES: u32 = 64;
 
 /// The variable the array made in `target_slot` goes to, and how many of
 /// the instructions, from the one after [`CodeInstruction::StartArray`],
-/// add its elements before; `None` when one does anything else or reads
-/// that variable.
+/// add its elements before; `None` when one does anything else, reads
+/// that variable or has a key written in the script that gives a message
+/// (`1.5 => ...`, `null => ...`).
 pub fn find_remade_array(
     instruction_items: &[CodeInstruction],
+    constant_items: &[ScriptConstant],
     target_slot: u32,
 ) -> Option<(u32, usize)> {
     let mut add_count = 0;
@@ -19019,8 +19021,16 @@ pub fn find_remade_array(
         match *instruction_items.get(add_count)? {
             CodeInstruction::AddElement {
                 target_slot: element_target,
+                key_operand,
                 ..
-            } if element_target == target_slot => add_count += 1,
+            } if element_target == target_slot
+                && key_operand.is_none_or(|key_operand| {
+                    matches!(key_operand, ValueOperand::SlotValue(_))
+                        || find_written_key(key_operand, constant_items).is_some()
+                }) =>
+            {
+                add_count += 1
+            }
             CodeInstruction::MoveValue {
                 target_slot: kept_slot,
                 source_slot,
@@ -19034,6 +19044,33 @@ pub fn find_remade_array(
             if source_operand == kept_operand || key_operand == Some(kept_operand))
     });
     (!reads_kept).then_some((kept_slot, add_count))
+}
+
+/// How many bytes the last key there is, `9223372036854775807`, has as a
+/// string: one of another length is not that key.
+pub const LAST_KEY_LENGTH: usize = i64::MAX.ilog10() as usize + 1;
+
+/// The key an operand written in the script is, when it is one with no
+/// message: a whole number or a string.
+pub fn find_written_key(
+    key_operand: ValueOperand,
+    constant_items: &[ScriptConstant],
+) -> Option<ArrayKey<'_>> {
+    match key_operand {
+        ValueOperand::ConstantValue(key_number) => Some(ArrayKey::WholeNumber(key_number)),
+        ValueOperand::ConstantItem(constant_index) => {
+            match constant_items.get(constant_index as usize)? {
+                ScriptConstant::IntegerNumber(key_number) => {
+                    Some(ArrayKey::WholeNumber(*key_number))
+                }
+                ScriptConstant::TextBytes(key_bytes) => {
+                    Some(crate::value_rules::find_text_key(key_bytes))
+                }
+                _ => None,
+            }
+        }
+        ValueOperand::SlotValue(_) => None,
+    }
 }
 
 /// The [`ArrayRefill`] of the instructions after the copy at `copy_index`:

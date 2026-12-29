@@ -453,3 +453,66 @@ fn run_many_calls_by_name_quickly() {
         "took {spent_time:?}"
     );
 }
+
+/// An array written in the script goes to its variable whole, at the end:
+/// a handler of a warning one of its elements gives, or a function for
+/// the end after an error half way, sees the array the variable held.
+/// `comparison/same_output/warned_arrays.php` checks more of these
+/// against PHP itself.
+#[test]
+fn show_old_array_while_new_one_is_made() {
+    check_answers(&[
+        (
+            "old-array-unset-value",
+            &[(
+                "main.php",
+                "<?php\nset_error_handler(function ($level_value, $message_text) { global $kept_array; echo 'E', count($kept_array), ' '; return true; });\n$kept_array = [];\nfor ($turn = 0; $turn < 3; $turn++) { $kept_array = [$turn, $never_set, 1]; echo count($kept_array), ' '; }\nfor ($turn = 0; $turn < 2; $turn++) { $kept_array = ['one' => $turn, 'two' => $never_set]; echo count($kept_array), ' '; }\n",
+            )],
+            (0, "E0 3 E3 3 E3 3 E3 2 E2 2 ", ""),
+        ),
+        (
+            "old-array-float-key",
+            &[(
+                "main.php",
+                "<?php\nset_error_handler(function ($level_value, $message_text) { global $kept_array; echo 'E', count($kept_array), ' '; return true; });\n$kept_array = [];\nfor ($turn = 0; $turn < 3; $turn++) { $kept_array = ['one' => $turn, 1.5 => $turn]; echo count($kept_array), ' '; }\nfor ($turn = 0; $turn < 2; $turn++) { $kept_array = ['one' => $turn, null => $turn, 'two' => 1]; echo count($kept_array), ' '; }\n",
+            )],
+            (0, "E0 2 E2 2 E2 2 E2 3 E3 3 ", ""),
+        ),
+        (
+            "old-array-last-number-key",
+            &[(
+                "main.php",
+                "<?php\nregister_shutdown_function(function () { echo $GLOBALS['kept_array']['one']; });\n$last_key = PHP_INT_MAX - 2;\nfor ($turn = 0; $turn < 3; $turn++) { $last_key++; $kept_array = ['one' => $turn, $last_key => 2, 3]; echo count($kept_array), ' '; }\n",
+            )],
+            (
+                255,
+                "3 \nFatal error: Uncaught Error: Cannot add element to the array as the next element is already occupied in ROOT/main.php:4\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 4\n0",
+                "",
+            ),
+        ),
+        (
+            "old-array-last-text-key",
+            &[(
+                "main.php",
+                "<?php\nregister_shutdown_function(function () { echo $GLOBALS['kept_array']['one']; });\nfor ($turn = 5; $turn < 8; $turn++) { $last_key = '922337203685477580' . $turn; $kept_array = ['one' => $turn, $last_key => 2, 3]; echo count($kept_array), ' '; }\n",
+            )],
+            (
+                255,
+                "3 3 \nFatal error: Uncaught Error: Cannot add element to the array as the next element is already occupied in ROOT/main.php:3\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 3\n6",
+                "",
+            ),
+        ),
+        (
+            "old-array-last-written-key",
+            &[(
+                "main.php",
+                "<?php\nregister_shutdown_function(function () { echo $GLOBALS['kept_array']['one']; });\n$kept_array = ['one' => 'old', 'two' => 1, 'three' => 2];\n$made_key = 'two';\n$kept_array = ['one' => 'new', $made_key => 1, 9223372036854775807 => 2, 3];\n",
+            )],
+            (
+                255,
+                "\nFatal error: Uncaught Error: Cannot add element to the array as the next element is already occupied in ROOT/main.php:5\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 5\nold",
+                "",
+            ),
+        ),
+    ]);
+}

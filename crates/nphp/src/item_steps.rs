@@ -23,6 +23,8 @@ use crate::item_crossing::{
     create_item, create_key_text, is_same_key, put_item, read_item, read_key_text, take_item,
 };
 use crate::php_messages::NoticeList;
+#[cfg(not(nphp_runtime))]
+use crate::script_bytecode::LAST_KEY_LENGTH;
 use crate::script_bytecode::{CodeInstruction, NO_RESULT_SLOT, StoredOperand, ValueOperand};
 use crate::script_program::ScriptConstant;
 use crate::script_value::SplitValue;
@@ -2475,6 +2477,7 @@ pub(super) fn run_item_quickly(
                     .then(|| {
                         remake_array(
                             slot_cells,
+                            constant_values,
                             target_slot,
                             (step_items, next_index),
                             array_shape,
@@ -2714,18 +2717,28 @@ fn spread_items(
 #[cfg_attr(not(nphp_borrows_lists), inline(always))]
 fn remake_array(
     slot_cells: &mut [ScriptValue],
+    constant_values: ConstantValues<'_>,
     target_slot: u32,
     (step_items, next_index): (&[RunInstruction], usize),
     array_shape: (bool, usize),
 ) -> Option<ArrayValue> {
     let step_items = step_items.get(next_index..)?;
-    let is_plain_key = |key_operand: ValueOperand| match key_operand {
-        ValueOperand::SlotValue(key_slot) => matches!(
-            slot_cells[key_slot as usize],
-            ScriptValue::IntegerNumber(_) | ScriptValue::TextString(_)
-        ),
-        _ => true,
+    // Whether a key may be the last there is, of one with no message.
+    let check_last_key = |key_operand: ValueOperand| {
+        let key_value = match key_operand {
+            ValueOperand::ConstantValue(key_number) => return Some(key_number == i64::MAX),
+            ValueOperand::SlotValue(key_slot) => &slot_cells[key_slot as usize],
+            ValueOperand::ConstantItem(key_index) => &constant_values[key_index as usize],
+        };
+        match key_value {
+            ScriptValue::IntegerNumber(key_number) => Some(*key_number == i64::MAX),
+            ScriptValue::TextString(key_text) => {
+                Some(key_text.find_bytes().len() == LAST_KEY_LENGTH)
+            }
+            _ => None,
+        }
     };
+    let mut has_last_key = false;
     let mut step_index = 0;
     let kept_slot = loop {
         match *step_items.get(step_index)? {
@@ -2735,9 +2748,16 @@ fn remake_array(
                 key_operand,
                 ..
             }) if element_target == target_slot
-                && key_operand.is_none_or(is_plain_key)
                 && !matches!(source_operand, ValueOperand::SlotValue(source_slot)
-                    if matches!(slot_cells[source_slot as usize], ScriptValue::NoValue)) => {}
+                    if matches!(slot_cells[source_slot as usize], ScriptValue::NoValue)) =>
+            {
+                match key_operand {
+                    Some(key_operand) => has_last_key |= check_last_key(key_operand)?,
+                    // An element with no key after the last one is an error.
+                    None if has_last_key => return None,
+                    None => {}
+                }
+            }
             RunInstruction::ItemStep(CodeInstruction::MoveValue {
                 target_slot: kept_slot,
                 source_slot,

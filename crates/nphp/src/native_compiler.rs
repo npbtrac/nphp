@@ -61,11 +61,12 @@ use crate::scope_names::ScopeNames;
 use crate::script_bytecode::{
     AskedPlace, BytecodeProgram, CallFailure, ChangedCopy, ClosureStep, CodeInstruction,
     FRAME_MEMORY_SIZE, FrameLayout, GLOBAL_FRAME, InlineSite, InstructionPlace, JOINED_PART_COUNT,
-    MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand, PlaceItem, SHORT_ARGUMENT_COUNT, STRICT_CALL_BIT,
-    SetVariableMap, SharingSource, StoredOperand, ValueOperand, WholeCast, compile_bytecode,
-    find_added_slot, find_array_refill, find_changed_copy, find_character_jump, find_jump_target,
-    find_once_read_texts, find_remade_array, find_set_variables, find_whole_cast,
-    find_written_slot, list_operands, list_shown_slots, replace_operand, view_constant,
+    LAST_KEY_LENGTH, MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand, PlaceItem, SHORT_ARGUMENT_COUNT,
+    STRICT_CALL_BIT, SetVariableMap, SharingSource, StoredOperand, ValueOperand, WholeCast,
+    compile_bytecode, find_added_slot, find_array_refill, find_changed_copy, find_character_jump,
+    find_jump_target, find_once_read_texts, find_remade_array, find_set_variables, find_whole_cast,
+    find_written_key, find_written_slot, list_operands, list_shown_slots, replace_operand,
+    view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{NameMap, ScriptConstant, ScriptProgram, describe_shared_argument};
@@ -11516,8 +11517,9 @@ impl NativeCompiler<'_> {
 
     /// The address in rcx of the variable an array with keys, made in
     /// `target_slot`, goes to, when its elements are added with no message
-    /// and none is read from that variable ([`find_remade_array`]): the new
-    /// array may then take the block of the one there. 0 otherwise.
+    /// or error and none is read from that variable
+    /// ([`find_remade_array`]): the new array may then take the block of
+    /// the one there. 0 otherwise.
     fn emit_remade_address(
         &mut self,
         bytecode_program: &BytecodeProgram,
@@ -11530,9 +11532,11 @@ impl NativeCompiler<'_> {
             return;
         };
         let instruction_items = &bytecode_program.block_items[block_index].instruction_items;
-        let Some((kept_slot, add_count)) =
-            find_remade_array(&instruction_items[start_index + 1..], target_slot)
-        else {
+        let Some((kept_slot, add_count)) = find_remade_array(
+            &instruction_items[start_index + 1..],
+            &bytecode_program.constant_items,
+            target_slot,
+        ) else {
             return;
         };
         // A jump into the steps would find the variable with no value.
@@ -11542,8 +11546,30 @@ impl NativeCompiler<'_> {
         {
             return;
         }
+        // An element with no key after the last key there is is an error.
+        let find_key_operand = |add_step: &CodeInstruction| match *add_step {
+            CodeInstruction::AddElement { key_operand, .. } => key_operand,
+            _ => None,
+        };
+        let add_steps = &instruction_items[add_range];
+        let followed_count = add_steps
+            .iter()
+            .rposition(|add_step| find_key_operand(add_step).is_none())
+            .unwrap_or(0);
+        let has_last_key = add_steps[..followed_count]
+            .iter()
+            .filter_map(find_key_operand)
+            .any(|key_operand| {
+                matches!(
+                    find_written_key(key_operand, &bytecode_program.constant_items),
+                    Some(ArrayKey::WholeNumber(i64::MAX))
+                )
+            });
+        if has_last_key {
+            return;
+        }
         let none_label = self.code_assembler.create_label();
-        for add_step in &instruction_items[add_range] {
+        for (add_index, add_step) in add_steps.iter().enumerate() {
             let CodeInstruction::AddElement {
                 source_operand,
                 key_operand,
@@ -11560,12 +11586,34 @@ impl NativeCompiler<'_> {
             }
             if let Some(ValueOperand::SlotValue(key_slot)) = key_operand {
                 let key_tag = find_tag_field(self.slot_base, key_slot);
+                let key_field = find_cell_field(self.slot_base, key_slot);
+                let is_followed = add_index < followed_count;
                 let plain_label = self.code_assembler.create_label();
+                let number_label = self.code_assembler.create_label();
                 let assembler = &mut self.code_assembler;
                 assembler.emit_compare_byte(key_tag, INTEGER_TAG);
-                assembler.emit_jump_if(EQUAL_CONDITION, plain_label);
+                assembler.emit_jump_if(EQUAL_CONDITION, number_label);
                 assembler.emit_compare_byte(key_tag, TEXT_TAG);
                 assembler.emit_jump_if(NOT_EQUAL_CONDITION, none_label);
+                if is_followed {
+                    // A string as long as the last key may be that key.
+                    assembler.emit_load_memory(RAX_REGISTER, key_field);
+                    // cmp dword [rax+TEXT_LENGTH_OFFSET], imm8
+                    assembler.emit_bytes(&[
+                        0x83,
+                        0x78,
+                        TEXT_LENGTH_OFFSET as u8,
+                        LAST_KEY_LENGTH as u8,
+                    ]);
+                    assembler.emit_jump_if(EQUAL_CONDITION, none_label);
+                    assembler.emit_jump(plain_label);
+                }
+                assembler.place_label(number_label);
+                if is_followed {
+                    assembler.emit_load_constant(RAX_REGISTER, i64::MAX);
+                    assembler.emit_compare_memory(RAX_REGISTER, key_field);
+                    assembler.emit_jump_if(EQUAL_CONDITION, none_label);
+                }
                 assembler.place_label(plain_label);
             }
         }
@@ -11581,7 +11629,9 @@ impl NativeCompiler<'_> {
     /// the one an earlier turn made of the same array and nothing else
     /// uses it (`nphp_refill_array`). The values are then written where
     /// they are, and no array is made or freed. The variable has no value
-    /// until the array is moved back to it; nothing reads it before.
+    /// until the array is moved back to it; nothing reads it before: when
+    /// one of the values is of a variable with no value, which gives PHP's
+    /// warning, the array is not taken.
     fn emit_array_refill(
         &mut self,
         bytecode_program: &BytecodeProgram,
@@ -11639,6 +11689,25 @@ impl NativeCompiler<'_> {
             },
         );
         let call_label = self.code_assembler.create_label();
+        // A handler of the warning may read the variable.
+        let mut checked_slots = Vec::new();
+        for fill_step in &instruction_items[copy_index + 1..move_index] {
+            if let CodeInstruction::SetPlace {
+                source_operand: ValueOperand::SlotValue(source_slot),
+                ..
+            } = *fill_step
+                && source_slot < self.frame_variable_count
+                && !self.is_surely_set(source_slot)
+                && !checked_slots.contains(&source_slot)
+            {
+                checked_slots.push(source_slot);
+                const _: () = assert!(UNSET_TAG == 0);
+                self.code_assembler
+                    .emit_compare_byte_zero(find_tag_field(self.slot_base, source_slot));
+                self.code_assembler
+                    .emit_jump_if(EQUAL_CONDITION, store_label);
+            }
+        }
         let assembler = &mut self.code_assembler;
         assembler.emit_compare_byte(kept_tag, ARRAY_TAG);
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, store_label);

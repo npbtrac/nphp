@@ -475,9 +475,11 @@ can call one, by its name or by a name worked out while it runs.
   (`SPARE_CELL_FIELD`). An array written with keys
   (`$pair = [$name => 1, 'last' => $size];`) takes the block of the one
   its variable held in the same way, when its elements are added with no
-  message. A call that leaves the quick way does so with the
-  old array still whole. Nothing is kept from one call to the next, so
-  this is no cache and takes no memory.
+  message or error: a handler may read the variable, and must see the old
+  array until the new one is whole (`same_output/warned_arrays.php`). A
+  call that leaves the quick way does so with the old array still whole.
+  Nothing is kept from one call to the next, so this is no cache and
+  takes no memory.
 - **A result that is only looked into is not made.** In
   `$keys = array_keys($items); echo $keys[$place], count($keys);` nothing
   needs the array: the answers are worked out from `$items`. When a script

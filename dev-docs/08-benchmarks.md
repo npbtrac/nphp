@@ -474,7 +474,9 @@ Every part still misses its time goals. What the round did:
   when that array is the one an earlier turn made of the same one (the
   same keys at the same places, of at most 64) and nothing else uses it:
   no array is made and none is freed. The values are worked out before
-  the array is taken, as PHP's order of warnings asks. `array-literals`
+  the array is taken, as PHP's order of warnings asks, and it is not
+  taken when one of them is of a variable with no value: the handler of
+  that warning may read the variable. `array-literals`
   ran 4,785 instructions a turn in interpreter mode and runs 2,774; a
   compiled program ran 2,260 and runs 1,510.
 - **`$list = []` keeps the room of a list** nothing else uses, up to 64
