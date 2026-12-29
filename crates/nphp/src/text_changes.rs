@@ -45,6 +45,54 @@ const fn finds_ends(part_number: i64) -> (bool, bool) {
     )
 }
 
+/// The usual calls of the functions that loops call most, of short strings:
+/// before the general way reads the call's values into a list. Gives
+/// `make_text` back, with nothing done, for any other call.
+#[inline(always)]
+pub(crate) fn run_short_change<'value, Place: TextPlace>(
+    (part_number, argument_count): (i64, u32),
+    read_argument: &impl Fn(u32) -> ValueView<'value>,
+    make_text: Place,
+) -> Result<Option<ItemValue>, Place> {
+    let read_text = |argument_index: u32| match read_argument(argument_index) {
+        ValueView::TextBytes(text_bytes) => Some(text_bytes),
+        _ => None,
+    };
+    match (part_number, argument_count) {
+        (
+            TRIM_BOTH_FUNCTION | TRIM_START_FUNCTION | TRIM_END_FUNCTION | TRIM_END_ALIAS_FUNCTION,
+            1,
+        ) => {
+            if let Some(text_bytes) = read_text(0) {
+                let trimmed_text = trim_ends(text_bytes, finds_ends(part_number), is_usual_space);
+                return Ok(give_text(Some(trimmed_text), make_text));
+            }
+        }
+        (REPLACE_TEXTS_FUNCTION, 3) => {
+            if let (Some(searched_bytes), Some(replacing_bytes), Some(text_bytes)) =
+                (read_text(0), read_text(1), read_text(2))
+            {
+                let mut made_bytes: ReplacedRoom = [0; _];
+                if let Some(made_length) =
+                    replace_once(text_bytes, searched_bytes, replacing_bytes, &mut made_bytes)
+                {
+                    return Ok(give_text(Some(&made_bytes[..made_length]), make_text));
+                }
+            }
+        }
+        (SPLIT_TEXT_FUNCTION, 2) => {
+            if let (Some(&[separator_byte]), Some(text_bytes)) = (read_text(0), read_text(1))
+                && let Some(short_block) = ShortBlock::create_block(text_bytes)
+            {
+                let found_places = short_block.find_byte_places(separator_byte);
+                return Ok(split_short(text_bytes, found_places, make_text).ok());
+            }
+        }
+        _ => {}
+    }
+    Err(make_text)
+}
+
 /// What the function gives, or the error PHP throws. `make_text` makes the
 /// string when it is a part of another; `give_notices` takes the warnings
 /// while an array's elements are converted. With a constant for the number,
@@ -63,9 +111,7 @@ pub(crate) fn run_change(
         TRIM_BOTH_FUNCTION | TRIM_START_FUNCTION | TRIM_END_FUNCTION | TRIM_END_ALIAS_FUNCTION => {
             let trimmed_ends = finds_ends(part_number);
             let trimmed_text = match part_reader.find_text(1) {
-                None => trim_ends(first_text, trimmed_ends, |text_byte| {
-                    text_byte <= b' ' && TRIMMED_BYTES >> text_byte & 1 != 0
-                }),
+                None => trim_ends(first_text, trimmed_ends, is_usual_space),
                 Some(&[only_byte]) => {
                     trim_ends(first_text, trimmed_ends, |text_byte| text_byte == only_byte)
                 }
@@ -340,6 +386,12 @@ pub(crate) fn join_lengths(part_length: usize, part_count: usize, other_length: 
         .checked_mul(part_count)
         .and_then(|joined_length| joined_length.checked_add(other_length))
         .map_or(TOO_LONG, |joined_length| joined_length.min(TOO_LONG))
+}
+
+/// Whether `trim` takes a byte away when its call names none.
+#[inline(always)]
+fn is_usual_space(text_byte: u8) -> bool {
+    text_byte <= b' ' && TRIMMED_BYTES >> text_byte & 1 != 0
 }
 
 /// A string without the bytes at its ends that `is_trimmed` tells.

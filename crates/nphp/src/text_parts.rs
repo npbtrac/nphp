@@ -15,7 +15,7 @@ use crate::array_items::{
 };
 use crate::own_arguments::{ArgumentReader, OwnFunction};
 use crate::php_messages::{NoticeList, TextNotice, ValueNotice};
-use crate::text_changes::run_change;
+use crate::text_changes::{run_change, run_short_change};
 use crate::text_maker::{TextMaker, TextPlace, fail_text};
 use crate::text_searches::*;
 use crate::value_rules::*;
@@ -747,6 +747,11 @@ pub(crate) fn run_part_quickly<'value>(
 ) -> Option<ItemValue> {
     let part_number = find_part_number(function_number);
     if is_change_function(part_number) {
+        let make_text =
+            match run_short_change((part_number, argument_count), &read_argument, make_text) {
+                Ok(given_item) => return given_item,
+                Err(make_text) => make_text,
+            };
         let part_views =
             read_parts_quickly::<true>((function_number, argument_count), read_argument)?;
         return run_change_quickly(part_number, &part_views, make_text);

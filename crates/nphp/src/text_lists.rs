@@ -156,6 +156,43 @@ fn count_number_bytes(whole_number: i64) -> usize {
     whole_number.unsigned_abs().max(1).ilog10() as usize + 1 + usize::from(whole_number < 0)
 }
 
+/// `explode` of a short string, with a bit for each place that has the
+/// separator, one byte: every piece is kept.
+#[inline(always)]
+pub(crate) fn split_short(
+    text_bytes: &[u8],
+    found_places: u32,
+    make_text: impl TextPlace,
+) -> GivenItem {
+    let piece_count = found_places.count_ones() as usize + 1;
+    let mut left_places = found_places;
+    let mut piece_start = 0;
+    let mut take_piece = || {
+        let piece_end = (left_places.trailing_zeros() as usize).min(text_bytes.len());
+        let piece_bytes = &text_bytes[piece_start..piece_end];
+        piece_start = piece_end + 1;
+        left_places &= left_places.wrapping_sub(1);
+        piece_bytes
+    };
+    if let Some(spare_list) = make_text.take_spare_list(piece_count) {
+        let first_item = spare_list.find_view().find_items();
+        for piece_index in 0..piece_count {
+            // Safety: the list has as many values.
+            if !unsafe { (*first_item.add(piece_index)).rewrite_text(take_piece()) } {
+                return Err(fail_text());
+            }
+        }
+        return Ok(ItemValue::create_array(spare_list));
+    }
+    let mut list_filler = ListFiller::create_filler(piece_count).ok_or_else(fail_text)?;
+    for _ in 0..piece_count {
+        let piece_item = copy_text(take_piece()).ok_or_else(fail_text)?;
+        // Safety: the list was made for as many.
+        unsafe { list_filler.add_item(piece_item) };
+    }
+    Ok(ItemValue::create_array(list_filler.finish_list()))
+}
+
 /// `explode`, with a separator that isn't empty.
 #[inline(always)]
 pub(crate) fn split_text(

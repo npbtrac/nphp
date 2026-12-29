@@ -542,7 +542,13 @@ those on how alike strings are or sound, `hebrev` and `strip_tags`.
   `$parts = explode(',', $line);`, a compiled program writes the pieces
   over those `$parts` held, when it is a list of as many, nothing else
   uses it and the call doesn't read it; a piece something else uses, or
-  one too short for the new bytes, is made anew.
+  one too short for the new bytes, is made anew. `(int) $parts[1]` keeps
+  nothing of the element once the number is read, so the next call finds
+  the piece free.
+- **Short strings at once.** `str_replace` of one string that is found
+  once, `explode` at one byte and `trim` with no list of bytes look at a
+  string of up to 16 bytes in one read (`trim`: of any length), before the
+  call's values are put in a list as other calls need them.
 - **No string when none is kept.** `(int) str_pad($n, 5, '0')` and
   `trim($line) === $name`: a compiled program casts or compares the bytes
   where they are, as it does for those a function cuts out of a string.
@@ -2213,8 +2219,8 @@ values (epic 20, story 2: `printed_values.php`, `formatted_texts.php`,
 measured, compared, searched and cut (epic 20, story 3:
 `text_searches.php`, `text_tokens.php`, `text_orders.php` and
 `used_parts.php`), strings changed (epic 20, story 4: `text_changes.php`,
-`text_lists.php`, `text_codes.php`, `used_texts.php` and
-`rewritten_texts.php`),
+`text_lists.php`, `text_codes.php`, `used_texts.php`,
+`rewritten_texts.php` and `short_pieces.php`),
 references of variables found by their names (epic 19, story 4:
 `found_references.php`, `found_globals.php`, `found_plain_names.php`,
 `found_shared_values.php`, `global_elements.php`, `link_orders.php`; in

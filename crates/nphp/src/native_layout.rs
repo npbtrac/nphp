@@ -40,9 +40,9 @@ pub const NUMBERS_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x20_0000;
 pub const ARRAYS_RUNTIME_ADDRESS: u64 = NUMBERS_RUNTIME_ADDRESS - 0x10_0000;
 /// Where the runtime's piece for PHP's functions that print a value or
 /// make a string from a format (`runtime/texts_runtime.rs`, epic 20, story
-/// 2) is loaded, in a program that can call one: the 1 MiB below the piece
-/// for arrays.
-pub const TEXTS_RUNTIME_ADDRESS: u64 = ARRAYS_RUNTIME_ADDRESS - 0x10_0000;
+/// 2) is loaded, in a program that can call one: the 2 MiB below the piece
+/// for arrays (it takes more than 1 while it counts for the profile).
+pub const TEXTS_RUNTIME_ADDRESS: u64 = ARRAYS_RUNTIME_ADDRESS - 0x20_0000;
 /// With the count of a call's values the piece for arrays gets: the call's
 /// file has `strict_types`.
 #[allow(dead_code)]

@@ -417,6 +417,54 @@ impl ShortBlock {
     }
 }
 
+/// Room for what [`replace_once`] makes.
+pub(crate) type ReplacedRoom = [u8; 3 * BLOCK_SIZE];
+
+/// Writes a string of at most 16 bytes with `replacing_bytes`, as few, in
+/// the place of `searched_bytes`, and gives how long it is; `None` when they
+/// are in it more than once or not at all, or a string is longer or empty.
+#[inline(always)]
+pub(crate) fn replace_once(
+    text_bytes: &[u8],
+    searched_bytes: &[u8],
+    replacing_bytes: &[u8],
+    made_bytes: &mut ReplacedRoom,
+) -> Option<usize> {
+    let (text_length, searched_length) = (text_bytes.len(), searched_bytes.len());
+    if text_length > BLOCK_SIZE
+        || replacing_bytes.len() > BLOCK_SIZE
+        || searched_length == 0
+        || searched_length > text_length
+    {
+        return None;
+    }
+    let searched_start = SearchedStart::create_start::<false>(searched_bytes);
+    let place_count = text_length - searched_length + 1;
+    let likely_places =
+        searched_start.find_short_places::<false>(text_bytes) & (u32::MAX >> (32 - place_count));
+    let place_offset = likely_places.trailing_zeros() as usize;
+    if !likely_places.is_power_of_two()
+        || !searched_start.is_found_at::<false>(text_bytes, place_offset, searched_bytes)
+    {
+        return None;
+    }
+    // Each block over the bytes of the one before that aren't kept.
+    let rest_place = place_offset + replacing_bytes.len();
+    for (block_offset, block_bytes) in [
+        (0, read_block(text_bytes, 0)),
+        (place_offset, read_block(replacing_bytes, 0)),
+        (
+            rest_place,
+            read_block(text_bytes, place_offset + searched_length),
+        ),
+    ] {
+        let block_place = &mut made_bytes[block_offset..block_offset + BLOCK_SIZE];
+        // Safety: the place has 16 bytes.
+        unsafe { _mm_storeu_si128(block_place.as_mut_ptr().cast(), block_bytes) };
+    }
+    Some(text_length - searched_length + replacing_bytes.len())
+}
+
 /// Gives `visit_place` each place of `searched_bytes`, not empty, in a
 /// string, none of them over another, from the first on, until it gives
 /// `false`.

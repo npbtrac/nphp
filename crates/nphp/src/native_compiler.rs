@@ -935,6 +935,23 @@ fn gives_float(own_number: i64) -> bool {
     )
 }
 
+/// The temporary slot that the instruction before `reader_index` reads an
+/// element into, when one instruction alone reads it
+/// ([`find_once_read_texts`]).
+fn find_read_element(
+    instruction_items: &[CodeInstruction],
+    once_read_items: &[bool],
+    reader_index: usize,
+) -> Option<u32> {
+    let read_index = reader_index.checked_sub(1)?;
+    match instruction_items[read_index] {
+        CodeInstruction::ReadOffset { target_slot, .. } if once_read_items[read_index] => {
+            Some(target_slot)
+        }
+        _ => None,
+    }
+}
+
 /// The number of nphp's own function a [`CodeInstruction::CallFound`]
 /// calls, when the script names it ([`find_called_number`]). `None` for
 /// the script's functions too, and the functions that call another or
@@ -1659,6 +1676,7 @@ pub fn compile_native_program(
         run_file_label: None,
         checked_label_map: BTreeMap::new(),
         own_callee: None,
+        read_element_slot: None,
         uses_names_runtime: false,
         number_use,
         uses_types_runtime: false,
@@ -2264,6 +2282,9 @@ struct NativeCompiler<'program> {
     /// The number of nphp's own function the instruction being written
     /// calls, when the script names it ([`find_own_callee`]).
     own_callee: Option<i64>,
+    /// The temporary slot the instruction before read an element into, when
+    /// only this one reads it ([`find_read_element`]).
+    read_element_slot: Option<u32>,
     /// Whether the code calls a routine of the runtime's piece for names,
     /// which the program then carries.
     uses_names_runtime: bool,
@@ -3323,6 +3344,8 @@ impl NativeCompiler<'_> {
                 continue;
             }
             self.own_callee = find_own_callee(instruction_items, instruction_index);
+            self.read_element_slot =
+                find_read_element(instruction_items, &once_read_items, instruction_index);
             // The keys of the path just read emit nothing: the value
             // held passes them.
             if self.held_value.is_some()
@@ -3789,6 +3812,8 @@ impl NativeCompiler<'_> {
                 continue;
             }
             self.own_callee = find_own_callee(instruction_items, instruction_index);
+            self.read_element_slot =
+                find_read_element(instruction_items, &once_read_items, instruction_index);
             if self.emit_tested_call(bytecode_program, instruction_items, &copy_labels) {
                 self.held_slot = None;
                 joined_index = Some(instruction_index + 1);
@@ -5239,12 +5264,26 @@ impl NativeCompiler<'_> {
                 cast_kind,
                 target_slot,
                 source_operand,
-            } => self.emit_cast(
-                bytecode_program,
-                (block_index, instruction_line),
-                (cast_kind, target_slot, source_operand),
-                operand_lines[0],
-            ),
+            } => {
+                self.emit_cast(
+                    bytecode_program,
+                    (block_index, instruction_line),
+                    (cast_kind, target_slot, source_operand),
+                    operand_lines[0],
+                );
+                // An element made a number: with its string let go of here,
+                // not when the slot is written again, the array has the
+                // only use of it, and `explode` can write over it.
+                let is_read_once = self.read_element_slot.is_some_and(|element_slot| {
+                    element_slot != target_slot
+                        && source_operand == ValueOperand::SlotValue(element_slot)
+                });
+                let is_number = matches!(
+                    cast_kind,
+                    CastKind::IntegerNumber | CastKind::FloatNumber | CastKind::BooleanValue
+                );
+                self.emit_moved_release(source_operand, is_read_once && is_number);
+            }
             CodeInstruction::UnsetSlot {
                 variable_slot,
                 keeps_room,
