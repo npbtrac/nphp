@@ -3,7 +3,7 @@
 
 use crate::array_items::ItemValue;
 use crate::closure_blocks::{ClosureValue, ClosureView};
-use crate::native_layout::{CALLED_CLOSURE_ADDRESS, EVAL_CLOSURE_ADDRESS, REFERENCE_TAG, UNSET_TAG};
+use crate::native_layout::{ASKED_SHARING_ADDRESS, ASKED_SHARING_COUNT, CALLED_CLOSURE_ADDRESS, EVAL_CLOSURE_ADDRESS, REFERENCE_TAG, UNSET_TAG};
 use crate::php_messages::{E_WARNING, ThrownClass};
 use crate::reference_blocks::{AskedUse, ReferenceValue, SpreadSharing, find_unbuilt_text};
 use crate::value_cells::{
@@ -56,9 +56,24 @@ fn find_sharing_bytes(function_number: i64) -> Option<FoundSharing> {
     if function_number < EVAL_FUNCTION_BASE {
         return None;
     }
-    let sharing_address = ask_eval_piece((function_number - EVAL_FUNCTION_BASE) as u64, SHARING_QUESTION);
+    // Safety: the fields are in the program's memory, which this one thread
+    // reads and writes.
+    let [asked_number, sharing_address] = unsafe { &mut *find_asked_entry(function_number) };
+    if *asked_number != function_number {
+        *sharing_address =
+            ask_eval_piece((function_number - EVAL_FUNCTION_BASE) as u64, SHARING_QUESTION);
+        *asked_number = function_number;
+    }
     // Safety: that piece keeps it for good, or gives 0.
-    unsafe { (sharing_address as *const FoundSharing).as_ref().copied() }
+    unsafe { (*sharing_address as *const FoundSharing).as_ref().copied() }
+}
+
+/// The entry of [`ASKED_SHARING_ADDRESS`] for this function: its number,
+/// when it is there, and where what it takes by reference is.
+#[inline(always)]
+fn find_asked_entry(function_number: i64) -> *mut [i64; 2] {
+    let entry_index = function_number as usize % ASKED_SHARING_COUNT;
+    (ASKED_SHARING_ADDRESS as *mut [i64; 2]).wrapping_add(entry_index)
 }
 
 fn find_outside_sharing(function_number: i64) -> Option<SpreadSharing<'static>> {
@@ -79,6 +94,39 @@ fn find_outside_sharing(function_number: i64) -> Option<SpreadSharing<'static>> 
 /// The name's bytes are readable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nphp_ask_parameter(
+    function_number: i64,
+    parameter_name: *const u8,
+    place_number: i64,
+    asked_use: u64,
+) -> AskedAnswer {
+    // Safety: the field is in the program's memory.
+    let [asked_number, sharing_address] = unsafe { *find_asked_entry(function_number) };
+    if asked_number == function_number && parameter_name.is_null() && place_number >= 0 {
+        // Safety: the piece for `eval` keeps it for good, or gave 0.
+        let is_shared = unsafe { (sharing_address as *const FoundSharing).as_ref() }.is_some_and(|found_sharing| {
+            // Safety: as above.
+            SpreadSharing::read_bytes(unsafe {
+                core::slice::from_raw_parts(found_sharing.sharing_bytes, found_sharing.sharing_length as usize)
+            })
+            .is_shared(place_number as usize)
+        });
+        if !is_shared || asked_use == AskedUse::GiveAnswer as u64 {
+            return AskedAnswer {
+                message_length: 0,
+                is_shared: u64::from(is_shared),
+            };
+        }
+    }
+    // Safety: as this function's contract.
+    unsafe { answer_question(function_number, parameter_name, place_number, asked_use) }
+}
+
+/// [`nphp_ask_parameter`] of any function, in any way.
+///
+/// # Safety
+/// The name's bytes are readable.
+#[inline(never)]
+unsafe fn answer_question(
     function_number: i64,
     parameter_name: *const u8,
     place_number: i64,

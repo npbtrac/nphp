@@ -55,6 +55,8 @@ pub(crate) struct EvalSpot<'spot> {
     pub(crate) file_name: &'spot str,
     pub(crate) file_path: &'spot str,
     pub(crate) line_number: u32,
+    /// A number only this file and line have; 0 for none known.
+    pub(crate) site_number: usize,
     /// The variables of the scope that runs it, by slot.
     pub(crate) scope_names: &'spot Rc<ScopeNames>,
     /// Whether its steps look for a reference in the scope's variables.
@@ -69,6 +71,8 @@ struct KeptPlace<CodeKind> {
     scope_names: Rc<ScopeNames>,
     /// The code of each text.
     piece_table: PieceTable,
+    /// The index of the text found last, which a loop often gives again.
+    last_piece: usize,
     /// The programs of the texts, by [`KeptPiece::shape_index`]; `None`
     /// for one no text has any more.
     shape_items: Vec<Option<KeptShape<CodeKind>>>,
@@ -170,7 +174,7 @@ struct PieceTable {
 
 impl PieceTable {
     #[cfg_attr(not(nphp_runtime), inline(always))]
-    fn find_piece(&self, code_bytes: &[u8]) -> Option<&KeptPiece> {
+    fn find_piece(&self, code_bytes: &[u8]) -> Option<usize> {
         if self.index_items.is_empty() {
             return None;
         }
@@ -180,12 +184,11 @@ impl PieceTable {
         loop {
             let piece_number = self.index_items[table_place];
             // 0, a free place, is no piece's number: the text isn't here.
-            let kept_piece = self
-                .piece_items
-                .get((piece_number as usize).wrapping_sub(1))?;
+            let piece_index = (piece_number as usize).wrapping_sub(1);
+            let kept_piece = self.piece_items.get(piece_index)?;
             if kept_piece.text_key == text_key && has_same_bytes(kept_piece.view_code(), code_bytes)
             {
-                return Some(kept_piece);
+                return Some(piece_index);
             }
             table_place = (table_place + 1) & place_mask;
         }
@@ -315,6 +318,9 @@ struct KeptShape<CodeKind> {
     /// How many texts have it.
     piece_count: usize,
     byte_count: usize,
+    /// Where the text is whose numbers `shape_code` has now; 0 for one not
+    /// known.
+    number_address: usize,
 }
 
 pub(crate) struct EvalCodeStore<CodeKind> {
@@ -322,6 +328,10 @@ pub(crate) struct EvalCodeStore<CodeKind> {
     piece_count: usize,
     byte_count: usize,
     passed_count: u32,
+    /// The place found last, and its [`EvalSpot::site_number`]: a loop
+    /// runs the same `eval` again.
+    last_place: usize,
+    last_site: usize,
 }
 
 impl<CodeKind> Default for EvalCodeStore<CodeKind> {
@@ -331,6 +341,8 @@ impl<CodeKind> Default for EvalCodeStore<CodeKind> {
             piece_count: 0,
             byte_count: 0,
             passed_count: 0,
+            last_place: 0,
+            last_site: 0,
         }
     }
 }
@@ -347,13 +359,25 @@ impl<CodeKind: KeptCode> EvalCodeStore<CodeKind> {
     ) -> Option<Rc<CodeKind>> {
         let place_index = self.find_place(eval_spot)?;
         let kept_place = &mut self.place_items[place_index];
-        let kept_piece = kept_place.piece_table.find_piece(code_bytes)?;
-        let shape_code = &mut kept_place.shape_items[kept_piece.shape_index as usize]
-            .as_mut()?
-            .shape_code;
-        if kept_piece.piece_bytes.len() > code_bytes.len() {
+        let piece_items = &kept_place.piece_table.piece_items;
+        let kept_piece = match piece_items.get(kept_place.last_piece) {
+            Some(last_piece) if has_same_bytes(last_piece.view_code(), code_bytes) => last_piece,
+            _ => {
+                let piece_index = kept_place.piece_table.find_piece(code_bytes)?;
+                kept_place.last_piece = piece_index;
+                &piece_items[piece_index]
+            }
+        };
+        let kept_shape = kept_place.shape_items[kept_piece.shape_index as usize].as_mut()?;
+        let shape_code = &mut kept_shape.shape_code;
+        let piece_address = kept_piece.piece_bytes.as_ptr().addr();
+        // The same text again has its numbers there.
+        if kept_piece.piece_bytes.len() > code_bytes.len()
+            && kept_shape.number_address != piece_address
+        {
             if let Some(idle_code) = Rc::get_mut(shape_code) {
                 idle_code.put_step_numbers(kept_piece.view_numbers());
+                kept_shape.number_address = piece_address;
             } else if !kept_piece.view_numbers().eq(shape_code.list_step_numbers()) {
                 return None;
             }
@@ -393,6 +417,7 @@ impl<CodeKind: KeptCode> EvalCodeStore<CodeKind> {
                     is_linked: eval_spot.is_linked,
                     scope_names: Rc::clone(eval_spot.scope_names),
                     piece_table: PieceTable::default(),
+                    last_piece: 0,
                     shape_items: Vec::new(),
                 });
                 self.place_items.len() - 1
@@ -434,6 +459,7 @@ impl<CodeKind: KeptCode> EvalCodeStore<CodeKind> {
                     shape_code: Rc::clone(&read_code),
                     piece_count: 1,
                     byte_count: shape_bytes,
+                    number_address: 0,
                 });
                 let shape_items = &mut kept_place.shape_items;
                 let shape_index = match shape_items.iter().position(Option::is_none) {
@@ -462,7 +488,23 @@ impl<CodeKind: KeptCode> EvalCodeStore<CodeKind> {
         read_code
     }
 
-    fn find_place(&self, eval_spot: EvalSpot<'_>) -> Option<usize> {
+    #[inline(always)]
+    fn find_place(&mut self, eval_spot: EvalSpot<'_>) -> Option<usize> {
+        if eval_spot.site_number != 0
+            && eval_spot.site_number == self.last_site
+            && let Some(last_place) = self.place_items.get(self.last_place)
+            && last_place.is_linked == eval_spot.is_linked
+            && Rc::ptr_eq(&last_place.scope_names, eval_spot.scope_names)
+        {
+            return Some(self.last_place);
+        }
+        let place_index = self.look_for_place(eval_spot)?;
+        self.last_place = place_index;
+        self.last_site = eval_spot.site_number;
+        Some(place_index)
+    }
+
+    fn look_for_place(&self, eval_spot: EvalSpot<'_>) -> Option<usize> {
         self.place_items.iter().position(|kept_place| {
             kept_place.line_number == eval_spot.line_number
                 && kept_place.is_linked == eval_spot.is_linked
@@ -496,6 +538,8 @@ impl<CodeKind: KeptCode> EvalCodeStore<CodeKind> {
             let shape_place = &mut kept_place.shape_items[kept_piece.shape_index as usize];
             if let Some(kept_shape) = shape_place {
                 kept_shape.piece_count -= 1;
+                // Another text may get its address.
+                kept_shape.number_address = 0;
                 if kept_shape.piece_count == 0 {
                     self.byte_count -= kept_shape.byte_count;
                     *shape_place = None;
@@ -555,6 +599,7 @@ mod eval_code_store_tests {
             file_name: "a.php",
             file_path: "/site/a.php",
             line_number,
+            site_number: line_number as usize,
             scope_names,
             is_linked: false,
         }
@@ -599,6 +644,40 @@ mod eval_code_store_tests {
         ] {
             assert_eq!(code_store.find_code(code_text, eval_spot), None);
         }
+    }
+
+    /// The place and the text found last are looked at first, whatever ran
+    /// in between and whatever went.
+    #[test]
+    fn finds_code_found_last() {
+        let scope_names = Rc::new(ScopeNames::default());
+        let mut code_store = EvalCodeStore::default();
+        let place_spots = [1, 2, 3].map(|line_number| make_spot(&scope_names, line_number));
+        for (eval_spot, step_number) in place_spots.into_iter().zip(1..) {
+            code_store.keep_code(b"a", eval_spot, make_code("a", step_number));
+            code_store.keep_code(b"b", eval_spot, make_code("a", step_number * 10));
+        }
+        for turn_number in 0..40_usize {
+            let place_index = turn_number * 7 % 5 % 3;
+            let step_number = place_index as i64 + 1;
+            let (code_text, step_number) = match turn_number % 3 {
+                0 => (b"b", step_number * 10),
+                _ => (b"a", step_number),
+            };
+            assert_eq!(
+                code_store
+                    .find_code(code_text, place_spots[place_index])
+                    .as_deref(),
+                Some(&make_code("a", step_number)),
+                "{turn_number}"
+            );
+        }
+        // Another place for the same step of the script, as in a function
+        // that is called with other variables.
+        let mut other_names = ScopeNames::default();
+        other_names.add_name("other_name");
+        let other_names = Rc::new(other_names);
+        assert_eq!(code_store.find_code(b"a", make_spot(&other_names, 1)), None);
     }
 
     #[test]
@@ -698,7 +777,8 @@ mod eval_code_store_tests {
                     let code_text = piece_number.to_string();
                     let found_piece = piece_table.find_piece(code_text.as_bytes());
                     assert_eq!(
-                        found_piece.map(|kept_piece| kept_piece.shape_index),
+                        found_piece
+                            .map(|piece_index| piece_table.piece_items[piece_index].shape_index),
                         Some(*piece_number)
                     );
                 }
