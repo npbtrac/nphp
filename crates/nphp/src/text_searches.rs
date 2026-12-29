@@ -32,6 +32,34 @@ fn read_block(text_bytes: &[u8], start_offset: usize) -> __m128i {
     }
 }
 
+/// A bit for each of the 16 places from `start_offset` on where one of
+/// these bytes is in the string.
+#[inline(always)]
+pub(crate) fn find_any_places(
+    text_bytes: &[u8],
+    start_offset: usize,
+    searched_bytes: impl Iterator<Item = u8>,
+) -> u32 {
+    let text_block = read_block(text_bytes, start_offset);
+    // Safety: every x86-64 processor has these.
+    let same_places = unsafe {
+        let same_block = searched_bytes.fold(_mm_setzero_si128(), |same_block, searched_byte| {
+            _mm_or_si128(
+                same_block,
+                _mm_cmpeq_epi8(text_block, _mm_set1_epi8(searched_byte as i8)),
+            )
+        });
+        _mm_movemask_epi8(same_block) as u32
+    };
+    // The zeros after the string's end are none of its bytes.
+    let left_count = text_bytes.len().saturating_sub(start_offset);
+    if left_count < BLOCK_SIZE {
+        same_places & ((1 << left_count) - 1)
+    } else {
+        same_places
+    }
+}
+
 /// Up to 7 bytes, and zeros.
 #[inline(always)]
 fn read_short_word(short_bytes: &[u8]) -> u64 {
@@ -59,6 +87,27 @@ fn read_short_word(short_bytes: &[u8]) -> u64 {
     read_byte(0)
         | read_byte(byte_count / 2) << (8 * (byte_count / 2))
         | read_byte(byte_count - 1) << (8 * (byte_count - 1))
+}
+
+/// A string in one of `wanted_length` bytes, 8 at most and more than it
+/// has, with `pad_byte` before it (`IS_LEFT`) or after it: the bytes after
+/// the string's end are any.
+#[inline(always)]
+pub(crate) fn pad_short<const IS_LEFT: bool>(
+    text_bytes: &[u8],
+    wanted_length: usize,
+    pad_byte: u8,
+) -> [u8; 8] {
+    let text_word = read_short_word(text_bytes);
+    let pad_word = u64::from(pad_byte) * 0x0101_0101_0101_0101;
+    let made_word = if IS_LEFT {
+        let pad_bits = 8 * (wanted_length - text_bytes.len()) as u32;
+        // Only an empty string moves by all 64 bits: it stays 0.
+        pad_word >> (64 - pad_bits) | text_word.wrapping_shl(pad_bits)
+    } else {
+        text_word | pad_word << (8 * text_bytes.len())
+    };
+    made_word.to_le_bytes()
 }
 
 /// The letters from A to Z as those from a to z.
@@ -355,6 +404,192 @@ pub(crate) fn count_places(text_bytes: &[u8], searched_bytes: &[u8]) -> usize {
         },
     );
     found_count
+}
+
+/// A string of at most 16 bytes, to ask where a byte is.
+pub(crate) struct ShortBlock {
+    text_block: __m128i,
+    used_places: u32,
+}
+
+impl ShortBlock {
+    /// `None` for a longer string, or for one with no bytes.
+    #[inline(always)]
+    pub(crate) fn create_block(text_bytes: &[u8]) -> Option<ShortBlock> {
+        (1..=BLOCK_SIZE)
+            .contains(&text_bytes.len())
+            .then(|| ShortBlock {
+                text_block: read_block(text_bytes, 0),
+                used_places: u32::MAX >> (32 - text_bytes.len()),
+            })
+    }
+
+    /// A bit for each place that has the byte.
+    #[inline(always)]
+    pub(crate) fn find_byte_places(&self, text_byte: u8) -> u32 {
+        // Safety: every x86-64 processor has these.
+        let same_places = unsafe {
+            _mm_movemask_epi8(_mm_cmpeq_epi8(
+                self.text_block,
+                _mm_set1_epi8(text_byte as i8),
+            )) as u32
+        };
+        same_places & self.used_places
+    }
+}
+
+/// Room for what [`replace_once`] makes.
+pub(crate) type ReplacedRoom = [u8; 3 * BLOCK_SIZE];
+
+/// Writes a string of at most 16 bytes with `replacing_bytes`, as few, in
+/// the place of `searched_bytes`, and gives how long it is; `None` when they
+/// are in it more than once or not at all, or a string is longer or empty.
+#[inline(always)]
+pub(crate) fn replace_once(
+    text_bytes: &[u8],
+    searched_bytes: &[u8],
+    replacing_bytes: &[u8],
+    made_bytes: &mut ReplacedRoom,
+) -> Option<usize> {
+    let (text_length, searched_length) = (text_bytes.len(), searched_bytes.len());
+    if text_length > BLOCK_SIZE
+        || replacing_bytes.len() > BLOCK_SIZE
+        || searched_length == 0
+        || searched_length > text_length
+    {
+        return None;
+    }
+    let searched_start = SearchedStart::create_start::<false>(searched_bytes);
+    let place_count = text_length - searched_length + 1;
+    let likely_places =
+        searched_start.find_short_places::<false>(text_bytes) & (u32::MAX >> (32 - place_count));
+    let place_offset = likely_places.trailing_zeros() as usize;
+    if !likely_places.is_power_of_two()
+        || !searched_start.is_found_at::<false>(text_bytes, place_offset, searched_bytes)
+    {
+        return None;
+    }
+    // Each block over the bytes of the one before that aren't kept.
+    let rest_place = place_offset + replacing_bytes.len();
+    for (block_offset, block_bytes) in [
+        (0, read_block(text_bytes, 0)),
+        (place_offset, read_block(replacing_bytes, 0)),
+        (
+            rest_place,
+            read_block(text_bytes, place_offset + searched_length),
+        ),
+    ] {
+        let block_place = &mut made_bytes[block_offset..block_offset + BLOCK_SIZE];
+        // Safety: the place has 16 bytes.
+        unsafe { _mm_storeu_si128(block_place.as_mut_ptr().cast(), block_bytes) };
+    }
+    Some(text_length - searched_length + replacing_bytes.len())
+}
+
+/// Gives `visit_place` each place of `searched_bytes`, not empty, in a
+/// string, none of them over another, from the first on, until it gives
+/// `false`.
+#[inline(always)]
+pub(crate) fn visit_places<const IGNORED: bool>(
+    text_bytes: &[u8],
+    searched_bytes: &[u8],
+    mut visit_place: impl FnMut(usize) -> bool,
+) {
+    let searched_start = SearchedStart::create_start::<IGNORED>(searched_bytes);
+    let is_single = searched_bytes.len() == 1;
+    // Where the one after the last found may start.
+    let mut next_offset = 0;
+    scan_places::<IGNORED, ()>(
+        text_bytes,
+        &searched_start,
+        #[inline(always)]
+        |start_offset, mut likely_places| {
+            while likely_places != 0 {
+                let place_offset = start_offset + likely_places.trailing_zeros() as usize;
+                let is_found = is_single
+                    || (place_offset >= next_offset
+                        && searched_start.is_found_at::<IGNORED>(
+                            text_bytes,
+                            place_offset,
+                            searched_bytes,
+                        ));
+                if is_found {
+                    if !visit_place(place_offset) {
+                        return Some(());
+                    }
+                    next_offset = place_offset + searched_bytes.len();
+                }
+                likely_places &= likely_places - 1;
+            }
+            None
+        },
+    );
+}
+
+/// [`change_case`] of 16 bytes.
+#[inline(always)]
+fn change_block<const IS_UPPER: bool>(block_bytes: __m128i) -> __m128i {
+    let first_letter = if IS_UPPER { b'a' } else { b'A' };
+    // Safety: every x86-64 processor has these.
+    unsafe {
+        // As in `lower_block`.
+        let moved_bytes = _mm_add_epi8(
+            block_bytes,
+            _mm_set1_epi8((128 - i32::from(first_letter)) as i8),
+        );
+        let is_changed = _mm_cmplt_epi8(moved_bytes, _mm_set1_epi8(-128 + 26));
+        _mm_xor_si128(block_bytes, _mm_and_si128(is_changed, _mm_set1_epi8(0x20)))
+    }
+}
+
+/// [`change_case`] of a string of 16 bytes at most, in one write; what is
+/// after them is 0.
+#[inline(always)]
+pub(crate) fn change_short_case<const IS_UPPER: bool>(text_bytes: &[u8]) -> [u8; BLOCK_SIZE] {
+    let mut short_bytes = [0; BLOCK_SIZE];
+    // Safety: the block has as many bytes.
+    unsafe {
+        _mm_storeu_si128(
+            short_bytes.as_mut_ptr().cast(),
+            change_block::<IS_UPPER>(read_block(text_bytes, 0)),
+        );
+    }
+    short_bytes
+}
+
+/// Writes a string with its letters from a to z as those from A to Z
+/// (`IS_UPPER`), or the other way round, into as many bytes.
+#[inline(always)]
+pub(crate) fn change_case<const IS_UPPER: bool>(text_bytes: &[u8], made_bytes: &mut [u8]) {
+    let text_length = text_bytes.len().min(made_bytes.len());
+    let Some(last_offset) = text_length.checked_sub(BLOCK_SIZE) else {
+        let short_bytes = change_short_case::<IS_UPPER>(text_bytes);
+        // Safety: there is room for them.
+        unsafe {
+            crate::text_maker::copy_short_bytes(
+                made_bytes.as_mut_ptr(),
+                &short_bytes[..text_length],
+            );
+        }
+        return;
+    };
+    let mut start_offset = 0;
+    loop {
+        // The last block may have bytes that were written already.
+        let block_offset = start_offset.min(last_offset);
+        // Safety: the block is inside both.
+        unsafe {
+            let block_bytes = _mm_loadu_si128(text_bytes.as_ptr().add(block_offset).cast());
+            _mm_storeu_si128(
+                made_bytes.as_mut_ptr().add(block_offset).cast(),
+                change_block::<IS_UPPER>(block_bytes),
+            );
+        }
+        if start_offset >= last_offset {
+            return;
+        }
+        start_offset += BLOCK_SIZE;
+    }
 }
 
 /// The first place where two strings of one length differ.

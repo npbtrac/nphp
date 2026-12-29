@@ -154,9 +154,9 @@ have yet: their messages are PHP's.
 
 | Folder | Tests | PHP passes | nphp passes | Differs | Refused | Left out |
 |---|---:|---:|---:|---:|---:|---:|
-| `Zend/tests` | 5427 | 5287 | 491 | 245 | 4551 | 140 |
+| `Zend/tests` | 5427 | 5287 | 502 | 246 | 4539 | 140 |
 | `tests` | 895 | 757 | 166 | 15 | 576 | 138 |
-| `ext/standard/tests` | 3900 | 3208 | 475 | 25 | 2708 | 692 |
+| `ext/standard/tests` | 3900 | 3208 | 615 | 39 | 2554 | 692 |
 | `ext/spl/tests` | 801 | 796 | 0 | 0 | 796 | 5 |
 | `ext/reflection/tests` | 540 | 534 | 0 | 0 | 534 | 6 |
 | `ext/pcre/tests` | 174 | 166 | 0 | 0 | 166 | 8 |
@@ -167,7 +167,7 @@ have yet: their messages are PHP's.
 | `ext/uri/tests` | 335 | 329 | 0 | 0 | 329 | 6 |
 | `ext/opcache/tests` | 998 | 952 | 54 | 5 | 893 | 46 |
 | `ext/ctype/tests` | 49 | 48 | 2 | 0 | 46 | 1 |
-| **All** | 14078 | 13015 | 1197 | 292 | 11526 | 1063 |
+| **All** | 14078 | 13015 | 1348 | 307 | 11360 | 1063 |
 
 With `var_dump` and `print_r` swapped for a function of the script's own,
 89 of PHP's tests that call one of epic 21's functions of story 1 print in

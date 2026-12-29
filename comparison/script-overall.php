@@ -232,6 +232,9 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $part_text = "part=$math_part;$typed_value";
     $math_total += strpos($part_text, ';') + (int) substr($part_text, 7);
     $math_check += 6 + $math_number;
+    // A string changed (epic 20, story 4).
+    $math_total += (int) trim(str_replace('part=', ' ', "part=$math_part "));
+    $math_check += $math_part;
 
     // Epic 21: functions that look into an array: a value and a key that
     // are in it, its last key and value, and the sum of its values.

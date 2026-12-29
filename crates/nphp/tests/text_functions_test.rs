@@ -411,3 +411,186 @@ fn survive_hostile_parts() {
         (0, HOSTILE_PARTS_OUTPUT, ""),
     );
 }
+
+/// As [`stop_wrong_text_calls`], for the functions that change a string
+/// (story 4). What they give is checked against PHP in
+/// `comparison/same_output/text_changes.php`, `text_lists.php`,
+/// `text_codes.php`, `used_texts.php`, `rewritten_texts.php` and
+/// `short_pieces.php`.
+#[test]
+fn stop_wrong_change_calls() {
+    for (case_index, (call_text, error_text, shown_call)) in [
+        ("trim()", "ArgumentCountError: trim() expects at least 1 argument, 0 given", "trim()"),
+        ("trim('a', 'b', 'c')", "ArgumentCountError: trim() expects at most 2 arguments, 3 given", "trim('a', 'b', 'c')"),
+        ("trim([])", "TypeError: trim(): Argument #1 ($string) must be of type string, array given", "trim(Array)"),
+        ("trim(5, [])", "TypeError: trim(): Argument #2 ($characters) must be of type string, array given", "trim(5, Array)"),
+        ("ltrim('a', $closure)", "TypeError: ltrim(): Argument #2 ($characters) must be of type string, Closure given", "ltrim('a', Object(Closure))"),
+        ("rtrim([])", "TypeError: rtrim(): Argument #1 ($string) must be of type string, array given", "rtrim(Array)"),
+        ("chop()", "ArgumentCountError: chop() expects at least 1 argument, 0 given", "chop()"),
+        ("strtoupper([])", "TypeError: strtoupper(): Argument #1 ($string) must be of type string, array given", "strtoupper(Array)"),
+        ("strtolower()", "ArgumentCountError: strtolower() expects exactly 1 argument, 0 given", "strtolower()"),
+        ("ucfirst('a', 'b')", "ArgumentCountError: ucfirst() expects exactly 1 argument, 2 given", "ucfirst('a', 'b')"),
+        ("lcfirst([])", "TypeError: lcfirst(): Argument #1 ($string) must be of type string, array given", "lcfirst(Array)"),
+        ("ucwords('a', [])", "TypeError: ucwords(): Argument #2 ($separators) must be of type string, array given", "ucwords('a', Array)"),
+        ("strrev([])", "TypeError: strrev(): Argument #1 ($string) must be of type string, array given", "strrev(Array)"),
+        ("str_rot13()", "ArgumentCountError: str_rot13() expects exactly 1 argument, 0 given", "str_rot13()"),
+        ("str_shuffle([])", "TypeError: str_shuffle(): Argument #1 ($string) must be of type string, array given", "str_shuffle(Array)"),
+        ("soundex()", "ArgumentCountError: soundex() expects exactly 1 argument, 0 given", "soundex()"),
+        ("str_increment('')", "ValueError: str_increment(): Argument #1 ($string) must not be empty", "str_increment('')"),
+        ("str_increment('a-b')", "ValueError: str_increment(): Argument #1 ($string) must be composed only of alphanumeric ASCII characters", "str_increment('a-b')"),
+        ("str_decrement('')", "ValueError: str_decrement(): Argument #1 ($string) must not be empty", "str_decrement('')"),
+        ("str_decrement('a b')", "ValueError: str_decrement(): Argument #1 ($string) must be composed only of alphanumeric ASCII characters", "str_decrement('a b')"),
+        ("str_decrement('0')", "ValueError: str_decrement(): Argument #1 ($string) \"0\" is out of decrement range", "str_decrement('0')"),
+        ("str_decrement('a')", "ValueError: str_decrement(): Argument #1 ($string) \"a\" is out of decrement range", "str_decrement('a')"),
+        ("str_repeat('a')", "ArgumentCountError: str_repeat() expects exactly 2 arguments, 1 given", "str_repeat('a')"),
+        ("str_repeat('a', -1)", "ValueError: str_repeat(): Argument #2 ($times) must be greater than or equal to 0", "str_repeat('a', -1)"),
+        ("str_repeat('a', 'x')", "TypeError: str_repeat(): Argument #2 ($times) must be of type int, string given", "str_repeat('a', 'x')"),
+        ("str_pad('a')", "ArgumentCountError: str_pad() expects at least 2 arguments, 1 given", "str_pad('a')"),
+        ("str_pad('a', 5, '')", "ValueError: str_pad(): Argument #3 ($pad_string) must not be empty", "str_pad('a', 5, '')"),
+        ("str_pad('a', 5, 'x', 3)", "ValueError: str_pad(): Argument #4 ($pad_type) must be STR_PAD_LEFT, STR_PAD_RIGHT, or STR_PAD_BOTH", "str_pad('a', 5, 'x', 3)"),
+        ("str_pad('a', 5, [])", "TypeError: str_pad(): Argument #3 ($pad_string) must be of type string, array given", "str_pad('a', 5, Array)"),
+        ("str_pad(1, 2, 3, 4, 5)", "ArgumentCountError: str_pad() expects at most 4 arguments, 5 given", "str_pad(1, 2, 3, 4, 5)"),
+        ("wordwrap('a b', 5, '')", "ValueError: wordwrap(): Argument #3 ($break) must not be empty", "wordwrap('a b', 5, '')"),
+        ("wordwrap('a b', 0, '-', true)", "ValueError: wordwrap(): Argument #4 ($cut_long_words) cannot be true when argument #2 ($width) is 0", "wordwrap('a b', 0, '-', true)"),
+        ("wordwrap([], 5)", "TypeError: wordwrap(): Argument #1 ($string) must be of type string, array given", "wordwrap(Array, 5)"),
+        ("nl2br([])", "TypeError: nl2br(): Argument #1 ($string) must be of type string, array given", "nl2br(Array)"),
+        ("nl2br('a', [])", "TypeError: nl2br(): Argument #2 ($use_xhtml) must be of type bool, array given", "nl2br('a', Array)"),
+        ("chunk_split('a', 0)", "ValueError: chunk_split(): Argument #2 ($length) must be greater than 0", "chunk_split('a', 0)"),
+        ("chunk_split()", "ArgumentCountError: chunk_split() expects at least 1 argument, 0 given", "chunk_split()"),
+        ("str_split('a', 0)", "ValueError: str_split(): Argument #2 ($length) must be greater than 0", "str_split('a', 0)"),
+        ("str_split([])", "TypeError: str_split(): Argument #1 ($string) must be of type string, array given", "str_split(Array)"),
+        ("explode(',')", "ArgumentCountError: explode() expects at least 2 arguments, 1 given", "explode(',')"),
+        ("explode('', 'a')", "ValueError: explode(): Argument #1 ($separator) must not be empty", "explode('', 'a')"),
+        ("explode([], 'a')", "TypeError: explode(): Argument #1 ($separator) must be of type string, array given", "explode(Array, 'a')"),
+        ("explode(',', 'a', 'x')", "TypeError: explode(): Argument #3 ($limit) must be of type int, string given", "explode(',', 'a', 'x')"),
+        ("implode()", "ArgumentCountError: implode() expects at least 1 argument, 0 given", "implode()"),
+        ("implode(',')", "TypeError: implode(): If argument #1 ($separator) is of type string, argument #2 ($array) must be of type array, null given", "implode(',')"),
+        ("implode(5)", "TypeError: implode(): If argument #1 ($separator) is of type string, argument #2 ($array) must be of type array, null given", "implode(5)"),
+        ("join('x')", "TypeError: join(): If argument #1 ($separator) is of type string, argument #2 ($array) must be of type array, null given", "join('x')"),
+        ("implode([1], [2])", "TypeError: implode(): Argument #1 ($separator) must be of type string, array given", "implode(Array, Array)"),
+        ("implode(',', 5)", "TypeError: implode(): Argument #2 ($array) must be of type ?array, int given", "implode(',', 5)"),
+        ("implode($closure, [1])", "TypeError: implode(): Argument #1 ($separator) must be of type string, Closure given", "implode(Object(Closure), Array)"),
+        ("implode(',', [$closure])", "Error: Object of class Closure could not be converted to string", "implode(',', Array)"),
+        ("str_replace('a', 'b')", "ArgumentCountError: str_replace() expects at least 3 arguments, 2 given", "str_replace('a', 'b')"),
+        ("str_replace('a', ['b'], 'c')", "TypeError: str_replace(): Argument #2 ($replace) must be of type string when argument #1 ($search) is a string", "str_replace('a', Array, 'c')"),
+        ("str_replace($closure, 'b', 'c')", "TypeError: str_replace(): Argument #1 ($search) must be of type array|string, Closure given", "str_replace(Object(Closure), 'b', 'c')"),
+        ("str_replace(['a'], 'b', $closure)", "TypeError: str_replace(): Argument #3 ($subject) must be of type array|string, Closure given", "str_replace(Array, 'b', Object(Closure))"),
+        ("str_ireplace('a', ['b'], 'c')", "TypeError: str_ireplace(): Argument #2 ($replace) must be of type string when argument #1 ($search) is a string", "str_ireplace('a', Array, 'c')"),
+        ("strtr('a')", "ArgumentCountError: strtr() expects exactly 2 arguments, 1 given", "strtr('a')"),
+        ("strtr('a', 'b')", "TypeError: strtr(): Argument #2 ($from) must be of type array, string given", "strtr('a', 'b')"),
+        ("strtr('a', ['b'], 'c')", "TypeError: strtr(): Argument #2 ($from) must be of type string, array given", "strtr('a', Array, 'c')"),
+        ("strtr('a', 'b', ['c'])", "TypeError: strtr(): Argument #3 ($to) must be of type string, array given", "strtr('a', 'b', Array)"),
+        ("strtr('a', 'b', 'c', 'd')", "ArgumentCountError: strtr() expects exactly 3 arguments, 4 given", "strtr('a', 'b', 'c', 'd')"),
+        ("strtr('a', ['a' => $closure])", "Error: Object of class Closure could not be converted to string", "strtr('a', Array)"),
+        ("similar_text('a')", "ArgumentCountError: similar_text() expects at least 2 arguments, 1 given", "similar_text('a')"),
+        ("similar_text([], 'a')", "TypeError: similar_text(): Argument #1 ($string1) must be of type string, array given", "similar_text(Array, 'a')"),
+        ("similar_text('a', [], $first)", "TypeError: similar_text(): Argument #2 ($string2) must be of type string, array given", "similar_text('a', Array, NULL)"),
+        ("levenshtein('a')", "ArgumentCountError: levenshtein() expects at least 2 arguments, 1 given", "levenshtein('a')"),
+        ("levenshtein('a', 'b', [])", "TypeError: levenshtein(): Argument #3 ($insertion_cost) must be of type int, array given", "levenshtein('a', 'b', Array)"),
+        ("metaphone('a', -1)", "ValueError: metaphone(): Argument #2 ($max_phonemes) must be greater than or equal to 0", "metaphone('a', -1)"),
+        ("metaphone([])", "TypeError: metaphone(): Argument #1 ($string) must be of type string, array given", "metaphone(Array)"),
+        ("hebrev([])", "TypeError: hebrev(): Argument #1 ($string) must be of type string, array given", "hebrev(Array)"),
+        ("strip_tags('a', $closure)", "TypeError: strip_tags(): Argument #2 ($allowed_tags) must be of type array|string|null, Closure given", "strip_tags('a', Object(Closure))"),
+        ("strip_tags([])", "TypeError: strip_tags(): Argument #1 ($string) must be of type string, array given", "strip_tags(Array)"),
+        ("str_getcsv('a', 'ab')", "ValueError: str_getcsv(): Argument #2 ($separator) must be a single character", "str_getcsv('a', 'ab')"),
+        ("str_getcsv('a', ',', '')", "ValueError: str_getcsv(): Argument #3 ($enclosure) must be a single character", "str_getcsv('a', ',', '')"),
+        ("str_getcsv('a', ',', '\"', 'xy')", "ValueError: str_getcsv(): Argument #4 ($escape) must be empty or a single character", "str_getcsv('a', ',', '\"', 'xy')"),
+        ("str_getcsv([])", "TypeError: str_getcsv(): Argument #1 ($string) must be of type string, array given", "str_getcsv(Array)"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        check_wrong_call(
+            &format!("wrong-change-{case_index}"),
+            &format!("echo {call_text}"),
+            (error_text, shown_call),
+        );
+    }
+}
+
+/// A variable for a second result has to be one nphp can write to, in a
+/// call the script makes by the function's own name.
+#[test]
+fn refuse_other_result_targets() {
+    for (case_index, (call_text, is_found_running)) in [
+        ("str_replace('a', 'b', 'c', 5)", false),
+        ("str_replace('a', 'b', 'c', $list[])", false),
+        ("str_ireplace('a', 'b', 'c', $$name)", false),
+        (
+            "similar_text(string2: 'a', string1: 'b', percent: $key)",
+            false,
+        ),
+        (
+            "str_replace(replace: 'a', search: 'b', subject: 'c', count: $key)",
+            false,
+        ),
+        ("$name('a', 'b', 'c', $key)", true),
+        ("call_user_func('similar_text', 'a', 'b', $key)", true),
+        ("str_replace(...['a', 'b', 'c', $key])", true),
+        ("str_replace('a', 'b', 'c', $key, 5)", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run_answer = run_both_modes(
+            &format!("refused-result-{case_index}"),
+            &[(
+                "main.php",
+                &format!("<?php\n$key = 1; $name = 'str_replace'; $list = [];\n{call_text};\n"),
+            )],
+        );
+        assert_eq!(run_answer.exit_code, Some(FAILURE_EXIT_CODE), "{call_text}");
+        let refusal_text = if is_found_running {
+            "is not supported by nphp yet"
+        } else {
+            "nphp: not supported: "
+        };
+        assert!(
+            run_answer.error_text.contains(refusal_text),
+            "{call_text}: {run_answer:?}"
+        );
+    }
+}
+
+/// No length or count crashes nphp: the script stops with PHP's message of
+/// the memory.
+#[test]
+fn survive_hostile_changes() {
+    for (case_index, call_text) in [
+        "str_repeat($long_text, 9223372036854775807)",
+        "str_repeat('ab', 9223372036854775807)",
+        "str_pad('a', 9223372036854775807)",
+        "str_pad($long_text, 9223372036854775807, 'xy', STR_PAD_BOTH)",
+        "str_replace('a', $long_text, $long_text)",
+        "strtr($long_text, ['a' => $long_text])",
+        "implode($long_text, range(1, 1000))",
+        "chunk_split($long_text, 1, $long_text)",
+        "wordwrap($long_text, 1, '-' . $long_text, true)",
+        "str_split($long_text)",
+        "ucwords($long_text) . str_repeat($long_text, 9)",
+        "eval('return str_repeat(\"ab\", 9223372036854775807);')",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run_answers = run_each_mode(
+            &format!("hostile-change-{case_index}"),
+            &[(
+                "main.php",
+                &format!(
+                    "<?php\n$long_text = 'a';\nfor ($step = 0; $step < 24; $step++) {{ $long_text .= $long_text; }}\necho 'before';\n$made_text = {call_text};\n"
+                ),
+            )],
+        );
+        // How much memory was asked for last differs from mode to mode.
+        for run_answer in run_answers {
+            assert_eq!(run_answer.exit_code, Some(FAILURE_EXIT_CODE), "{call_text}");
+            assert!(
+                run_answer.output_text.starts_with(
+                    "before\nFatal error: Allowed memory size of 134217728 bytes exhausted"
+                ),
+                "{call_text}: {run_answer:?}"
+            );
+        }
+    }
+}

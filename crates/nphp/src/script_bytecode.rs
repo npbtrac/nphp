@@ -38,8 +38,9 @@ use crate::shared_variables::{
 use crate::text_functions::takes_text_count;
 use crate::type_functions::find_type_names;
 use crate::value_rules::{
-    ARRAY_CALL_FUNCTION, ArithmeticOperator, COMPARE_TEXTS_FUNCTION, COUNT_ARGUMENTS_FUNCTION,
-    COUNT_BYTES_FUNCTION, COUNT_FOUND_FUNCTION, COUNT_FUNCTION, COUNT_START_IN_FUNCTION,
+    ARRAY_CALL_FUNCTION, ArithmeticOperator, COMPARE_TEXTS_FUNCTION, COUNT_ALIKE_FUNCTION,
+    COUNT_ARGUMENTS_FUNCTION, COUNT_BYTES_FUNCTION, COUNT_FOUND_FUNCTION, COUNT_FUNCTION,
+    COUNT_REPLACED_ANY_CASE_FUNCTION, COUNT_REPLACED_FUNCTION, COUNT_START_IN_FUNCTION,
     COUNT_START_OUT_FUNCTION, COUNT_WORDS_FUNCTION, CREATE_BYTE_FUNCTION, CUT_ANY_CASE_FUNCTION,
     CUT_AT_ANY_FUNCTION, CUT_FOUND_ALIAS_FUNCTION, CUT_FOUND_FUNCTION, CUT_LAST_FUNCTION,
     CUT_TEXT_FUNCTION, CastKind, ComparisonOperator, DUMP_VALUE_FUNCTION, ENDS_TEXT_FUNCTION,
@@ -47,21 +48,24 @@ use crate::value_rules::{
     FIND_TEXT_FUNCTION, FIRST_ARRAY_FUNCTION, FIRST_KEY_FUNCTION, FIRST_VALUE_FUNCTION,
     FORMAT_LIST_FUNCTION, FORMAT_NUMBER_FUNCTION, FORMAT_TEXT_FUNCTION, FindKind, HAS_KEY_FUNCTION,
     HOLDS_TEXT_FUNCTION, IN_ARRAY_FUNCTION, INI_ALTER_FUNCTION, INI_RESTORE_FUNCTION,
-    INI_SET_FUNCTION, IS_LIST_FUNCTION, KEY_EXISTS_FUNCTION, KeyUse, LAST_KEY_FUNCTION,
-    LAST_VALUE_FUNCTION, LIST_ARGUMENTS_FUNCTION, MERSENNE_RAND_FUNCTION, NAMED_KEY_FUNCTION,
-    NAMED_SEARCH_FUNCTION, NumberValue, OWN_FUNCTION_ITEMS, OffsetReadKind, PICK_KEYS_FUNCTION,
-    PRINT_FORMAT_FUNCTION, PRINT_LIST_FUNCTION, PRINT_VALUE_FUNCTION, PRODUCT_FUNCTION,
-    ParameterPlace, PointerUse, READ_ARGUMENT_FUNCTION, READ_BYTE_FUNCTION, READ_TOKEN_FUNCTION,
-    REGISTER_SHUTDOWN_FUNCTION, REPLACE_PART_FUNCTION, SCAN_TEXT_FUNCTION, SCAN_VARIABLES_FUNCTION,
-    SEARCH_FUNCTION, SET_HANDLER_FUNCTION, SET_TYPE_FUNCTION, SIZE_FUNCTION, SPREAD_ARRAY_CALL,
-    SPREAD_CALL, STARTS_TEXT_FUNCTION, SUM_FUNCTION, ScopeUse, StepDirection, TEXT_LENGTH_FUNCTION,
+    INI_SET_FUNCTION, IS_LIST_FUNCTION, JOIN_ITEMS_ALIAS_FUNCTION, JOIN_ITEMS_FUNCTION,
+    KEY_EXISTS_FUNCTION, KeyUse, LAST_KEY_FUNCTION, LAST_VALUE_FUNCTION, LIST_ARGUMENTS_FUNCTION,
+    LIST_PIECES_FUNCTION, MEASURE_ALIKE_FUNCTION, MEASURE_DISTANCE_FUNCTION,
+    MERSENNE_RAND_FUNCTION, NAMED_KEY_FUNCTION, NAMED_SEARCH_FUNCTION, NumberValue,
+    OWN_FUNCTION_ITEMS, OffsetReadKind, PICK_KEYS_FUNCTION, PRINT_FORMAT_FUNCTION,
+    PRINT_LIST_FUNCTION, PRINT_VALUE_FUNCTION, PRODUCT_FUNCTION, ParameterPlace, PointerUse,
+    READ_ARGUMENT_FUNCTION, READ_BYTE_FUNCTION, READ_FIELDS_FUNCTION, READ_TOKEN_FUNCTION,
+    REGISTER_SHUTDOWN_FUNCTION, REPLACE_ANY_CASE_FUNCTION, REPLACE_PART_FUNCTION,
+    REPLACE_TEXTS_FUNCTION, SCAN_TEXT_FUNCTION, SEARCH_FUNCTION, SET_HANDLER_FUNCTION,
+    SET_TYPE_FUNCTION, SIZE_FUNCTION, SPLIT_TEXT_FUNCTION, SPREAD_ARRAY_CALL, SPREAD_CALL,
+    STARTS_TEXT_FUNCTION, SUM_FUNCTION, ScopeUse, StepDirection, TEXT_LENGTH_FUNCTION,
     TIME_LIMIT_FUNCTION, TextNumber, UNSET_KEY_FUNCTION, UNSET_SEARCH_FUNCTION, USER_CALL_FUNCTION,
     ValueBuffer, ValueView, cast_value, check_own_count, combine_text_bytes, compare_values,
     compute_arithmetic, find_array_key, find_given_name, find_named_number, find_own_default,
-    find_own_name, find_own_place, find_part_number, find_unset_part, format_value,
-    is_array_function, is_cut_part, is_integer_range, is_listed_name, is_number_function,
-    is_part_function, is_text_function, is_text_operation, measure_text_operation,
-    parse_numeric_text, reads_values_late, test_condition,
+    find_own_name, find_own_place, find_part_number, find_unset_part, format_value, gives_results,
+    is_array_function, is_change_function, is_cut_part, is_integer_range, is_listed_name,
+    is_number_function, is_part_function, is_text_function, is_text_operation,
+    measure_text_operation, parse_numeric_text, reads_values_late, test_condition,
 };
 #[cfg(not(nphp_runtime))]
 use crate::value_rules::{
@@ -2216,13 +2220,16 @@ fn split_plain_format(format_bytes: &[u8]) -> Option<Vec<FormatPart>> {
     Some(format_parts)
 }
 
-/// The number of `sscanf` with variables, which a call by name has instead of
-/// a name (`create_text_scan`).
+/// The number of a function that gives more than its result, such as
+/// `sscanf` with variables, which a call by name has instead of a name
+/// (`create_text_scan`).
 fn find_scan_number(name_value: &ScriptExpression) -> Option<i64> {
     match name_value {
-        ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(
-            own_number @ SCAN_VARIABLES_FUNCTION,
-        )) => Some(*own_number),
+        ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(own_number))
+            if gives_results(*own_number) =>
+        {
+            Some(*own_number)
+        }
         _ => None,
     }
 }
@@ -9670,6 +9677,16 @@ impl BlockCompiler {
         line_number: u32,
         target_slot: u32,
     ) {
+        if matches!(
+            find_part_number(function_number),
+            JOIN_ITEMS_FUNCTION | JOIN_ITEMS_ALIAS_FUNCTION
+        ) && let Some((mut join_instruction, join_place)) =
+            self.join_written_list(argument_items, line_number)
+        {
+            join_instruction.set_target(target_slot);
+            self.emit_instruction(join_instruction, join_place);
+            return;
+        }
         let is_joined = match argument_items.first() {
             Some(ScriptExpression::ConstantValue(ScriptConstant::TextBytes(format_bytes))) => {
                 is_joined_format(function_number, format_bytes, argument_items.len())
@@ -9833,6 +9850,81 @@ impl BlockCompiler {
             });
         }
         Some(self.create_joined_parts(None, &joined_items, Some(line_number), false))
+    }
+
+    /// `implode(', ', [$name, $other])`: the values of a list the script
+    /// writes in the call, joined with no array made of them. `None`, with
+    /// nothing emitted, for any other call ([`Self::is_joined_variable`]).
+    fn join_written_list(
+        &mut self,
+        argument_items: &[ScriptExpression],
+        line_number: u32,
+    ) -> Option<(CodeInstruction, InstructionPlace)> {
+        let (glue_bytes, element_items) = match argument_items {
+            [ScriptExpression::ArrayLiteral { element_items, .. }] => (&[][..], element_items),
+            [
+                ScriptExpression::ConstantValue(ScriptConstant::TextBytes(glue_bytes)),
+                ScriptExpression::ArrayLiteral { element_items, .. },
+            ] => (&glue_bytes[..], element_items),
+            _ => return None,
+        };
+        if !is_joined_count(element_items.len(), glue_bytes) {
+            return None;
+        }
+        let mut value_items = Vec::with_capacity(element_items.len());
+        for array_element in element_items {
+            if array_element.key_value.is_some() || array_element.is_spread {
+                return None;
+            }
+            value_items.push(match &array_element.element_value {
+                ScriptExpression::ConstantValue(
+                    script_constant @ (ScriptConstant::IntegerNumber(_)
+                    | ScriptConstant::TextBytes(_)),
+                ) => ValueOperand::ConstantItem(self.find_constant_index(script_constant.clone())),
+                ScriptExpression::VariableRead { variable_slot, .. }
+                    if self.is_joined_variable(*variable_slot as u32) =>
+                {
+                    ValueOperand::SlotValue(*variable_slot as u32)
+                }
+                _ => return None,
+            });
+        }
+        Some(self.create_joined_list(glue_bytes, &value_items, line_number))
+    }
+
+    /// Whether a variable surely has a value that is no array: a join of it
+    /// gives no warning, so it doesn't matter when it is read.
+    fn is_joined_variable(&self, variable_slot: u32) -> bool {
+        const JOINED_TYPES: TypeSet = TypeSet::NULL_TYPE
+            .join_types(TypeSet::BOOLEAN_TYPE)
+            .join_types(TypeSet::NUMBER_TYPE)
+            .join_types(TypeSet::TEXT_TYPE);
+        self.surely_set_slots.contains(&variable_slot)
+            && JOINED_TYPES.has_types(self.known_types.find_slot_types(variable_slot))
+    }
+
+    /// The join of as many values as [`is_joined_count`] tells, with
+    /// `glue_bytes` between them.
+    fn create_joined_list(
+        &mut self,
+        glue_bytes: &[u8],
+        value_items: &[ValueOperand],
+        line_number: u32,
+    ) -> (CodeInstruction, InstructionPlace) {
+        let mut joined_items = Vec::with_capacity(JOINED_PART_COUNT);
+        for &value_operand in value_items {
+            if !glue_bytes.is_empty() && !joined_items.is_empty() {
+                joined_items.push(CompiledValue {
+                    value_operand: self.add_constant(ScriptConstant::TextBytes(glue_bytes.into())),
+                    read_line: 0,
+                });
+            }
+            joined_items.push(CompiledValue {
+                value_operand,
+                read_line: 0,
+            });
+        }
+        self.create_joined_parts(None, &joined_items, Some(line_number), false)
     }
 
     /// The end of [`Self::compile_array_function`] with a variable used
@@ -19603,6 +19695,17 @@ fn find_part_types(function_number: i64) -> TypeSet {
             TypeSet::ARRAY_TYPE.join_types(TypeSet::TEXT_TYPE)
         }
         COUNT_WORDS_FUNCTION => TypeSet::ARRAY_TYPE.join_types(TypeSet::INTEGER_TYPE),
+        REPLACE_TEXTS_FUNCTION | REPLACE_ANY_CASE_FUNCTION => {
+            TypeSet::ARRAY_TYPE.join_types(TypeSet::TEXT_TYPE)
+        }
+        COUNT_ALIKE_FUNCTION | MEASURE_DISTANCE_FUNCTION => TypeSet::INTEGER_TYPE,
+        SPLIT_TEXT_FUNCTION
+        | LIST_PIECES_FUNCTION
+        | READ_FIELDS_FUNCTION
+        | COUNT_REPLACED_FUNCTION
+        | COUNT_REPLACED_ANY_CASE_FUNCTION
+        | MEASURE_ALIKE_FUNCTION => TypeSet::ARRAY_TYPE,
+        _ if is_change_function(function_number) => TypeSet::TEXT_TYPE,
         _ => TypeSet::INTEGER_TYPE.join_types(TypeSet::BOOLEAN_TYPE),
     }
 }
@@ -20115,6 +20218,17 @@ pub fn find_whole_cast(
         target_slot,
         whole_slot,
     })
+}
+
+/// Whether `implode` of a written list of `value_count` values is one join
+/// ([`CodeInstruction::JoinParts`]) with `glue_bytes` between them.
+pub fn is_joined_count(value_count: usize, glue_bytes: &[u8]) -> bool {
+    let glue_count = if glue_bytes.is_empty() {
+        0
+    } else {
+        value_count.saturating_sub(1)
+    };
+    value_count >= 2 && value_count.saturating_add(glue_count) <= JOINED_PART_COUNT
 }
 
 /// The joins, casts to a string, tests of a type and reads of an element

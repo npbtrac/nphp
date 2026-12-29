@@ -2,7 +2,7 @@
 //! does if it ever panics, and the memory routines the compiled Rust code
 //! calls. Each piece of the runtime builds this file into itself.
 
-use core::arch::x86_64::{__m128i, _mm_storeu_si128};
+use core::arch::x86_64::{__m128i, _mm_storel_epi64, _mm_storeu_si128};
 
 #[panic_handler]
 fn handle_panic(_panic_info: &core::panic::PanicInfo) -> ! {
@@ -138,6 +138,34 @@ pub unsafe fn copy_next_part(target_bytes: *mut u8, source_bytes: *const u8, byt
     }
     // Safety: as this function's contract.
     unsafe { copy_text_part(target_bytes, source_bytes, byte_count) };
+}
+
+/// [`copy_text_part`] to where the bytes up to the next multiple of 8 can be
+/// written, as in the block of a string (`text_heap.rs`): a text of up to
+/// 16 in one write. What reads several of them next would wait for two
+/// writes that each made some.
+///
+/// # Safety
+/// As [`copy_text_part`], and so many bytes at `target_bytes` are the
+/// caller's.
+#[allow(dead_code)]
+#[inline(always)]
+pub unsafe fn copy_whole_text(target_bytes: *mut u8, source_bytes: *const u8, byte_count: usize) {
+    // Safety: the 16 bytes are in the page of the text's first byte, and
+    // what is written is the caller's; for more, as this function's
+    // contract.
+    unsafe {
+        if byte_count.wrapping_sub(1) < 16 && has_piece_room(source_bytes) {
+            let text_piece = read_text_piece(source_bytes);
+            if byte_count <= 8 {
+                _mm_storel_epi64(target_bytes.cast(), text_piece);
+            } else {
+                _mm_storeu_si128(target_bytes.cast(), text_piece);
+            }
+            return;
+        }
+        copy_text_part(target_bytes, source_bytes, byte_count);
+    }
 }
 
 /// Copies the first and the last bytes, a `Piece` of each.

@@ -299,7 +299,7 @@ impl MarkKind {
 /// name: its place in [`WORD_ITEMS`], from 1; 0 for every other name, and
 /// for what is no name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WordKind(u8);
+pub struct WordKind(u16);
 
 /// The [`WordKind`] of a word written in lower case, worked out when nphp
 /// is built.
@@ -558,6 +558,39 @@ const WORD_ITEMS: &[(&str, u8)] = &[
     ("ord", IS_OWN_CALL),
     ("chr", IS_OWN_CALL),
     ("version_compare", IS_OWN_CALL),
+    ("trim", IS_OWN_CALL),
+    ("implode", IS_OWN_CALL),
+    ("strtr", IS_OWN_CALL),
+    ("str_replace", IS_OWN_CALL),
+    ("ltrim", IS_OWN_CALL),
+    ("rtrim", IS_OWN_CALL),
+    ("chop", IS_OWN_CALL),
+    ("str_ireplace", IS_OWN_CALL),
+    ("str_pad", IS_OWN_CALL),
+    ("str_repeat", IS_OWN_CALL),
+    ("strrev", IS_OWN_CALL),
+    ("strtolower", IS_OWN_CALL),
+    ("strtoupper", IS_OWN_CALL),
+    ("ucfirst", IS_OWN_CALL),
+    ("lcfirst", IS_OWN_CALL),
+    ("ucwords", IS_OWN_CALL),
+    ("wordwrap", IS_OWN_CALL),
+    ("nl2br", IS_OWN_CALL),
+    ("chunk_split", IS_OWN_CALL),
+    ("join", IS_OWN_CALL),
+    ("explode", IS_OWN_CALL),
+    ("str_split", IS_OWN_CALL),
+    ("str_shuffle", IS_OWN_CALL),
+    ("str_increment", IS_OWN_CALL),
+    ("str_decrement", IS_OWN_CALL),
+    ("similar_text", IS_OWN_CALL),
+    ("levenshtein", IS_OWN_CALL),
+    ("soundex", IS_OWN_CALL),
+    ("metaphone", IS_OWN_CALL),
+    ("str_rot13", IS_OWN_CALL),
+    ("hebrev", IS_OWN_CALL),
+    ("strip_tags", IS_OWN_CALL),
+    ("str_getcsv", IS_OWN_CALL),
     ("in_array", IS_OWN_CALL),
     ("array_search", IS_OWN_CALL),
     ("array_key_exists", IS_OWN_CALL),
@@ -585,9 +618,9 @@ const PLACE_COUNT: usize = 1024;
 
 /// Each word's number, at the place [`find_word_place`] gives for it, or
 /// the next empty one.
-static WORD_PLACE_ITEMS: [u8; PLACE_COUNT] = find_word_places();
+static WORD_PLACE_ITEMS: [u16; PLACE_COUNT] = find_word_places();
 
-const fn find_word_places() -> [u8; PLACE_COUNT] {
+const fn find_word_places() -> [u16; PLACE_COUNT] {
     let mut place_items = [0; PLACE_COUNT];
     let mut word_index = 0;
     while word_index < WORD_ITEMS.len() {
@@ -595,7 +628,7 @@ const fn find_word_places() -> [u8; PLACE_COUNT] {
         while place_items[word_place] != 0 {
             word_place = (word_place + 1) % PLACE_COUNT;
         }
-        place_items[word_place] = word_index as u8 + 1;
+        place_items[word_place] = word_index as u16 + 1;
         word_index += 1;
     }
     place_items
@@ -707,7 +740,7 @@ impl WordKind {
                 same_count += 1;
             }
             if same_count == known_bytes.len() && same_count == word_text.len() {
-                return WordKind(word_index as u8 + 1);
+                return WordKind(word_index as u16 + 1);
             }
             word_index += 1;
         }

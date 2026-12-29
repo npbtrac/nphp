@@ -89,10 +89,16 @@ mod number_functions;
 mod type_functions;
 #[path = "../src/own_arguments.rs"]
 mod own_arguments;
+#[path = "../src/text_changes.rs"]
+mod text_changes;
+#[path = "../src/text_codes.rs"]
+mod text_codes;
 #[path = "../src/text_formats.rs"]
 mod text_formats;
 #[path = "../src/text_functions.rs"]
 mod text_functions;
+#[path = "../src/text_lists.rs"]
+mod text_lists;
 #[path = "../src/text_maker.rs"]
 mod text_maker;
 #[path = "../src/text_parts.rs"]

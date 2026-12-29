@@ -26,6 +26,7 @@ use crate::random_source::RandomSource;
 #[cfg(not(nphp_runtime))]
 use crate::script_value::{SplitValue, TextValue};
 #[cfg(not(nphp_runtime))]
+use crate::text_maker::TextPlace;
 use crate::text_parts::{gives_new_text, run_part_quickly};
 use crate::value_rules::float_power::{choose_bits, convert_whole};
 use crate::value_rules::*;
@@ -470,6 +471,63 @@ impl NumberRoutine {
             CREATE_BYTE_FUNCTION: 1,
             COMPARE_VERSIONS_FUNCTION: 2,
             COMPARE_VERSIONS_FUNCTION: 3,
+            TRIM_BOTH_FUNCTION: 1,
+            TRIM_BOTH_FUNCTION: 2,
+            NAMED_TRIM_BOTH_FUNCTION: 1,
+            NAMED_TRIM_BOTH_FUNCTION: 2,
+            JOIN_ITEMS_FUNCTION: 1,
+            JOIN_ITEMS_FUNCTION: 2,
+            NAMED_JOIN_ITEMS_FUNCTION: 1,
+            NAMED_JOIN_ITEMS_FUNCTION: 2,
+            TRANSLATE_TEXT_FUNCTION: 2,
+            TRANSLATE_TEXT_FUNCTION: 3,
+            NAMED_TRANSLATE_TEXT_FUNCTION: 2,
+            NAMED_TRANSLATE_TEXT_FUNCTION: 3,
+            REPLACE_TEXTS_FUNCTION: 3,
+            NAMED_REPLACE_TEXTS_FUNCTION: 3,
+            TRIM_START_FUNCTION: 1,
+            TRIM_START_FUNCTION: 2,
+            TRIM_END_FUNCTION: 1,
+            TRIM_END_FUNCTION: 2,
+            TRIM_END_ALIAS_FUNCTION: 1,
+            TRIM_END_ALIAS_FUNCTION: 2,
+            REPLACE_ANY_CASE_FUNCTION: 3,
+            PAD_TEXT_FUNCTION: 2,
+            PAD_TEXT_FUNCTION: 3,
+            REPEAT_TEXT_FUNCTION: 2,
+            REVERSE_TEXT_FUNCTION: 1,
+            LOWER_TEXT_FUNCTION: 1,
+            UPPER_TEXT_FUNCTION: 1,
+            UPPER_FIRST_FUNCTION: 1,
+            LOWER_FIRST_FUNCTION: 1,
+            UPPER_WORDS_FUNCTION: 1,
+            UPPER_WORDS_FUNCTION: 2,
+            WRAP_WORDS_FUNCTION: 2,
+            WRAP_WORDS_FUNCTION: 3,
+            BREAK_LINES_FUNCTION: 1,
+            BREAK_LINES_FUNCTION: 2,
+            SPLIT_CHUNKS_FUNCTION: 2,
+            SPLIT_CHUNKS_FUNCTION: 3,
+            JOIN_ITEMS_ALIAS_FUNCTION: 1,
+            JOIN_ITEMS_ALIAS_FUNCTION: 2,
+            SPLIT_TEXT_FUNCTION: 2,
+            SPLIT_TEXT_FUNCTION: 3,
+            LIST_PIECES_FUNCTION: 1,
+            LIST_PIECES_FUNCTION: 2,
+            SHUFFLE_TEXT_FUNCTION: 1,
+            INCREMENT_TEXT_FUNCTION: 1,
+            DECREMENT_TEXT_FUNCTION: 1,
+            COUNT_ALIKE_FUNCTION: 2,
+            MEASURE_DISTANCE_FUNCTION: 2,
+            SOUND_CODE_FUNCTION: 1,
+            PHONE_CODE_FUNCTION: 1,
+            PHONE_CODE_FUNCTION: 2,
+            ROTATE_LETTERS_FUNCTION: 1,
+            REORDER_HEBREW_FUNCTION: 1,
+            STRIP_TAGS_FUNCTION: 1,
+            STRIP_TAGS_FUNCTION: 2,
+            READ_FIELDS_FUNCTION: 1,
+            MEASURE_ALIKE_FUNCTION: 3,
         }))
     }
 
@@ -781,7 +839,7 @@ fn give_text_value<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
     slot_cells: &[ScriptValue],
     constant_values: &[ScriptValue],
     call_place: &NumberPlace,
-    make_text: impl FnOnce(&[u8]) -> Option<ScriptValue>,
+    make_text: impl TextPlace,
 ) -> Option<ScriptValue> {
     run_part_quickly(
         (FUNCTION_NUMBER, ARGUMENT_COUNT),
@@ -796,6 +854,9 @@ fn give_text_value<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
                 ScriptValue::IntegerNumber(whole_number) => ValueView::IntegerNumber(*whole_number),
                 ScriptValue::NullValue => ValueView::NullValue,
                 ScriptValue::BooleanValue(boolean_value) => ValueView::BooleanValue(*boolean_value),
+                ScriptValue::ArrayItems(array_value) => {
+                    ValueView::ArrayItems(array_value.find_view())
+                }
                 // The interpreter's loop makes a call with any other.
                 _ => ValueView::FloatNumber(0.0),
             }
@@ -816,7 +877,7 @@ fn call_text_directly<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
         slot_cells,
         constant_values,
         call_place,
-        |made_bytes| TextValue::copy_bytes(made_bytes).map(ScriptValue::TextString),
+        |made_bytes: &[u8]| TextValue::copy_bytes(made_bytes).map(ScriptValue::TextString),
     ) else {
         return false;
     };
@@ -846,7 +907,7 @@ fn renew_text_directly<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
         slot_cells,
         constant_values,
         call_place,
-        |made_bytes| {
+        |made_bytes: &[u8]| {
             if let ScriptValue::TextString(spare_text) = &mut spare_value
                 && spare_text.replace_short(&[made_bytes], made_bytes.len())
             {
