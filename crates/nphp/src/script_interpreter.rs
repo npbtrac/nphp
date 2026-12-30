@@ -10816,11 +10816,17 @@ impl<'run> ScriptInterpreter<'run> {
                     argument_count,
                     function_number,
                 } if is_handler_function(function_number) => {
-                    go_to_found!(self.run_handler_call(
+                    let call_index = find_next_index!();
+                    let found_index = self.run_handler_call(
                         function_number,
                         (target_slot, callee_slot, argument_slot, argument_count),
-                        find_next_index!() + 1
-                    ))
+                        call_index + 1,
+                    );
+                    if found_index.is_err() {
+                        // As below: what fails is the step that stays.
+                        step_items = run_instruction_items[call_index..].iter();
+                    }
+                    go_to_found!(found_index)
                 }
                 RunInstruction::CallOwnNumber { .. } => {
                     let call_index = find_next_index!();

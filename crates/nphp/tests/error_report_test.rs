@@ -222,6 +222,18 @@ fn report_as_php_does() {
             ),
         ),
         (
+            "wrong-handler-count",
+            &[(
+                "main.php",
+                "<?php\nfunction call_it() {\n    return\n        set_error_handler();\n}\ncall_it();\n",
+            )],
+            (
+                255,
+                "\nFatal error: Uncaught ArgumentCountError: set_error_handler() expects at least 1 argument, 0 given in ROOT/main.php:4\nStack trace:\n#0 ROOT/main.php(4): set_error_handler()\n#1 ROOT/main.php(6): call_it()\n#2 {main}\n  thrown in ROOT/main.php on line 4\n",
+                "",
+            ),
+        ),
+        (
             "silence",
             &[(
                 "main.php",
