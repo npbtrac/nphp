@@ -78,7 +78,7 @@ than its work does; since Dec 29, 2026 the test buffers PHP's output
 
 The table is from the i5-10400. With epic 20's story 6 and all that is
 merged into it, every script met its four limits in CI, against PHP
-8.5.13 with its output not buffered (two miss their time limits
+8.5.13 with its output not buffered (and since Dec 30, 2026
 [with it buffered](#phps-output-buffered-dec-29-2026)); its table is in the section of
 [epic 20, story 6](#epic-20-story-6-functions-on-numbers-comparisonparts-epic-20).
 
@@ -174,9 +174,10 @@ the shares of it nphp's two modes took:
 | `script-epic-34.php` | 1,522 ms (43.8%, 19.1%) | 1,528 ms, 24,647 KiB | 667 ms (43.7%), 3,332 KiB (13.5%) | 290 ms (19.0%), 396 KiB (1.6%) |
 | `script-overall.php` | 26,043 ms (9.8%, 5.2%) | 4,565 ms, 24,825 KiB | 2,578 ms (**56.5%**), 4,295 KiB (17.3%) | 1,355 ms (**29.7%**), 995 KiB (4.0%) |
 
-**Two scripts miss their time limits, in both modes**; the pipe hid it. No
-limit and no script was changed, so the test, and CI's comparison job with
-it, fails where they miss, until they meet them:
+**Two scripts missed their time limits, in both modes**; the pipe hid it. No
+limit and no script was changed; nphp was made faster
+([Epic 33](#epic-33-script-overallphp-against-a-php-that-waits-less)).
+What they took, on this Xeon:
 
 | Script | Interpreter mode (at most 50%) | Compiler mode (at most 25%) |
 |---|---|---|
@@ -185,8 +186,17 @@ it, fails where they miss, until they meet them:
 
 Against PHP's time into `/dev/null` with no buffer, as `compare_parts.py`
 would measure them, `script-epic-16.php` would take 31.9% and 15.8%, and
-`script-overall.php` 47.8% and 25.1%. Every other script meets its four
-limits, and every script its memory limits. The tables of whole scripts in
+`script-overall.php` 47.8% and 25.1%.
+
+With nphp as Epic 33 left it, every script meets its four limits. The two,
+from this test (3 rounds, averages) on a Xeon at 2.60 GHz, Dec 30, 2026:
+
+| Script | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| `script-epic-16.php` | 2,988 ms, 23,469 KiB | 1,442 ms (48.3%), 3,640 KiB (15.5%) | 746 ms (25.0%), 640 KiB (2.7%) |
+| `script-overall.php` | 6,382 ms, 23,632 KiB | 2,921 ms (45.8%), 4,212 KiB (17.8%) | 1,427 ms (22.4%), 1,720 KiB (7.3%) |
+
+`script-epic-16.php` compiled is at the edge there (24.96%). The tables of whole scripts in
 the other sections were measured by the test through the pipe with no
 buffer, unless they say otherwise: PHP's times there, of scripts that print
 a lot, are too long, and nphp's shares too small.
@@ -4615,11 +4625,10 @@ What brought them down:
 Ordered by how far each part is from its goal, or by how much it would
 bring to every script.
 
-0. **`script-overall.php` and `script-epic-16.php`, in both modes.** With
-   PHP's output buffered they take 56.5% and 53.7% of PHP's time
-   interpreted (the limit is 50%), and 29.7% and 26.6% compiled (25%):
-   [the numbers](#phps-output-buffered-dec-29-2026). They are the only
-   whole scripts over a limit.
+0. **`script-epic-16.php`, in both modes, against a buffered PHP.** It takes
+   25.0% of PHP's time compiled (the limit is 25%) and 48.3% interpreted
+   (50%) on a Xeon at 2.60 GHz:
+   [the numbers](#phps-output-buffered-dec-29-2026).
 0. **`script-epic-18.php` compiled on AMD's Zen 5.** It takes 23.0% of PHP's
    time there (up to 23.9%, the limit is 25%), in CI on the EPYC 9V45. What
    is left is the length of the loop's code. Half of a program's variables
