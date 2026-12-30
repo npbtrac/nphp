@@ -460,7 +460,7 @@ pub fn run_script_program(
     let mut script_interpreter = create_interpreter(
         &prepared_program,
         random_source,
-        OutputTarget::OutputSink(output_sink),
+        OutputTarget::create_sink(output_sink),
         None,
         Rc::clone(&shared_world),
         create_first_cells(&prepared_program),
@@ -484,6 +484,8 @@ pub fn run_script_program(
     let run_result = script_interpreter
         .print_messages_unplaced()
         .and_then(|()| script_interpreter.run_block(0));
+    let flush_result = script_interpreter.output_target.flush_output();
+    let run_result = run_result.and(flush_result);
     let left_scope = script_interpreter.leave_script_scope();
     let function_switch_items = core::mem::take(&mut script_interpreter.function_switch_items);
     drop(script_interpreter);
@@ -562,7 +564,7 @@ fn run_shutdown_calls(
     let mut script_interpreter = create_interpreter(
         prepared_program,
         random_source,
-        OutputTarget::OutputSink(output_sink),
+        OutputTarget::create_sink(output_sink),
         None,
         Rc::clone(shared_world),
         script_cells,
@@ -571,7 +573,7 @@ fn run_shutdown_calls(
     script_interpreter.named_scope_items.extend(named_scope);
     script_interpreter.function_switch_items = function_switch_items;
     let mut call_index = 0;
-    loop {
+    let shutdown_result = loop {
         let Some(shutdown_call) = shared_world.borrow_mut().take_shutdown_call(call_index) else {
             break Ok(());
         };
@@ -580,7 +582,9 @@ fn run_shutdown_calls(
         if call_result.is_err() {
             break call_result;
         }
-    }
+    };
+    let flush_result = script_interpreter.output_target.flush_output();
+    shutdown_result.and(flush_result)
 }
 
 /// Prints PHP's error that ended the script, when `error_reporting`
@@ -2399,19 +2403,57 @@ const OUTSIDE_FUNCTION_BASE: i64 = 1 << 40;
 
 /// Where an interpreter writes what the script prints.
 enum OutputTarget<'run> {
-    /// The script's own output.
-    OutputSink(&'run mut dyn OutputWrite),
+    /// The script's own output, and the bytes that wait to go there
+    /// together: most of what `echo` prints is a few bytes. They go when
+    /// the next don't fit, and at the end ([`OutputTarget::flush_output`]).
+    OutputSink(&'run mut dyn OutputWrite, Vec<u8>),
     /// What code from `eval` printed, until it goes to the interpreter
     /// that runs the `eval`: when that code ends, or calls back.
     OutputBuffer(Vec<u8>),
 }
 
-impl OutputTarget<'_> {
+/// How many bytes wait at most in an [`OutputTarget::OutputSink`].
+const WAITING_OUTPUT_SIZE: usize = 4096;
+
+impl<'run> OutputTarget<'run> {
+    fn create_sink(output_sink: &'run mut dyn OutputWrite) -> OutputTarget<'run> {
+        OutputTarget::OutputSink(output_sink, Vec::with_capacity(WAITING_OUTPUT_SIZE))
+    }
+
+    #[inline(always)]
     fn write_output(&mut self, output_bytes: &[u8]) -> Result<(), RunStop> {
+        if let OutputTarget::OutputSink(_, waiting_bytes) = self
+            && output_bytes.len() <= waiting_bytes.capacity() - waiting_bytes.len()
+        {
+            waiting_bytes.extend_from_slice(output_bytes);
+            return Ok(());
+        }
+        self.write_long_output(output_bytes)
+    }
+
+    /// Sends the bytes that wait to the script's own output.
+    fn flush_output(&mut self) -> Result<(), RunStop> {
+        if let OutputTarget::OutputSink(output_sink, waiting_bytes) = self {
+            let write_result = output_sink.write_all_bytes(waiting_bytes);
+            waiting_bytes.clear();
+            write_result.map_err(RunStop::OutputFailure)?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn write_long_output(&mut self, output_bytes: &[u8]) -> Result<(), RunStop> {
+        self.flush_output()?;
         match self {
-            OutputTarget::OutputSink(output_sink) => output_sink
-                .write_all_bytes(output_bytes)
-                .map_err(RunStop::OutputFailure),
+            OutputTarget::OutputSink(output_sink, waiting_bytes) => {
+                if output_bytes.len() < waiting_bytes.capacity() {
+                    waiting_bytes.extend_from_slice(output_bytes);
+                    return Ok(());
+                }
+                output_sink
+                    .write_all_bytes(output_bytes)
+                    .map_err(RunStop::OutputFailure)
+            }
             OutputTarget::OutputBuffer(output_buffer) => {
                 output_buffer.extend_from_slice(output_bytes);
                 Ok(())
@@ -10750,6 +10792,20 @@ impl<'run> ScriptInterpreter<'run> {
                 | RunInstruction::CallNumberSlots { .. } => {
                     go_to_found!(self.run_own_step(run_instruction, find_next_index!()))
                 }
+                // A handler's or a setting's function: past the step after it.
+                RunInstruction::CallOwnNumber {
+                    target_slot,
+                    callee_slot,
+                    argument_slot,
+                    argument_count,
+                    function_number,
+                } if is_handler_function(function_number) => {
+                    go_to_found!(self.run_handler_call(
+                        function_number,
+                        (target_slot, callee_slot, argument_slot, argument_count),
+                        find_next_index!() + 1
+                    ))
+                }
                 RunInstruction::CallOwnNumber { .. } => {
                     let call_index = find_next_index!();
                     let found_index = self.run_own_step(run_instruction, call_index);
@@ -12120,17 +12176,9 @@ impl<'run> ScriptInterpreter<'run> {
                         .map(|()| next_index)
                         .map_err(InstructionFailure::RunStopped);
                 }
-                match &mut self.output_target {
-                    OutputTarget::OutputSink(output_sink) => {
-                        output_sink.write_all_bytes(echo_bytes).map_err(|io_error| {
-                            InstructionFailure::RunStopped(RunStop::OutputFailure(io_error))
-                        })
-                    }
-                    OutputTarget::OutputBuffer(output_buffer) => {
-                        output_buffer.extend_from_slice(echo_bytes);
-                        Ok(())
-                    }
-                }
+                self.output_target
+                    .write_output(echo_bytes)
+                    .map_err(InstructionFailure::RunStopped)
             }
             CodeInstruction::PrintText { text_index } => self.print_text(text_index),
             CodeInstruction::IncludeFile {
@@ -15238,9 +15286,6 @@ impl<'run> ScriptInterpreter<'run> {
                 function_number,
             } => {
                 let call_slots = (target_slot, callee_slot, argument_slot, argument_count);
-                if is_handler_function(function_number) {
-                    return self.run_handler_call(function_number, call_slots, next_index + 1);
-                }
                 self.write_integer(callee_slot, function_number);
                 self.run_own_call(call_slots, next_index + 1)
             }

@@ -56,7 +56,7 @@ use crate::program_settings::{
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
     FATAL_KIND, UserCall, ValueCell, allocate_uncounted, append_call_frame, copy_cell, find_heap_state, find_held_cell, find_stop_kind,
-    keep_message, keep_message_bytes, keep_notices, read_tag, release_uncounted, release_value, view_cell, write_exit_call,
+    keep_message, keep_message_bytes, keep_notices, read_cell_words, read_tag, release_uncounted, release_value, view_cell, write_exit_call,
     write_failure, write_stop,
 };
 use crate::value_rules::{
@@ -1996,7 +1996,22 @@ pub unsafe extern "C" fn nphp_pass_arguments(
 ) -> u64 {
     for argument_index in 0..argument_count.min(parameter_count) as usize {
         // Safety: the index stays below both the frame's parameters and the call's values.
-        unsafe { copy_cell(frame_cells.add(argument_index), argument_cells.add(argument_index)) };
+        let (frame_cell, argument_cell) =
+            unsafe { (frame_cells.add(argument_index), argument_cells.add(argument_index)) };
+        let argument_tag = read_tag(argument_cell);
+        // The frame's cell is unset: a string (one use more) or a value
+        // that holds no memory takes its place at once.
+        // Safety: as above; a cell tagged as a string holds a live one.
+        unsafe {
+            if argument_tag == TEXT_TAG {
+                text_heap::retain_text((*argument_cell).cell_payload as *mut TextBlock);
+                *frame_cell = read_cell_words(argument_cell);
+            } else if argument_tag < TEXT_TAG {
+                *frame_cell = read_cell_words(argument_cell);
+            } else {
+                copy_cell(frame_cell, argument_cell);
+            }
+        }
     }
     if count_slot == u64::from(u32::MAX) {
         return 0;
