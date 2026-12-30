@@ -190,13 +190,13 @@ pub unsafe fn release_value(value_cell: *mut ValueCell) {
         }
     } else if read_tag(value_cell) == ARRAY_TAG {
         // Safety: the tag says the payload is an array's live block.
-        unsafe { release_array(value_cell) };
+        unsafe { release_array((*value_cell).cell_payload) };
     } else if read_tag(value_cell) == REFERENCE_TAG {
         // Safety: the tag says the payload is a reference's live block.
-        unsafe { release_reference(value_cell) };
+        unsafe { release_reference((*value_cell).cell_payload) };
     } else if read_tag(value_cell) == CLOSURE_TAG {
         // Safety: the tag says the payload is a closure's live block.
-        unsafe { release_closure(value_cell) };
+        unsafe { release_closure((*value_cell).cell_payload) };
     }
 }
 
@@ -204,32 +204,51 @@ pub unsafe fn release_value(value_cell: *mut ValueCell) {
 /// let go of a string or a number need nothing saved for it.
 ///
 /// # Safety
-/// As [`release_value`]; the cell holds an array.
+/// As [`release_value`]; the payload is that of a cell that holds an array.
 #[inline(never)]
-unsafe fn release_array(value_cell: *mut ValueCell) {
+unsafe fn release_array(cell_payload: u64) {
     // Safety: the cell's use of the block is let go of.
-    unsafe { drop(ArrayValue::from_address((*value_cell).cell_payload)) };
+    unsafe { drop(ArrayValue::from_address(cell_payload)) };
 }
 
 /// [`release_array`] of a reference.
 ///
 /// # Safety
-/// As [`release_value`]; the cell holds a reference.
+/// As [`release_value`]; the payload is that of a cell that holds a reference.
 #[inline(never)]
-unsafe fn release_reference(value_cell: *mut ValueCell) {
+unsafe fn release_reference(cell_payload: u64) {
     // Safety: the cell's use of the block is let go of.
-    unsafe { drop(ReferenceValue::from_address((*value_cell).cell_payload)) };
+    unsafe { drop(ReferenceValue::from_address(cell_payload)) };
 }
 
 /// [`release_array`] of a closure.
 ///
 /// # Safety
-/// As [`release_value`]; the cell holds a closure.
+/// As [`release_value`]; the payload is that of a cell that holds a closure.
 #[cold]
 #[inline(never)]
-unsafe fn release_closure(value_cell: *mut ValueCell) {
+unsafe fn release_closure(cell_payload: u64) {
     // Safety: the cell's use of the block is let go of.
-    unsafe { drop(ClosureValue::from_address((*value_cell).cell_payload)) };
+    unsafe { drop(ClosureValue::from_address(cell_payload)) };
+}
+
+/// Whether the words of a cell name a block that is counted.
+#[inline(always)]
+pub fn holds_block(cell_words: &ValueCell) -> bool {
+    cell_words.cell_tag as u8 >= TEXT_TAG
+}
+
+/// [`release_value`] of the words a cell held, once others are written
+/// over them. It is the last call of the routines that do this, so they
+/// save no register and take no room on the stack for it.
+///
+/// # Safety
+/// The words were a live cell's, whose use of the block nothing else
+/// lets go of.
+#[inline(never)]
+pub unsafe fn release_words(mut cell_words: ValueCell) {
+    // Safety: the caller's promise.
+    unsafe { release_value(&mut cell_words) };
 }
 
 /// One use more of the reference in a cell: apart, as [`release_array`].
@@ -308,8 +327,11 @@ pub unsafe fn copy_cell(target_cell: *mut ValueCell, source_cell: *const ValueCe
             core::mem::forget(closure_view.share_closure());
         }
         let source_words = read_cell_words(source_cell);
-        release_value(target_cell);
+        let held_words = read_cell_words(target_cell);
         (*target_cell) = source_words;
+        if holds_block(&held_words) {
+            release_words(held_words);
+        }
     }
 }
 

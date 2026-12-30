@@ -196,7 +196,19 @@ from this test (3 rounds, averages) on a Xeon at 2.60 GHz, Dec 30, 2026:
 | `script-epic-16.php` | 2,988 ms, 23,469 KiB | 1,442 ms (48.3%), 3,640 KiB (15.5%) | 746 ms (25.0%), 640 KiB (2.7%) |
 | `script-overall.php` | 6,382 ms, 23,632 KiB | 2,921 ms (45.8%), 4,212 KiB (17.8%) | 1,427 ms (22.4%), 1,720 KiB (7.3%) |
 
-`script-epic-16.php` compiled is at the edge there (24.96%). The tables of whole scripts in
+In CI, on a Xeon Platinum 8573C, `script-overall.php` still missed: 49.3%
+interpreted and **26.4%** compiled. The
+[second round](#second-round-rare-paths-apart-dec-30-2026) is for that. With
+it, two runs of the test on the Xeon at 2.60 GHz:
+
+| Script | Interpreter mode | Compiler mode |
+|---|---|---|
+| `script-epic-16.php` | **50.02%**, 49.3% | 24.0%, 24.3% |
+| `script-overall.php` | 46.2%, 46.2% | 20.2%, 20.9% |
+
+`script-epic-16.php` interpreted is at the edge there: over 8 rounds it
+takes 48.7%, as the build before (48.9%), and three rounds can cross the
+limit. On CI's Xeon Platinum it took 42.2%. The tables of whole scripts in
 the other sections were measured by the test through the pipe with no
 buffer, unless they say otherwise: PHP's times there, of scripts that print
 a lot, are too long, and nphp's shares too small.
@@ -4620,14 +4632,48 @@ What brought them down:
   compiled, have quick ways as `ini_get` has, and a string given to a
   function of the script takes its place in the frame at once.
 
+#### Second round: rare paths apart (Dec 30, 2026)
+
+Compiled programs only: `script-overall.php` runs 11,640 → 10,706
+instructions a turn (counted before the build's profiles were written
+again), and its middle time goes from 1,533 to 1,398 ms (9% less; the least
+of 20 runs in turn, 1,437 to 1,301 ms), on a Xeon at 2.60 GHz. The other
+scripts take 0 to 4% less, compiled. Compiled memory is at most 8 KiB more, or up
+to 60 KiB less. What brought it down:
+
+- **the rare part of what programs call most is a function of its own**:
+  copying and letting go of a value, printing a number, reading a value as
+  text, sums, the array's own pointer and calls by name. The usual part
+  then saves no registers;
+- **a short string's key in a table of at most 4 places** is looked for by
+  going through the places, with no hash;
+- **strings compared with one of 1 to 8 bytes written in the script** are
+  compared in the program's own code, with no call;
+- **`$row[] =` and arrays emptied and filled again** go their short way
+  first, and values that hold no block are written over with nothing to let
+  go of.
+
+What it costs: 2 KB of code, so one more page (4 KiB) in every program, and
+in the memory of the smallest (148 to 152 KiB).
+
+In interpreter mode nothing is won: `script-overall.php` takes the same
+time within the spread. `script-epic-19.php` takes 4 to 5% longer and
+`script-epic-12.php` 2 to 3%, with 0.3% more instructions in the first: the
+code is the same, placed elsewhere by the profile recorded again.
+
+Tried and left out: one `rand()` shared by both modes (1 to 4% slower),
+search windows placed by how often they are used, and going back into a
+loop's quick way after fewer steps (3 to 24 tried, no difference).
+
 ## What to look at next
 
 Ordered by how far each part is from its goal, or by how much it would
 bring to every script.
 
 0. **`script-epic-16.php`, in both modes, against a buffered PHP.** It takes
-   25.0% of PHP's time compiled (the limit is 25%) and 48.3% interpreted
-   (50%) on a Xeon at 2.60 GHz:
+   24% of PHP's time compiled (the limit is 25%) and 49 to 50% interpreted
+   (50%) on a Xeon at 2.60 GHz; `script-overall.php` took 49.3% interpreted
+   on CI's Xeon Platinum 8573C:
    [the numbers](#phps-output-buffered-dec-29-2026).
 0. **`script-epic-18.php` compiled on AMD's Zen 5.** It takes 23.0% of PHP's
    time there (up to 23.9%, the limit is 25%), in CI on the EPYC 9V45. What
