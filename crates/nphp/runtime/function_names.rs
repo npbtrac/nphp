@@ -685,6 +685,27 @@ pub unsafe extern "C" fn nphp_call_known(
     constant_cell: *mut ValueCell,
     function_number: i64,
 ) -> NumberPair {
+    // Those with a quick way, each with its number a constant.
+    macro_rules! call_quickly {
+        ($($known_number:ident),*) => {
+            match function_number {
+                $($known_number => {
+                    // Safety: as this function's contract.
+                    return unsafe {
+                        call_known_function(
+                            $known_number,
+                            (argument_cells, argument_count),
+                            function_table,
+                            switch_base,
+                            constant_cell,
+                        )
+                    };
+                })*
+                _ => {}
+            }
+        };
+    }
+    call_quickly!(INI_ALTER_FUNCTION, MEMORY_USAGE_FUNCTION, PEAK_USAGE_FUNCTION);
     let mut call_state = CallState {
         function_number,
         argument_cells: argument_cells as u64,
@@ -1289,7 +1310,7 @@ unsafe fn resolve_own_call(
                     Ok(Some(new_level)) if new_level != old_level => {
                         // The setting `error_reporting` takes the number.
                         if !write_level_value(new_level) {
-                            write_error_level(new_level);
+                            write_error_level(i64::from(new_level as i32));
                         }
                     }
                     Ok(Some(_)) => {}
@@ -3154,6 +3175,23 @@ unsafe fn resolve_quick_call(
         }
         ERROR_REPORTING_FUNCTION if argument_count == 0 => {
             give_value(call_state, read_error_level() as u64, INTEGER_TAG);
+            Some(0)
+        }
+        ERROR_REPORTING_FUNCTION if argument_count == 1 && read_tag(argument_cells) == INTEGER_TAG => {
+            // Safety: a whole number's cell.
+            let new_level = unsafe { (*argument_cells).cell_payload } as i64;
+            let old_level = read_error_level();
+            // The setting `error_reporting` takes the number.
+            if new_level != old_level && !write_level_value(new_level) {
+                return None;
+            }
+            give_value(call_state, old_level as u64, INTEGER_TAG);
+            Some(0)
+        }
+        MEMORY_USAGE_FUNCTION | PEAK_USAGE_FUNCTION if argument_count == 0 => {
+            let usage_value =
+                find_usage_value(call_state.function_number, None, &NoticeList::default());
+            give_value(call_state, usage_value as u64, INTEGER_TAG);
             Some(0)
         }
         INI_GET_FUNCTION if argument_count == 1 => {
