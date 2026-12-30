@@ -14758,13 +14758,18 @@ impl NativeCompiler<'_> {
                 .is_number()
     }
 
-    /// Whether a slot of the block being written never holds a string:
-    /// writing it lets go of nothing.
+    /// Whether a slot of the block being written holds no string or array,
+    /// ever or when the instruction being written starts: writing it lets
+    /// go of nothing.
     fn is_text_free(&self, slot_index: u32) -> bool {
         !self
             .slot_types
             .find_slot_set(slot_index)
             .may_be(SlotKinds::COUNTED_VALUE)
+            || self.instruction_index.is_some_and(|instruction_index| {
+                self.slot_types
+                    .is_plain_before(instruction_index, slot_index)
+            })
     }
 
     /// What an operand of the instruction being written holds when it

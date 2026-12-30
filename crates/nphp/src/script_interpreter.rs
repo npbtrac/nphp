@@ -7052,27 +7052,25 @@ impl<'run> ScriptInterpreter<'run> {
         Ok(())
     }
 
-    /// The call of an error handler, a function of the script, with the
-    /// values of a message, made ready in a few steps
-    /// ([`Self::start_found_call`]'s): its parameters take the first
-    /// values, and those past them are dropped, as the function doesn't
-    /// keep its call's values. Gives its block; `None`, with nothing changed, leaves the
-    /// call to the long way, which explains the others. The value goes
-    /// in the slot added last to the caller's frame.
-    fn start_handler_call(
+    /// The call of an error handler, a function of the script that is
+    /// declared, takes the first of its 4 values or all, and doesn't keep
+    /// its call's values, within the limits of calls: the function, and
+    /// its frame, for [`Self::enter_handler`] to start with its values.
+    /// `None`, with nothing changed, leaves the call to the long way,
+    /// which explains the others.
+    #[inline(always)]
+    fn find_handler_frame(
         &mut self,
         function_number: i64,
-        argument_values: &mut [ScriptValue; 4],
-    ) -> Option<usize> {
+    ) -> Option<(DirectCall, Vec<ScriptValue>)> {
         let function_number = self.enter_closure(function_number);
         if !(0..OUTSIDE_FUNCTION_BASE).contains(&function_number) {
             return None;
         }
         let function_index = function_number as usize;
         let direct_call = self.direct_call_items.get(function_index).copied()??;
-        let parameter_count = direct_call.parameter_count as usize;
         if direct_call.kept_count_slot.is_some()
-            || parameter_count > argument_values.len()
+            || direct_call.parameter_count > 4
             || !self.function_switch_items[function_index]
         {
             return None;
@@ -7085,27 +7083,30 @@ impl<'run> ScriptInterpreter<'run> {
         {
             return None;
         }
-        let mut callee_cells = self.take_spare_frame(frame_size);
-        for (callee_cell, argument_value) in callee_cells[..parameter_count]
-            .iter_mut()
-            .zip(argument_values)
-        {
-            core::mem::swap(callee_cell, argument_value);
-        }
+        self.frame_slot_count = frame_slot_count;
+        Some((direct_call, self.take_spare_frame(frame_size)))
+    }
+
+    /// Starts the call [`Self::find_handler_frame`] found, its values in
+    /// `callee_cells`, for the instruction `instruction_item`: the block
+    /// that runs next. The value goes in the slot added last to the
+    /// caller's frame.
+    #[inline(always)]
+    fn enter_handler(
+        &mut self,
+        direct_call: DirectCall,
+        callee_cells: Vec<ScriptValue>,
+        instruction_item: (usize, usize),
+    ) -> usize {
         let caller_cells = core::mem::replace(&mut self.slot_cells, callee_cells);
         self.call_depth += 1;
-        self.frame_slot_count = frame_slot_count;
-        let shown_place = self
-            .shown_call_place
-            .take()
-            .map(|(shown_block, shown_index)| (shown_block as u32, shown_index as u32));
         self.call_record_items.push(CallRecord::create_record(
             (direct_call.function_block, caller_cells.len() as u32 - 1),
-            shown_place,
+            Some((instruction_item.0 as u32, instruction_item.1 as u32)),
             caller_cells,
             (0, 0, &[]),
         ));
-        Some(direct_call.function_block as usize)
+        direct_call.function_block as usize
     }
 
     /// A [`RunInstruction::CallFoundSlots`] the way of a direct call, when
@@ -10786,6 +10787,21 @@ impl<'run> ScriptInterpreter<'run> {
                             go_next!()
                         }
                     }
+                }
+                RunInstruction::CallOwnSlots {
+                    target_slot,
+                    callee_slot,
+                    argument_slot,
+                    argument_count,
+                } if let ScriptValue::IntegerNumber(function_number) =
+                    self.slot_cells[callee_slot as usize]
+                    && is_handler_function(function_number) =>
+                {
+                    go_to_found!(self.run_handler_call(
+                        function_number,
+                        (target_slot, callee_slot, argument_slot, argument_count),
+                        find_next_index!()
+                    ))
                 }
                 RunInstruction::CallOwnSlots { .. }
                 | RunInstruction::CallNumber { .. }
@@ -18038,6 +18054,20 @@ impl<'run> ScriptInterpreter<'run> {
         let failed_index = instruction_index - 1;
         let mut code_instruction =
             self.bytecode_program.block_items[block_index].instruction_items[failed_index];
+        // A copy alone needs no look at what each instruction reads.
+        if let (
+            InstructionFailure::UnsetOperand(0),
+            CodeInstruction::CopyValue {
+                target_slot,
+                source_operand: ValueOperand::SlotValue(_),
+            },
+        ) = (&instruction_failure, code_instruction)
+        {
+            self.warn_unset_operand(block_index, failed_index, 0)
+                .map_err(InstructionFailure::RunStopped)?;
+            self.write_slot(target_slot, ScriptValue::NullValue);
+            return Ok(instruction_index);
+        }
         loop {
             match instruction_failure {
                 InstructionFailure::Noticed(next_index) => {
@@ -18607,15 +18637,10 @@ impl<'run> ScriptInterpreter<'run> {
                 path_value
             }
         };
-        let mut argument_values = [
-            ScriptValue::IntegerNumber(message_level),
-            match message_text {
-                Some(message_text) => ScriptValue::TextString(message_text),
-                None => self.find_message_value(error_message),
-            },
-            path_value,
-            ScriptValue::IntegerNumber(i64::from(line_number)),
-        ];
+        let message_value = match message_text {
+            Some(message_text) => ScriptValue::TextString(message_text),
+            None => self.find_message_value(error_message),
+        };
         // Code from `eval`, or a compiled program, numbers the functions
         // its own way: the handler is found by its name.
         let found_number = if error_handler.program_key == self.find_program_key() {
@@ -18627,29 +18652,56 @@ impl<'run> ScriptInterpreter<'run> {
             )
             .map(|function_number| function_number.expect("a handler is a function"))
         };
-        let call_result = found_number.and_then(|function_number| {
-            self.shown_call_place = Some(instruction_item);
-            self.shared_world.borrow_mut().handler_depth += 1;
-            // The value goes in a slot added to the frame that runs, for
-            // the time of the call.
-            self.slot_cells.push(ScriptValue::NoValue);
-            let call_result = if let Some(function_block) =
-                self.start_handler_call(function_number, &mut argument_values)
-            {
-                self.run_entered_call(function_block, true)
-            } else {
-                self.slot_cells.pop();
-                let call_rule = self
-                    .find_handler_caller(instruction_item)
-                    .map_or(CallRule::InternalCall, |(is_strict, _)| {
-                        CallRule::create_code(is_strict)
-                    });
-                self.call_found_function(function_number, argument_values.into(), call_rule)
-            };
-            self.shared_world.borrow_mut().handler_depth -= 1;
-            self.shown_call_place = None;
-            call_result
-        });
+        let call_result = match found_number {
+            Ok(function_number) => {
+                self.shared_world.borrow_mut().handler_depth += 1;
+                let call_result = if let Some((direct_call, mut callee_cells)) =
+                    self.find_handler_frame(function_number)
+                {
+                    // Straight into the frame: the values past the
+                    // function's parameters are dropped, as PHP does.
+                    let parameter_count = direct_call.parameter_count;
+                    if parameter_count > 0 {
+                        callee_cells[0] = ScriptValue::IntegerNumber(message_level);
+                    }
+                    if parameter_count > 1 {
+                        callee_cells[1] = message_value;
+                    }
+                    if parameter_count > 2 {
+                        callee_cells[2] = path_value;
+                    }
+                    if parameter_count > 3 {
+                        callee_cells[3] = ScriptValue::IntegerNumber(i64::from(line_number));
+                    }
+                    // The value goes in a slot added to the frame that
+                    // runs, for the time of the call.
+                    self.slot_cells.push(ScriptValue::NoValue);
+                    let function_block =
+                        self.enter_handler(direct_call, callee_cells, instruction_item);
+                    self.run_entered_call(function_block, true)
+                } else {
+                    self.shown_call_place = Some(instruction_item);
+                    let argument_values = vec![
+                        ScriptValue::IntegerNumber(message_level),
+                        message_value,
+                        path_value,
+                        ScriptValue::IntegerNumber(i64::from(line_number)),
+                    ];
+                    let call_rule = self
+                        .find_handler_caller(instruction_item)
+                        .map_or(CallRule::InternalCall, |(is_strict, _)| {
+                            CallRule::create_code(is_strict)
+                        });
+                    let call_result =
+                        self.call_found_function(function_number, argument_values, call_rule);
+                    self.shown_call_place = None;
+                    call_result
+                };
+                self.shared_world.borrow_mut().handler_depth -= 1;
+                call_result
+            }
+            Err(instruction_failure) => Err(instruction_failure),
+        };
         // A handler that set none (or set `null`) leaves itself set.
         self.shared_world
             .borrow_mut()
