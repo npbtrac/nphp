@@ -4665,6 +4665,54 @@ Tried and left out: one `rand()` shared by both modes (1 to 4% slower),
 search windows placed by how often they are used, and going back into a
 loop's quick way after fewer steps (3 to 24 tried, no difference).
 
+#### Third round: the loop of numbers goes on (Dec 30, 2026)
+
+Interpreter mode only. CI's EPYC 9V74 measured `script-overall.php` at
+52.7% interpreted (the limit is 50%). It now takes 8% less time (the middle
+of 60 short runs in turn, 162.8 to 150.0 ms, on a Xeon at 2.60 GHz) and
+runs about 8% fewer instructions. What brought it down:
+
+- **a step that needs the interpreter no longer ends the loop of numbers**
+  (`RunHost`, `run_host_step`): `echo` of a text or a variable, variables
+  and functions by a worked-out name, `@`, short calls and an extension's
+  tests. The loop left at each of these, and the steps after it ran in the
+  interpreter's general loop until the next turn;
+- **jumps forward to a loop's end, and globals a script's own frame reads**,
+  are steps of that loop too (`JumpThenTurn`, `ReadOwnGlobal`);
+- **a call by name with more values than the function has parameters** takes
+  the short way, if the function doesn't ask for them.
+
+Such a step takes longer from there than in the general loop, so a turn
+goes there only with enough steps of numbers to make up for it
+(`count_lost_steps`). Without that rule `script-epic-34.php`, whose loops
+are mostly calls to `ctype`, took 29% longer.
+
+The other scripts, interpreted, before and after (middle of 8 runs in turn):
+
+| Script | Before | After |
+|---|---:|---:|
+| `script-epic-12.php` | 339.5 ms | 335.7 ms |
+| `script-epic-13.php` | 972.9 ms | 969.7 ms |
+| `script-epic-14.php` | 536.6 ms | 478.0 ms |
+| `script-epic-15.php` | 1,180.8 ms | 1,141.5 ms |
+| `script-epic-16.php` | 1,516.6 ms | 1,496.5 ms |
+| `script-epic-17.php` | 936.8 ms | 899.3 ms |
+| `script-epic-18.php` | 999.0 ms | 996.5 ms |
+| `script-epic-19.php` | 575.1 ms | 523.6 ms |
+| `script-epic-20.php` | 1,202.6 ms | 1,184.4 ms |
+| `script-epic-21.php` | 2,721.4 ms | 2,815.4 ms |
+| `script-epic-34.php` | 563.9 ms | 555.2 ms |
+
+`script-epic-21.php` took 3% longer in these runs, and 1% less in a single
+run of `compare_parts.py`. In one run of each, interpreted memory went from 44 KiB less
+to 88 KiB more. The comparison as CI runs it met every limit there:
+`script-overall.php` took 43.5% interpreted and 21.1% compiled,
+`script-epic-16.php`, the nearest, 47.9% and 24.3%.
+
+Tried and left out: running these steps outside the loop and coming back
+(no gain: about 115 instructions each time), and two elements joined or
+added as one step of the loop (`script-epic-34.php` still 29% slower).
+
 ## What to look at next
 
 Ordered by how far each part is from its goal, or by how much it would

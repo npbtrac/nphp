@@ -204,6 +204,10 @@ enum NumberStep {
     /// A step of strings, constants or several comparisons, run by a
     /// function outside the loop ([`run_aside_step`]).
     RunAside,
+    /// A step that needs the interpreter for a moment
+    /// ([`super::run_host_step`]).
+    #[cfg(not(nphp_runtime))]
+    RunHost,
     /// [`RunInstruction::CallNumber`] and
     /// [`RunInstruction::CallNumberSlots`], run by a function outside the
     /// loop ([`call_aside`]), then on after the steps they join.
@@ -2037,6 +2041,9 @@ fn find_number_range(step_items: &[RunInstruction]) -> Option<core::ops::Range<u
         {
             add_range(step_index, outer_end);
         }
+        if let RunInstruction::JumpThenTurn { target_index } = run_instruction {
+            add_range(*target_index as usize, outer_end);
+        }
     }
     number_range
 }
@@ -2202,6 +2209,8 @@ fn create_number_step(
     match find_number_step(step_items, step_index, first_index) {
         Some(number_step) => number_step,
         None if step_items.get(step_index).is_some_and(is_aside_step) => NumberStep::RunAside,
+        #[cfg(not(nphp_runtime))]
+        None if step_items.get(step_index).is_some_and(super::is_host_step) => NumberStep::RunHost,
         None => NumberStep::LeaveLoop,
     }
 }
@@ -2806,7 +2815,9 @@ fn find_item_end(run_instruction: &RunInstruction, step_index: usize) -> usize {
 /// Whether [`run_aside_step`] knows a step.
 fn is_aside_step(run_instruction: &RunInstruction) -> bool {
     #[cfg(not(nphp_runtime))]
-    if let RunInstruction::ChooseText { .. } = run_instruction {
+    if let RunInstruction::ChooseText { .. } | RunInstruction::ReadOwnGlobal { .. } =
+        run_instruction
+    {
         return true;
     }
     #[cfg(not(nphp_runtime))]
@@ -3859,7 +3870,8 @@ fn find_number_step(
                 second_source,
             }
         }
-        RunInstruction::JumpAlways { target_index } => NumberStep::GoTo {
+        RunInstruction::JumpAlways { target_index }
+        | RunInstruction::JumpThenTurn { target_index } => NumberStep::GoTo {
             next_index: find_index(target_index),
         },
         RunInstruction::WalkNext {
@@ -6975,6 +6987,15 @@ fn mark_loop_ends(step_items: &mut [RunInstruction], joined_range: &core::ops::R
         {
             *turns_numbers = true;
         }
+        // So does a jump forward, such as the one past the other functions
+        // a call by a worked-out name may be of: the turn left for the name.
+        if step_index >= loop_start
+            && let RunInstruction::JumpAlways { target_index } = step_items[step_index]
+            && target_index as usize > step_index
+            && starts_with_numbers(step_items, target_index as usize, LEAST_STEPS_TO_LEAVE)
+        {
+            step_items[step_index] = RunInstruction::JumpThenTurn { target_index };
+        }
         // So does the copy of a closure's function, once the closure is
         // known to be of it.
         #[cfg(not(nphp_runtime))]
@@ -7030,6 +7051,39 @@ fn mark_found_calls(step_items: &mut [RunInstruction], joined_range: &core::ops:
     }
 }
 
+/// How many steps of numbers a turn has to have for the `host_count` steps
+/// in it that need the interpreter: each takes as much longer from this
+/// loop as two such steps take less. With one of those in the turn, two
+/// elements read and joined or added count for nothing either: the
+/// interpreter's loop does the three steps at once.
+fn count_lost_steps(host_count: usize, pair_count: usize) -> usize {
+    if host_count == 0 {
+        return 0;
+    }
+    2 * host_count + 3 * pair_count
+}
+
+/// Whether the interpreter's loop does this step and the two after it at
+/// once ([`RunInstruction::JoinTwoItems`]).
+#[cfg(not(nphp_runtime))]
+fn is_pair_read(step_items: &[RunInstruction], step_index: usize) -> bool {
+    matches!(
+        step_items.get(step_index..),
+        Some([
+            RunInstruction::ReadCharacterSlot {
+                read_kind: OffsetReadKind::PlainRead,
+                ..
+            },
+            RunInstruction::ReadCharacterSlot {
+                read_kind: OffsetReadKind::PlainRead,
+                ..
+            },
+            RunInstruction::JoinTwoParts { .. } | RunInstruction::AddSlots { .. },
+            ..
+        ])
+    )
+}
+
 /// Whether the turn that starts at `start_index` has enough steps of this
 /// loop's kinds, up to a loop's end or the first step of another kind:
 /// `least_count` when none of them takes as long there.
@@ -7040,6 +7094,10 @@ fn starts_with_numbers(
 ) -> bool {
     let mut step_index = start_index;
     let (mut number_count, mut aside_count) = (0, 0);
+    #[cfg_attr(nphp_runtime, expect(unused_mut))]
+    let mut host_count = 0;
+    #[cfg_attr(nphp_runtime, expect(unused_mut))]
+    let mut pair_count = 0;
     let mut has_slow_steps = false;
     // The copy of a closure's function: what it reads of the closure takes
     // a call each in the interpreter's loop, and the end of its slots, often
@@ -7059,9 +7117,10 @@ fn starts_with_numbers(
         }
         let number_step = create_number_step(step_items, step_index, 0);
         if matches!(number_step, NumberStep::LeaveLoop) {
-            return number_count >= LEAST_STEPS_TO_LEAVE;
+            return number_count >= LEAST_STEPS_TO_LEAVE + count_lost_steps(host_count, pair_count);
         }
-        if number_count >= least_count && !has_slow_steps {
+        if number_count >= least_count + count_lost_steps(host_count, pair_count) && !has_slow_steps
+        {
             return true;
         }
         #[cfg(not(nphp_runtime))]
@@ -7086,6 +7145,28 @@ fn starts_with_numbers(
         } else {
             number_count += 1;
         }
+        #[cfg(not(nphp_runtime))]
+        if is_pair_read(step_items, step_index) {
+            pair_count += 1;
+        }
+        // One that needs the interpreter takes longer from here than from
+        // its own loop, about as much as a step of numbers takes less.
+        #[cfg(not(nphp_runtime))]
+        if matches!(number_step, NumberStep::RunHost) {
+            number_count -= 1;
+            host_count += 1;
+            step_index = match step_items.get(step_index) {
+                Some(RunInstruction::CallLight { finish_index, .. }) => *finish_index as usize + 1,
+                Some(RunInstruction::ChangeNamed { after_index, .. }) => *after_index as usize,
+                Some(RunInstruction::CallExtensionJump(extension_step))
+                    if extension_step.next_jump != super::NextJump::NoJump =>
+                {
+                    step_index + 2
+                }
+                _ => step_index + 1,
+            };
+            continue;
+        }
         // On past the steps it is before, which it leaves aside.
         #[cfg(not(nphp_runtime))]
         if let Some(&RunInstruction::ChooseText { after_index, .. }) = step_items.get(step_index) {
@@ -7104,8 +7185,10 @@ fn starts_with_numbers(
             | NumberStep::StepThenTurn { .. }
             | NumberStep::WalkNext { .. } => {
                 // A whole turn is worth going there however short it is.
-                return 2 * aside_count < number_count
-                    && (least_count == LEAST_NUMBER_STEPS || number_count >= least_count);
+                let lost_count = count_lost_steps(host_count, pair_count);
+                return 2 * (aside_count + lost_count) < number_count
+                    && (least_count == LEAST_NUMBER_STEPS
+                        || number_count >= least_count + lost_count);
             }
             NumberStep::RandomAdd { .. }
             | NumberStep::AddTwiceTo { .. }
@@ -7145,8 +7228,10 @@ fn starts_with_numbers(
             } => equal_index.min(other_index) as usize,
             #[cfg(not(nphp_runtime))]
             NumberStep::WalkShared { .. } | NumberStep::TurnPlainWalk { .. } => {
-                return 2 * aside_count < number_count
-                    && (least_count == LEAST_NUMBER_STEPS || number_count >= least_count);
+                let lost_count = count_lost_steps(host_count, pair_count);
+                return 2 * (aside_count + lost_count) < number_count
+                    && (least_count == LEAST_NUMBER_STEPS
+                        || number_count >= least_count + lost_count);
             }
             #[cfg(not(nphp_runtime))]
             NumberStep::ChangeShared { after_index, .. } => after_index as usize,
@@ -7155,7 +7240,7 @@ fn starts_with_numbers(
             _ => step_index + 1,
         };
     }
-    number_count >= LEAST_STEPS_TO_LEAVE
+    number_count >= LEAST_STEPS_TO_LEAVE + count_lost_steps(host_count, pair_count)
 }
 
 /// The float at a place of a list in a slot; `None` for anything else.
@@ -7388,11 +7473,16 @@ struct AsideSource<'run> {
     switch_items: &'run [bool],
     /// The names of the script's own variables, when the slots are its.
     global_names: Option<&'run Rc<ScopeNames>>,
+    /// Whether the slots are the script's own variables.
+    is_script_frame: bool,
     /// [`NumberProgram::first_index`].
     first_index: usize,
     /// Whether random numbers come from a seed's row, which no step
     /// changes. Here, so that the loop has no more to keep.
     is_seeded: bool,
+    /// The interpreter whose loop runs, for [`super::run_host_step`].
+    #[cfg(not(nphp_runtime))]
+    host_pointer: *mut (),
 }
 
 /// Runs the interpreter's own step at `step_index`, for one the loop of
@@ -7466,6 +7556,22 @@ fn run_aside_step(
                 (*right_number, *added_number),
             )?;
             return (after_index as usize).checked_sub(aside_source.first_index);
+        }
+        // `$GLOBALS['name']` where the script's own variables are these slots.
+        #[cfg(not(nphp_runtime))]
+        RunInstruction::ReadOwnGlobal {
+            target_slot,
+            global_slot,
+            ..
+        } if aside_source.is_script_frame => {
+            let found_value = match slot_cells.get_mut(global_slot as usize)?.see_through_mut() {
+                ScriptValue::NoValue => return None,
+                found_value => found_value.clone(),
+            };
+            slot_cells
+                .get_mut(target_slot as usize)?
+                .write_over(found_value);
+            return Some(step_index + 1);
         }
         // One with no routine of its own.
         #[cfg(not(nphp_runtime))]
@@ -8937,9 +9043,14 @@ fn compute_quotient(left_number: i64, right_number: i64) -> Option<NumberValue> 
 /// after it, with nothing of it done. So it does before a jump too when a
 /// script may have passed its time limit, which the interpreter's loop
 /// looks at: where the script stops is that loop's to find.
+///
+/// # Safety
+/// The slots are those of the frame that runs, which nothing else uses
+/// until this ends but [`super::run_host_step`], given `host_pointer`: the
+/// interpreter whose frame that is.
 #[inline(always)]
-pub(super) fn run_number_steps<'run>(
-    slot_cells: &mut [ScriptValue],
+pub(super) unsafe fn run_number_steps<'run>(
+    slot_pointer: *mut [ScriptValue],
     random_source: &mut RandomSource,
     (program_list, block_index): (&NumberProgramList, usize),
     (step_items, constant_values, cached_items): (
@@ -8947,8 +9058,9 @@ pub(super) fn run_number_steps<'run>(
         &[ScriptValue],
         &[Option<ScriptValue>],
     ),
-    (switch_items, global_names): (&[bool], Option<&Rc<ScopeNames>>),
+    (switch_items, global_names, is_script_frame): (&[bool], Option<&Rc<ScopeNames>>, bool),
     start_index: u32,
+    #[cfg(not(nphp_runtime))] host_pointer: *mut (),
 ) -> &'run [RunInstruction] {
     // Written once, for the program's making too: this runs at each call
     // that leaves the loop of numbers and comes back.
@@ -8958,8 +9070,11 @@ pub(super) fn run_number_steps<'run>(
         cached_items,
         switch_items,
         global_names,
+        is_script_frame,
         first_index: 0,
         is_seeded: crate::seeded_source::is_seeded(),
+        #[cfg(not(nphp_runtime))]
+        host_pointer,
     };
     let number_program = program_list.find_program(block_index, &aside_source);
     aside_source.first_index = number_program.first_index as usize;
@@ -8974,7 +9089,7 @@ pub(super) fn run_number_steps<'run>(
     #[cfg(nphp_runtime)]
     let turn_steps = turn_number_steps::<true, false>;
     let left_index = turn_steps(
-        slot_cells,
+        slot_pointer,
         &number_program.number_steps,
         start_index.wrapping_sub(number_program.first_index) as usize,
         random_source,
@@ -8990,13 +9105,15 @@ pub(super) fn run_number_steps<'run>(
 /// with the rest beside them, those waited on the stack.
 #[inline(never)]
 fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
-    slot_cells: &mut [ScriptValue],
+    slot_pointer: *mut [ScriptValue],
     number_steps: &[NumberStep],
     start_index: usize,
     random_source: &mut RandomSource,
     aside_source: &AsideSource<'_>,
 ) -> usize {
-    let slot_cells = LoopSlots::create_slots(slot_cells);
+    // Safety: the promise of [`run_number_steps`]'s caller.
+    #[cfg_attr(nphp_runtime, expect(unused_mut))]
+    let mut slot_cells = LoopSlots::create_slots(unsafe { &mut *slot_pointer });
     let mut step_source = random_source.clone();
     let Some(mut step_place) = StepPlace::create_place(number_steps, start_index) else {
         return start_index;
@@ -10018,6 +10135,25 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
                 go_on!();
             }
             NumberStep::RunAside => run_aside!(),
+            #[cfg(not(nphp_runtime))]
+            NumberStep::RunHost => {
+                // Its jump may go back.
+                check_time!();
+                let own_index = find_index!() + aside_source.first_index;
+                let run_instruction = unwrap_number!(aside_source.step_items.get(own_index));
+                // Safety: the interpreter that runs this loop, which has
+                // no place of the slots in use.
+                let found_index = unsafe {
+                    super::run_host_step(aside_source.host_pointer, run_instruction, own_index)
+                };
+                let next_index = unwrap_number!(found_index);
+                // Safety: the slots are where they were: a step that moves
+                // them has left the loop.
+                slot_cells = LoopSlots::create_slots(unsafe { &mut *slot_pointer });
+                step_place =
+                    find_place!((next_index as usize).wrapping_sub(aside_source.first_index));
+                go_on!();
+            }
             NumberStep::CallNumber { next_index } => {
                 if !call_aside(slot_cells, aside_source, find_index!()) {
                     break 'step_loop;

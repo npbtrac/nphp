@@ -2354,7 +2354,11 @@ into, and those that have to be made after all; `array_key_tests.php` for
 joined keys and for tables with an element taken out; `array_missed_keys.php`
 for keys looked for, then added after other elements came or went;
 `array_quick_ends.php` for `[]` after keys, the next key and sums with
-`null` and booleans; `short_text_compare.php` for strings compared with
+`null` and booleans; `steps_between_numbers.php` for loops of many whole
+numbers with `echo`, `@`, short calls, `ctype` functions and variables and
+functions by a worked-out name between them;
+`light_calls_with_more.php` for calls by such a name with more values than
+the function has parameters; `short_text_compare.php` for strings compared with
 short ones written in the script; `many_random_places.php` and
 `many_seeded_places.php` for ten places with `rand` in one loop;
 `list_remade_references.php` for lists given `[]` after a `foreach` by
