@@ -1187,7 +1187,11 @@ What makes compiled loops fast (improvement 12.1):
   ordinary copy, before anything changed. What an instruction can write
   is known for each of them, also inside an included file; `eval` and a
   variable found by its name may write any, so nothing is known after
-  them. A loop gets a copy when at least a quarter of its instructions
+  them. The ordinary code (`slot_types.rs`) forgets less: in a function
+  or file with such a variable (`$$name`), temporary values keep their
+  types, and a variable's type is known from each write of it to the
+  next instruction that may write any or run a function of the script,
+  an error handler's included. A loop gets a copy when at least a quarter of its instructions
   gain from it, and the copy is at most 2,048 instructions long;
 - a whole number is printed straight into the output buffer, two digits at
   a time, with multiplications in place of a division for each digit; a
