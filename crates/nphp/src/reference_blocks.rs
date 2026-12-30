@@ -306,6 +306,13 @@ impl ReferenceValue {
         self.0 == other_value.0
     }
 
+    /// How many places use it.
+    #[allow(dead_code)]
+    pub fn count_uses(&self) -> u32 {
+        // Safety: the block is live.
+        unsafe { (*self.0.as_ptr()).use_count }
+    }
+
     /// The value of a reference nothing else uses, whose block is freed;
     /// the reference back when something does.
     pub fn take_value(self) -> Result<ItemValue, ReferenceValue> {

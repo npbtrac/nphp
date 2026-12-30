@@ -39,7 +39,8 @@ use crate::php_messages::NoticeList;
 use crate::php_messages::{E_DEPRECATED, E_WARNING};
 use crate::scope_names::ScopeNames;
 use crate::script_bytecode::{
-    find_changed_target, find_refused_key, find_refused_spread, fold_written_value, view_constant,
+    find_changed_target, find_named_own, find_refused_key, find_refused_spread, find_scan_targets,
+    fold_written_value, view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{
@@ -56,11 +57,13 @@ use crate::source_lexer::{
     SourceNotice, SourceToken, SourceTokens, TemplateKey, TokenKind, read_source_tokens,
 };
 use crate::source_words::{MarkKind, WordKind, mark, word};
+use crate::type_functions::{find_type_cast, find_written_type};
 use crate::value_rules::{
     ArithmeticOperator, CastKind, ComparisonOperator, FindKind, GLOBALS_NAME, NameFilter,
-    OwnDefault, SUPERGLOBAL_NAMES, ScopeUse, StepDirection, ValueBuffer, ValueView,
-    check_special_name, find_own_parameters, find_text_key, find_type_name, format_value,
-    has_php_function,
+    OwnDefault, SCAN_VARIABLES_FUNCTION, SET_TYPE_FUNCTION, SUPERGLOBAL_NAMES, ScopeUse,
+    StepDirection, ValueBuffer, ValueView, check_special_name, find_own_name, find_own_number,
+    find_own_parameters, find_pair_number, find_text_key, find_type_name, format_value,
+    has_php_function, is_changing_name,
 };
 use crate::value_types::TypeSet;
 
@@ -5400,6 +5403,15 @@ impl<'reader> FileParser<'reader> {
         name_value: ScriptExpression,
     ) -> Result<ScriptExpression, ScriptError> {
         let line_number = self.token_items[self.token_offset.saturating_sub(1)].line_number;
+        if let ScriptExpression::ConstantValue(ScriptConstant::TextBytes(name_bytes)) = &name_value
+            && find_named_own(name_bytes) == Some(SET_TYPE_FUNCTION)
+        {
+            return Err(self.create_error(
+                ErrorKind::NotSupported,
+                "settype(...)".to_string(),
+                line_number,
+            ));
+        }
         for _ in 0..3 {
             self.skip_token();
         }
@@ -6212,6 +6224,43 @@ impl<'reader> FileParser<'reader> {
             .map_or(0, |source_token| source_token.line_number)
     }
 
+    /// The first value of `array_push` and the others that change an array:
+    /// an element is given as its reference. A variable is changed itself.
+    fn share_changed_value(&mut self, argument_list: &mut ArgumentList) -> Result<(), ScriptError> {
+        if let [ScriptExpression::SpreadValue { .. }, ..] = argument_list.argument_items[..] {
+            return Err(self.create_error(
+                ErrorKind::NotSupported,
+                String::from("`...` before the array a function changes"),
+                argument_list.line_number,
+            ));
+        }
+        let first_named = argument_list.argument_items.len() - argument_list.name_items.len();
+        let changed_index = match first_named {
+            0 => argument_list
+                .name_items
+                .iter()
+                .position(|argument_name| argument_name.argument_name == "array"),
+            _ => Some(0),
+        };
+        let Some(changed_value) =
+            changed_index.map(|changed_index| &mut argument_list.argument_items[changed_index])
+        else {
+            return Ok(());
+        };
+        if !matches!(
+            find_changed_target(changed_value),
+            Some(AssignTarget::TextOffset { .. })
+        ) {
+            return Ok(());
+        }
+        let shared_value = core::mem::replace(
+            changed_value,
+            ScriptExpression::ConstantValue(ScriptConstant::NullValue),
+        );
+        *changed_value = self.share_expression(shared_value)?;
+        Ok(())
+    }
+
     /// After the name of one of nphp's own functions about functions and
     /// constants: `call_user_func`, `function_exists`, `is_callable`,
     /// `func_num_args`, `func_get_arg`, `define`, `defined` or `constant`
@@ -6225,13 +6274,18 @@ impl<'reader> FileParser<'reader> {
             self.program_reader.may_leave_results |=
                 crate::looked_results::is_looked_function(lower_name);
         }
+        let changes_array = is_changing_name(lower_name);
         // Moving an array's own pointer changes the array.
-        if matches!(lower_name, "next" | "prev" | "reset" | "end") {
+        if changes_array || matches!(lower_name, "next" | "prev" | "reset" | "end") {
             self.program_reader.find_unset_scope().changes_in_place = true;
         }
+        if changes_array {
+            self.share_changed_value(&mut argument_list)?;
+        }
         if !argument_list.name_items.is_empty() {
-            // `func_num_args` and `func_get_arg` can't be called by name.
-            if matches!(lower_name, "func_num_args" | "func_get_arg") {
+            // `func_num_args` and `func_get_arg` can't be called by name;
+            // `settype` with its values in another order isn't built yet.
+            if matches!(lower_name, "func_num_args" | "func_get_arg" | "settype") {
                 return Err(self.create_error(
                     ErrorKind::NotSupported,
                     format!("a wrong argument name of {lower_name}()"),
@@ -6246,6 +6300,35 @@ impl<'reader> FileParser<'reader> {
                 self.program_reader
                     .found_argument_names
                     .add_name(&first_name.argument_name);
+            }
+            if lower_name == "sscanf" && argument_list.argument_items.len() > 2 {
+                return Err(self.create_error(
+                    ErrorKind::NotSupported,
+                    "argument names in a call of sscanf() with variables".to_string(),
+                    argument_list.line_number,
+                ));
+            }
+            let has_result_name = |parameter_name: &str| {
+                argument_list
+                    .name_items
+                    .iter()
+                    .any(|name_item| name_item.argument_name == parameter_name)
+            };
+            let has_result = match lower_name {
+                "str_replace" | "str_ireplace" => {
+                    argument_list.argument_items.len() > 3 || has_result_name("count")
+                }
+                "similar_text" => {
+                    argument_list.argument_items.len() > 2 || has_result_name("percent")
+                }
+                _ => false,
+            };
+            if has_result {
+                return Err(self.create_error(
+                    ErrorKind::NotSupported,
+                    format!("argument names in a call of {lower_name}() with a variable"),
+                    argument_list.line_number,
+                ));
             }
             // They work on the variables here, whatever their names are.
             if matches!(lower_name, "compact" | "extract" | "get_defined_vars") {
@@ -6284,6 +6367,13 @@ impl<'reader> FileParser<'reader> {
             Some(ScriptExpression::SpreadValue { .. }) => usize::MAX,
             _ => argument_items.len(),
         };
+        if lower_name == "settype" && argument_count == usize::MAX {
+            return Err(self.create_error(
+                ErrorKind::NotSupported,
+                "\"...\" in a call of settype()".to_string(),
+                line_number,
+            ));
+        }
         // With a wrong number of values, the call is made by name, and
         // stops with PHP's message when it runs.
         let call_by_name = |argument_items: Vec<ScriptExpression>| ScriptExpression::CallByName {
@@ -6323,6 +6413,16 @@ impl<'reader> FileParser<'reader> {
             }
             ("call_user_func", _) => {
                 let name_value = argument_items.remove(0);
+                if let ScriptExpression::ConstantValue(ScriptConstant::TextBytes(name_bytes)) =
+                    &name_value
+                    && find_named_own(name_bytes) == Some(SET_TYPE_FUNCTION)
+                {
+                    return Err(self.create_error(
+                        ErrorKind::NotSupported,
+                        "settype() called by call_user_func()".to_string(),
+                        line_number,
+                    ));
+                }
                 // PHP lets it call these too, on the variables here.
                 if let ScriptExpression::ConstantValue(ScriptConstant::TextBytes(name_bytes)) =
                     &name_value
@@ -6436,6 +6536,32 @@ impl<'reader> FileParser<'reader> {
             ("func_num_args" | "func_get_args" | "func_get_arg", _) => {
                 Ok(call_by_name(argument_items))
             }
+            ("sscanf", 3..usize::MAX) => self.create_text_scan(argument_items, line_number),
+            ("sscanf", usize::MAX) => Err(self.create_error(
+                ErrorKind::NotSupported,
+                "\"...\" in a call of sscanf()".to_string(),
+                line_number,
+            )),
+            (_, argument_count)
+                if let Some(pair_number) = find_own_number(lower_name)
+                    .and_then(|own_number| find_pair_number(own_number, argument_count)) =>
+            {
+                self.create_pair_call(pair_number, argument_items, line_number)
+            }
+            ("settype", 2) => {
+                let type_value = argument_items.pop().expect("two values");
+                let changed_value = argument_items.pop().expect("two values");
+                self.create_type_change(changed_value, type_value, line_number)
+            }
+            (_, 1)
+                if let Some(cast_kind) = find_own_number(lower_name).and_then(find_type_cast) =>
+            {
+                Ok(ScriptExpression::CastValue {
+                    cast_kind,
+                    inner_value: Box::new(argument_items.remove(0)),
+                    line_number,
+                })
+            }
             _ if crate::value_rules::is_checked_name(lower_name) => {
                 Ok(call_by_name(argument_items))
             }
@@ -6445,6 +6571,200 @@ impl<'reader> FileParser<'reader> {
                 line_number,
             )),
         }
+    }
+
+    /// `sscanf(<string>, <format>, $first, $second)`: the function is also
+    /// given what the variables have, and gives an array of how many it
+    /// read and what each variable has then, which is taken apart. When
+    /// the string and the format are at hand, it is asked first without
+    /// what the variables have, and gives `null` unless it read them all.
+    fn create_text_scan(
+        &mut self,
+        mut argument_items: Vec<ScriptExpression>,
+        line_number: u32,
+    ) -> Result<ScriptExpression, ScriptError> {
+        let given_items = argument_items.split_off(2);
+        let Some(assign_targets) = find_scan_targets(&given_items) else {
+            return Err(self.create_error(
+                ErrorKind::NotSupported,
+                "sscanf() with these variables".to_string(),
+                line_number,
+            ));
+        };
+        let create_plain = |element_value| ArrayElement {
+            key_value: None,
+            element_value,
+            is_spread: false,
+            line_number,
+        };
+        let create_call = |argument_items| {
+            create_numbered_call(SCAN_VARIABLES_FUNCTION, argument_items, line_number)
+        };
+        let create_quiet = create_quiet_read;
+        let first_call = argument_items
+            .iter()
+            .all(|argument_value| {
+                matches!(
+                    argument_value,
+                    ScriptExpression::ConstantValue(_) | ScriptExpression::VariableRead { .. }
+                )
+            })
+            .then(|| {
+                let mut first_items: Vec<ScriptExpression> = argument_items
+                    .iter()
+                    .map(|argument_value| match argument_value {
+                        ScriptExpression::ConstantValue(_) => argument_value.clone(),
+                        _ => create_quiet(argument_value.clone()),
+                    })
+                    .collect();
+                first_items.push(ScriptExpression::ConstantValue(
+                    ScriptConstant::IntegerNumber(given_items.len() as i64),
+                ));
+                create_call(first_items)
+            });
+        argument_items.push(ScriptExpression::ArrayLiteral {
+            element_items: given_items
+                .into_iter()
+                // One with no value is `null`, of which PHP says nothing.
+                .map(|given_value| create_plain(create_quiet(given_value)))
+                .collect(),
+            line_number,
+        });
+        let whole_call = create_call(argument_items);
+        let scan_call = match first_call {
+            Some(first_call) => ScriptExpression::FallbackValue {
+                checked_value: Box::new(first_call),
+                other_value: Box::new(whole_call),
+            },
+            None => whole_call,
+        };
+        Ok(take_results_apart(scan_call, assign_targets, line_number))
+    }
+
+    /// `str_replace(<search>, <replace>, <subject>, $count)`, and the
+    /// others that give one variable something: the function gives an array
+    /// of its result and of that, which is taken apart.
+    fn create_pair_call(
+        &mut self,
+        pair_number: i64,
+        mut argument_items: Vec<ScriptExpression>,
+        line_number: u32,
+    ) -> Result<ScriptExpression, ScriptError> {
+        let last_index = argument_items.len() - 1;
+        let Some(assign_targets) = find_scan_targets(&argument_items[last_index..]) else {
+            return Err(self.create_error(
+                ErrorKind::NotSupported,
+                format!(
+                    "{}() with this variable",
+                    find_own_name(pair_number).unwrap_or_default()
+                ),
+                line_number,
+            ));
+        };
+        // One with no value is `null`, of which PHP says nothing.
+        let given_value = argument_items.remove(last_index);
+        argument_items.push(create_quiet_read(given_value));
+        Ok(take_results_apart(
+            create_numbered_call(pair_number, argument_items, line_number),
+            assign_targets,
+            line_number,
+        ))
+    }
+
+    /// `settype($name, <type>)`: the variable gets what the function gives
+    /// for its value, and the call is `true`.
+    fn create_type_change(
+        &mut self,
+        changed_value: ScriptExpression,
+        type_value: ScriptExpression,
+        line_number: u32,
+    ) -> Result<ScriptExpression, ScriptError> {
+        let create_call = |read_value: ScriptExpression| ScriptExpression::CallByName {
+            name_value: Box::new(ScriptExpression::ConstantValue(ScriptConstant::TextBytes(
+                b"settype".to_vec(),
+            ))),
+            argument_items: vec![read_value, type_value.clone()],
+            argument_lines: Box::default(),
+            find_kind: FindKind::VariableCall,
+            is_named: true,
+            line_number,
+        };
+        let changed_target = match &changed_value {
+            ScriptExpression::ShareElement { element_target, .. } => Some(element_target.clone()),
+            _ => find_changed_target(&changed_value),
+        };
+        let changed_expression = match changed_target {
+            Some(AssignTarget::VariableSlot(variable_slot)) => {
+                // One with no value is `null`, of which PHP says nothing.
+                let read_value = ScriptExpression::FallbackValue {
+                    checked_value: Box::new(changed_value.clone()),
+                    other_value: Box::new(ScriptExpression::ConstantValue(
+                        ScriptConstant::NullValue,
+                    )),
+                };
+                let create_cast = |cast_kind| {
+                    Box::new(ScriptExpression::CastValue {
+                        cast_kind,
+                        inner_value: Box::new(read_value.clone()),
+                        line_number,
+                    })
+                };
+                let written_type = match &type_value {
+                    ScriptExpression::ConstantValue(ScriptConstant::TextBytes(type_name)) => {
+                        find_written_type(type_name)
+                    }
+                    _ => None,
+                };
+                let assigned_value = match written_type {
+                    // `NAN` made one of these warns, as no cast does here.
+                    None | Some(None | Some(CastKind::ArrayItems)) => {
+                        Box::new(create_call(read_value))
+                    }
+                    // An object that is no string stops with an error, whose
+                    // stack trace shows the call.
+                    Some(Some(CastKind::TextBytes)) => Box::new(ScriptExpression::ChooseValue {
+                        condition_value: Box::new(ScriptExpression::CastValue {
+                            cast_kind: CastKind::ObjectTest,
+                            inner_value: Box::new(read_value.clone()),
+                            line_number,
+                        }),
+                        chosen_value: Some(Box::new(create_call(read_value.clone()))),
+                        other_value: create_cast(CastKind::TextBytes),
+                        line_number,
+                    }),
+                    Some(Some(cast_kind)) => create_cast(cast_kind),
+                };
+                ScriptExpression::AssignVariable {
+                    variable_slot,
+                    assigned_value,
+                    line_number,
+                }
+            }
+            Some(element_target)
+                if matches!(
+                    &element_target,
+                    AssignTarget::TextOffset { base_target, .. }
+                        if matches!(**base_target, AssignTarget::VariableSlot(_))
+                ) =>
+            {
+                create_call(ScriptExpression::ShareElement {
+                    element_target,
+                    is_argument: false,
+                })
+            }
+            _ => {
+                return Err(self.create_error(
+                    ErrorKind::NotSupported,
+                    "settype() of what is no variable and no element of one".to_string(),
+                    line_number,
+                ));
+            }
+        };
+        Ok(ScriptExpression::CastValue {
+            cast_kind: CastKind::AnyTest,
+            inner_value: Box::new(changed_expression),
+            line_number,
+        })
     }
 
     /// A call of `compact`, `extract` or `get_defined_vars`; its values
@@ -6976,6 +7296,61 @@ pub fn join_folder_path(file_path: &str, file_name: &str) -> String {
 /// a message.
 pub fn read_file_bytes(file_path: &str) -> Result<Vec<u8>, String> {
     crate::source_files::read_file_bytes(file_path)
+}
+
+/// The call of one of nphp's own functions that no name finds.
+fn create_numbered_call(
+    function_number: i64,
+    argument_items: Vec<ScriptExpression>,
+    line_number: u32,
+) -> ScriptExpression {
+    ScriptExpression::CallByName {
+        name_value: Box::new(ScriptExpression::ConstantValue(
+            ScriptConstant::IntegerNumber(function_number),
+        )),
+        argument_items,
+        argument_lines: Box::default(),
+        find_kind: FindKind::VariableCall,
+        is_named: true,
+        line_number,
+    }
+}
+
+/// A variable's value, `null` when it has none.
+fn create_quiet_read(read_value: ScriptExpression) -> ScriptExpression {
+    ScriptExpression::FallbackValue {
+        checked_value: Box::new(read_value),
+        other_value: Box::new(ScriptExpression::ConstantValue(ScriptConstant::NullValue)),
+    }
+}
+
+/// The first element of the array a call gives, once the others were given
+/// to the variables.
+fn take_results_apart(
+    source_call: ScriptExpression,
+    assign_targets: Vec<AssignTarget>,
+    line_number: u32,
+) -> ScriptExpression {
+    let pattern_items = core::iter::once(None)
+        .chain(assign_targets.into_iter().map(|assign_target| {
+            Some(PatternElement {
+                key_value: None,
+                element_target: assign_target,
+                line_number,
+            })
+        }))
+        .collect();
+    ScriptExpression::ReadOffset {
+        container_value: Box::new(ScriptExpression::TakeApart {
+            pattern_items,
+            source_value: Box::new(source_call),
+            line_number,
+        }),
+        key_value: Box::new(ScriptExpression::ConstantValue(
+            ScriptConstant::IntegerNumber(0),
+        )),
+        line_number,
+    }
 }
 
 #[cfg(test)]

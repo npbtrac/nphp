@@ -50,6 +50,10 @@ thread_local! {
         const { core::cell::Cell::new(core::ptr::null_mut()) };
     /// The last key a large table was found not to have.
     static LAST_MISS: [core::cell::Cell<u64>; 4] = const { [const { core::cell::Cell::new(0) }; 4] };
+    /// What `strtok` keeps, let go of where the script ends
+    /// ([`take_token_state`]).
+    static TOKEN_STATE: core::cell::Cell<Option<core::mem::ManuallyDrop<TokenState>>> =
+        const { core::cell::Cell::new(None) };
     /// The value the array being made takes the place of, for one call
     /// ([`call_with_spare`]): null for none.
     static SPARE_ITEM: core::cell::Cell<*mut ScriptValue> =
@@ -103,6 +107,23 @@ pub fn read_walk_record() -> *mut WalkRecord {
 
 pub fn write_walk_record(walk_record: *mut WalkRecord) {
     WALK_RECORD.with(|kept_record| kept_record.set(walk_record));
+}
+
+/// What `strtok` keeps between calls: the string it was given last, and
+/// where in it the next call goes on.
+pub struct TokenState {
+    pub token_text: ScriptValue,
+    pub next_offset: usize,
+}
+
+/// What `strtok` kept, which is kept no more.
+pub fn take_token_state() -> Option<TokenState> {
+    TOKEN_STATE.take().map(core::mem::ManuallyDrop::into_inner)
+}
+
+pub fn put_token_state(token_state: TokenState) {
+    drop(take_token_state());
+    TOKEN_STATE.set(Some(core::mem::ManuallyDrop::new(token_state)));
 }
 
 /// What is kept of the short keys read last, at a place.
@@ -230,6 +251,19 @@ impl ScriptValue {
     #[inline(always)]
     pub fn release_shared_text(&mut self) -> bool {
         matches!(self, ScriptValue::TextString(text_value) if text_value.release_shared())
+    }
+
+    /// So many uses more, or less, of the block of a string: that of as
+    /// many copies of its bytes. `false`, with nothing done, for another
+    /// value.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn count_text_uses(&self, added_count: i32) -> bool {
+        let ScriptValue::TextString(text_value) = self else {
+            return false;
+        };
+        text_value.count_uses(added_count);
+        true
     }
 
     /// Whether it is a string, an array, a reference or a closure: what is
@@ -472,6 +506,15 @@ impl ScriptValue {
         ScriptValue::BooleanValue(boolean_value)
     }
 
+    /// Takes the place of the value: a string of its own; `false` past a
+    /// memory limit.
+    #[inline(always)]
+    pub fn rewrite_text(&mut self, text_bytes: &[u8]) -> bool {
+        TextValue::create_joined(text_bytes, b"")
+            .map(|text_value| *self = ScriptValue::TextString(text_value))
+            .is_some()
+    }
+
     /// A string of at most `most_length` bytes, which `fill_bytes` writes
     /// and says how many there are; `None` past a memory limit.
     pub fn create_filled(
@@ -481,6 +524,16 @@ impl ScriptValue {
         let mut text_bytes = vec![0; most_length];
         let text_length = fill_bytes(&mut text_bytes);
         TextValue::create_joined(&text_bytes[..text_length], b"").map(ScriptValue::TextString)
+    }
+
+    /// A string of `text_length` bytes, all of which `write_bytes` writes;
+    /// `None` past a memory limit.
+    #[inline(always)]
+    pub fn create_exact(
+        text_length: usize,
+        write_bytes: impl FnOnce(&mut [u8]),
+    ) -> Option<ScriptValue> {
+        TextValue::create_exact(text_length, write_bytes).map(ScriptValue::TextString)
     }
 
     /// The strings of `byte_count` bytes, each `byte_step` more than the
@@ -682,6 +735,29 @@ pub fn create_text_key(key_bytes: &[u8]) -> Option<KeyText> {
 #[inline(always)]
 fn find_layout(byte_count: usize) -> Option<Layout> {
     Layout::from_size_align(byte_count, 8).ok()
+}
+
+/// What `use_source` makes of this thread's own random numbers, for a
+/// script that gave no seed.
+pub fn use_random<Made>(
+    use_source: impl FnOnce(&mut crate::random_source::RandomSource) -> Made,
+) -> Made {
+    thread_local! {
+        /// The state of the source; 0 before the first use.
+        static RANDOM_STATE: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    }
+    RANDOM_STATE.with(|random_state| {
+        let mut state_number = random_state.get();
+        if state_number == 0 {
+            let mut state_bytes = [0; 8];
+            crate::seeded_source::fill_secure_bytes(&mut state_bytes);
+            state_number = u64::from_le_bytes(state_bytes);
+        }
+        let mut random_source = crate::random_source::RandomSource::create_from_seed(state_number);
+        let made_value = use_source(&mut random_source);
+        random_state.set(random_source.find_state());
+        made_value
+    })
 }
 
 /// Memory for an array, counted against the memory limit; null past it.

@@ -24,7 +24,7 @@ SPL
 mbstring
 Zend OPcache
 session
-standard: set_time_limit count sizeof end prev next reset current pos key min max extract compact constant get_cfg_var error_log call_user_func call_user_func_array register_shutdown_function ini_get ini_set ini_alter ini_restore ini_parse_quantity php_ini_scanned_files php_ini_loaded_file abs ceil floor round pi is_finite is_nan intdiv is_infinite pow exp log log10 sqrt hypot deg2rad rad2deg bindec hexdec octdec decbin decoct dechex base_convert fmod fdiv fpow is_callable memory_get_usage memory_get_peak_usage memory_reset_peak_usage
+standard: set_time_limit count sizeof end prev next reset current pos key min max in_array array_search extract compact range array_keys array_key_first array_key_last array_first array_last array_values array_count_values array_column array_rand array_sum array_product array_key_exists key_exists array_is_list constant get_cfg_var error_log call_user_func call_user_func_array register_shutdown_function ini_get ini_set ini_alter ini_restore ini_parse_quantity print_r sscanf sprintf printf vprintf vsprintf php_ini_scanned_files php_ini_loaded_file abs ceil floor round pi is_finite is_nan intdiv is_infinite pow exp log log10 sqrt hypot deg2rad rad2deg bindec hexdec octdec decbin decoct dechex base_convert number_format fmod fdiv fpow gettype get_debug_type settype intval floatval doubleval boolval strval is_null is_resource is_bool is_int is_integer is_long is_float is_double is_numeric is_string is_array is_object is_scalar is_callable is_iterable is_countable var_dump var_export memory_get_usage memory_get_peak_usage memory_reset_peak_usage
 PDO
 pdo_sqlite
 Phar

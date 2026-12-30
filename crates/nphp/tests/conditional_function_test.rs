@@ -457,13 +457,13 @@ fn refuse_before_running() {
         "own-version",
         &[(
             "main.php",
-            "<?php\nif (!function_exists('strrev')) { function strrev($text) { return $text; } }\necho 'x', strrev('abc');\n",
+            "<?php\nif (!function_exists('serialize')) { function serialize($text) { return $text; } }\necho 'x', serialize('abc');\n",
         )],
         (
             FAILURE_EXIT_CODE,
             "",
             &format!(
-                "nphp: not supported: the function \"strrev()\" {list_note} in main.php on line 3\n"
+                "nphp: not supported: the function \"serialize()\" {list_note} in main.php on line 3\n"
             ),
         ),
     );
@@ -471,12 +471,12 @@ fn refuse_before_running() {
         "own-version-uncalled",
         &[(
             "main.php",
-            "<?php\nif (!function_exists('strrev')) { function strrev($text) { return $text; } }\necho function_exists('strrev') ? 'y' : 'n';\n$f = 'strrev';\necho $f('abc');\n",
+            "<?php\nif (!function_exists('serialize')) { function serialize($text) { return $text; } }\necho function_exists('serialize') ? 'y' : 'n';\n$f = 'serialize';\necho $f('abc');\n",
         )],
         (
             FAILURE_EXIT_CODE,
             "y",
-            "nphp: error: the function strrev() is not supported by nphp yet in main.php on line 5\n",
+            "nphp: error: the function serialize() is not supported by nphp yet in main.php on line 5\n",
         ),
     );
     check_answer(

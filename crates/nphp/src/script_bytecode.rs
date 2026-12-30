@@ -16,13 +16,15 @@
 //! runs the function.
 
 use crate::array_blocks::{ArrayKey, ArrayValue};
-use crate::array_functions::takes_count;
+use crate::array_functions::{MOST_LOOKED_COUNT, takes_count};
 use crate::array_items::ItemValue;
 use crate::array_paths::{PathAction, cast_to_array};
 use crate::extension_registry::FunctionIndex;
 #[cfg(not(nphp_runtime))]
-use crate::looked_results::gives_looked;
+use crate::looked_results::{find_joined_parts, gives_looked};
 use crate::php_messages::{E_NOTICE, E_WARNING, NoticeList};
+#[cfg(not(nphp_runtime))]
+use crate::quick_builds::MOST_WRITTEN_PAIRS;
 use crate::reference_blocks::{AskedUse, SpreadSharing};
 use crate::scope_names::{ScopeNames, find_text_key};
 use crate::script_program::{
@@ -35,28 +37,44 @@ use crate::script_program::{
 use crate::shared_variables::{
     SharedScope, SharedSlotMap, list_given_slots, list_shared_variables, mark_shared_variables,
 };
+use crate::text_functions::takes_text_count;
+use crate::type_functions::find_type_names;
 use crate::value_rules::{
-    ARRAY_CALL_FUNCTION, ArithmeticOperator, COUNT_ARGUMENTS_FUNCTION, COUNT_FUNCTION, CastKind,
-    ComparisonOperator, FIRST_ARRAY_FUNCTION, FIRST_KEY_FUNCTION, FIRST_VALUE_FUNCTION, FindKind,
-    HAS_KEY_FUNCTION, IN_ARRAY_FUNCTION, INI_ALTER_FUNCTION, INI_RESTORE_FUNCTION,
-    INI_SET_FUNCTION, IS_LIST_FUNCTION, KEY_EXISTS_FUNCTION, KeyUse, LAST_KEY_FUNCTION,
-    LAST_VALUE_FUNCTION, LIST_ARGUMENTS_FUNCTION, MERSENNE_RAND_FUNCTION, NAMED_KEY_FUNCTION,
-    NAMED_SEARCH_FUNCTION, NumberValue, OWN_FUNCTION_ITEMS, OffsetReadKind, PICK_KEYS_FUNCTION,
-    PRODUCT_FUNCTION, ParameterPlace, PointerUse, READ_ARGUMENT_FUNCTION,
-    REGISTER_SHUTDOWN_FUNCTION, SEARCH_FUNCTION, SET_HANDLER_FUNCTION, SIZE_FUNCTION,
-    SPREAD_ARRAY_CALL, SPREAD_CALL, SUM_FUNCTION, ScopeUse, StepDirection, TIME_LIMIT_FUNCTION,
-    TextNumber, UNSET_KEY_FUNCTION, UNSET_SEARCH_FUNCTION, USER_CALL_FUNCTION, ValueBuffer,
-    ValueView, cast_value, check_own_count, combine_text_bytes, compare_values, compute_arithmetic,
-    find_array_key, find_given_name, find_named_number, find_own_default, find_own_name,
-    find_own_place, format_value, is_array_function, is_integer_range, is_listed_name,
-    is_number_function, is_text_operation, measure_text_operation, parse_numeric_text,
-    reads_values_late, test_condition,
+    ARRAY_CALL_FUNCTION, ArithmeticOperator, COMPARE_TEXTS_FUNCTION, COUNT_ALIKE_FUNCTION,
+    COUNT_ARGUMENTS_FUNCTION, COUNT_BYTES_FUNCTION, COUNT_FOUND_FUNCTION, COUNT_FUNCTION,
+    COUNT_REPLACED_ANY_CASE_FUNCTION, COUNT_REPLACED_FUNCTION, COUNT_START_IN_FUNCTION,
+    COUNT_START_OUT_FUNCTION, COUNT_WORDS_FUNCTION, CREATE_BYTE_FUNCTION, CUT_ANY_CASE_FUNCTION,
+    CUT_AT_ANY_FUNCTION, CUT_FOUND_ALIAS_FUNCTION, CUT_FOUND_FUNCTION, CUT_LAST_FUNCTION,
+    CUT_TEXT_FUNCTION, CastKind, ComparisonOperator, DUMP_VALUE_FUNCTION, ENDS_TEXT_FUNCTION,
+    EXPORT_VALUE_FUNCTION, FIND_ANY_CASE_FUNCTION, FIND_LAST_ANY_CASE_FUNCTION, FIND_LAST_FUNCTION,
+    FIND_TEXT_FUNCTION, FIRST_ARRAY_FUNCTION, FIRST_KEY_FUNCTION, FIRST_VALUE_FUNCTION,
+    FORMAT_LIST_FUNCTION, FORMAT_NUMBER_FUNCTION, FORMAT_TEXT_FUNCTION, FindKind, HAS_KEY_FUNCTION,
+    HOLDS_TEXT_FUNCTION, IN_ARRAY_FUNCTION, INI_ALTER_FUNCTION, INI_RESTORE_FUNCTION,
+    INI_SET_FUNCTION, IS_LIST_FUNCTION, JOIN_ITEMS_ALIAS_FUNCTION, JOIN_ITEMS_FUNCTION,
+    KEY_EXISTS_FUNCTION, KeyUse, LAST_KEY_FUNCTION, LAST_VALUE_FUNCTION, LIST_ARGUMENTS_FUNCTION,
+    LIST_PIECES_FUNCTION, MEASURE_ALIKE_FUNCTION, MEASURE_DISTANCE_FUNCTION,
+    MERSENNE_RAND_FUNCTION, NAMED_KEY_FUNCTION, NAMED_SEARCH_FUNCTION, NumberValue,
+    OWN_FUNCTION_ITEMS, OffsetReadKind, PICK_KEYS_FUNCTION, PRINT_FORMAT_FUNCTION,
+    PRINT_LIST_FUNCTION, PRINT_VALUE_FUNCTION, PRODUCT_FUNCTION, ParameterPlace, PointerUse,
+    READ_ARGUMENT_FUNCTION, READ_BYTE_FUNCTION, READ_FIELDS_FUNCTION, READ_TOKEN_FUNCTION,
+    REGISTER_SHUTDOWN_FUNCTION, REPLACE_ANY_CASE_FUNCTION, REPLACE_PART_FUNCTION,
+    REPLACE_TEXTS_FUNCTION, SCAN_TEXT_FUNCTION, SEARCH_FUNCTION, SET_HANDLER_FUNCTION,
+    SET_TYPE_FUNCTION, SIZE_FUNCTION, SPLIT_TEXT_FUNCTION, SPREAD_ARRAY_CALL, SPREAD_CALL,
+    STARTS_TEXT_FUNCTION, SUM_FUNCTION, ScopeUse, StepDirection, TEXT_LENGTH_FUNCTION,
+    TIME_LIMIT_FUNCTION, TextNumber, UNSET_KEY_FUNCTION, UNSET_SEARCH_FUNCTION, USER_CALL_FUNCTION,
+    ValueBuffer, ValueView, cast_value, check_own_count, combine_text_bytes, compare_values,
+    compute_arithmetic, find_array_key, find_given_name, find_named_number, find_own_default,
+    find_own_name, find_own_place, find_part_number, find_unset_part, format_value, gives_results,
+    is_array_function, is_change_function, is_changing_function, is_cut_part, is_integer_range,
+    is_listed_name, is_number_function, is_part_function, is_text_function, is_text_operation,
+    measure_text_operation, parse_numeric_text, reads_values_late, test_condition,
 };
 #[cfg(not(nphp_runtime))]
 use crate::value_rules::{
-    COUNT_RANGE_LOOK, COUNT_RESULT_LOOK, JOINED_KEY_LOOK, KEEP_ARRAY_LOOK, READ_COLUMN_LOOK,
-    READ_FLOATS_LOOK, READ_KEYS_LOOK, READ_RANGE_LOOK, READ_ROWS_LOOK, READ_VALUES_LOOK,
-    SUM_COUNTS_LOOK, is_array_look,
+    COUNT_RANGE_LOOK, COUNT_RESULT_LOOK, JOINED_KEY_LOOK, KEEP_ARRAY_LOOK, MERGE_FUNCTION,
+    MERGE_KEYED_JOIN, MERGE_LISTED_JOIN, READ_COLUMN_LOOK, READ_FLOATS_LOOK, READ_KEYS_LOOK,
+    READ_RANGE_LOOK, READ_ROWS_LOOK, READ_VALUES_LOOK, REPLACE_ITEMS_FUNCTION, REPLACE_KEYED_JOIN,
+    SUM_COUNTS_LOOK, TAKE_INNER_FUNCTION, is_array_look, is_written_join,
 };
 pub use crate::value_rules::{CallFailure, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH};
 use crate::value_types::{StrictRule, TypeSet};
@@ -164,11 +182,20 @@ fn is_written_condition(script_expression: &ScriptExpression) -> bool {
 pub const JOINED_PART_COUNT: usize = 8;
 
 /// The most values [`CodeInstruction::CallExtension`] gives.
-pub const SHORT_ARGUMENT_COUNT: usize = 4;
+pub const SHORT_ARGUMENT_COUNT: usize = MOST_LOOKED_COUNT as usize;
 
 /// In [`CodeInstruction::CallExtension`]: the call's file has
 /// `declare(strict_types=1)`.
 pub const STRICT_CALL_BIT: u8 = 1 << 7;
+
+/// In [`CodeInstruction::ChangeArray`]: the values are those of an array.
+pub const SPREAD_CHANGE_BIT: u8 = 1;
+/// Where the bits of a [`CodeInstruction::ChangeArray`] that takes an inner
+/// array ([`TAKE_INNER_FUNCTION`]) have its place, between those two.
+pub const INNER_PLACE_SHIFT: u8 = 1;
+/// The places those bits have room for.
+#[cfg(not(nphp_runtime))]
+const INNER_PLACE_COUNT: usize = 1 << 6;
 
 /// The values of a call that looks at them where they are
 /// ([`CodeInstruction::CallExtension`], [`CodeInstruction::CallArray`]).
@@ -412,6 +439,7 @@ pub enum CodeInstruction {
     /// `target = []`, with room for `element_count` elements: a table
     /// when `has_keys` (one of the keys written is a string that is no
     /// whole number), a list to start with otherwise, as PHP's array is.
+    /// 0 elements: one with a key, which makes the array's block.
     /// What [`CodeInstruction::AddElement`] adds to.
     StartArray {
         target_slot: u32,
@@ -668,9 +696,27 @@ pub enum CodeInstruction {
         pointer_use: PointerUse,
         is_moved: bool,
     },
-    /// `next(<value>)` of a value that is no variable: PHP's error.
+    /// `next(<value>)` or `array_push(<value>, ...)` of a value that is no
+    /// variable: PHP's error, for the function of this number.
     RefuseReference {
-        pointer_use: PointerUse,
+        function_number: i32,
+    },
+    /// `target = array_push(changed, ...)` and the others that change the
+    /// array of a variable (`array_builders.rs`), whose slot, or a
+    /// reference to it, is `changed_slot`; it may have no value. The
+    /// values after it are in slots of their own, from `argument_slot` on,
+    /// and are gone after the call; or in one array there
+    /// ([`SPREAD_CHANGE_BIT`]). `target_slot` may be [`NO_RESULT_SLOT`].
+    ChangeArray {
+        target_slot: u32,
+        changed_slot: u32,
+        argument_slot: u32,
+        argument_count: u32,
+        /// How far its number is below [`FIRST_ARRAY_FUNCTION`].
+        function_place: u8,
+        /// [`STRICT_CALL_BIT`] and [`SPREAD_CHANGE_BIT`]; or a place
+        /// ([`INNER_PLACE_SHIFT`]).
+        call_bits: u8,
     },
     /// `name(<value>)` of a value that is no variable, for a parameter
     /// `&$name`: PHP's error.
@@ -1174,6 +1220,7 @@ impl CodeInstruction {
             | CodeInstruction::JoinParts { target_slot, .. }
             | CodeInstruction::CallExtension { target_slot, .. }
             | CodeInstruction::CallArray { target_slot, .. }
+            | CodeInstruction::ChangeArray { target_slot, .. }
             | CodeInstruction::CallExtensionSlots { target_slot, .. }
             | CodeInstruction::JoinValues { target_slot, .. }
             | CodeInstruction::CompareValues { target_slot, .. }
@@ -1603,11 +1650,6 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         || script_program.uses_globals
             && script_program.finds_variables_by_name
             && !script_program.links_known_names;
-    block_compiler.known_types.is_watching = script_program
-        .function_items
-        .iter()
-        .filter_map(|script_function| script_function.function_body.as_ref())
-        .any(FunctionBody::has_types);
     block_compiler.has_references = script_program
         .function_items
         .iter()
@@ -2155,6 +2197,161 @@ fn find_own_number(name_value: &ScriptExpression) -> Option<i64> {
     find_named_own(name_bytes)
 }
 
+/// Where the array a function changes is.
+#[derive(Clone, Copy)]
+enum ChangedPlace {
+    /// A variable's slot; the reference there is seen through.
+    OwnSlot(u32),
+    /// A temporary value: an element's reference, or what a call gave.
+    HeldSlot(u32),
+    /// A variable of this name, whose value is taken out of it for the
+    /// call and given back.
+    NamedVariable(ValueOperand),
+}
+
+/// Which value each parameter of nphp's own function has in a call with
+/// names, by its place among the call's, and PHP's own for those left out
+/// before one that is given; `None` for a call PHP stops.
+#[allow(clippy::type_complexity)]
+fn place_named_values(
+    function_number: i64,
+    argument_items: &[ScriptExpression],
+    name_items: &[ArgumentName],
+) -> Option<(Vec<Option<usize>>, Vec<(usize, ScriptExpression)>)> {
+    if has_spread(argument_items) {
+        return None;
+    }
+    let positional_count = argument_items.len() - name_items.len();
+    let mut place_items: Vec<Option<usize>> = (0..positional_count).map(Some).collect();
+    for (name_index, argument_name) in name_items.iter().enumerate() {
+        let ParameterPlace::KnownParameter(parameter_index) =
+            find_own_place(function_number, argument_name.argument_name.as_bytes())?
+        else {
+            return None;
+        };
+        let parameter_index = parameter_index as usize;
+        if place_items.len() <= parameter_index {
+            place_items.resize(parameter_index + 1, None);
+        }
+        if place_items[parameter_index].is_some() {
+            return None;
+        }
+        place_items[parameter_index] = Some(positional_count + name_index);
+    }
+    let mut default_items = Vec::new();
+    for (parameter_index, value_place) in place_items.iter().enumerate() {
+        if value_place.is_some() {
+            continue;
+        }
+        let default_constant = match find_own_default(function_number, parameter_index as u32) {
+            Ok(ValueView::NullValue) => ScriptConstant::NullValue,
+            Ok(ValueView::BooleanValue(boolean_value)) => {
+                ScriptConstant::BooleanValue(boolean_value)
+            }
+            Ok(ValueView::IntegerNumber(integer_value)) => {
+                ScriptConstant::IntegerNumber(integer_value)
+            }
+            Ok(ValueView::TextBytes(text_bytes)) => ScriptConstant::TextBytes(text_bytes.to_vec()),
+            _ => return None,
+        };
+        default_items.push((
+            parameter_index,
+            ScriptExpression::ConstantValue(default_constant),
+        ));
+    }
+    check_own_count(function_number, place_items.len() as u32).ok()?;
+    Some((place_items, default_items))
+}
+
+/// The function of a call that changes the array of its first value, when
+/// that is written there: neither is one of `...$values`.
+fn find_array_change(script_expression: &ScriptExpression) -> Option<i64> {
+    let ScriptExpression::CallByName {
+        name_value,
+        argument_items,
+        find_kind: FindKind::VariableCall,
+        is_named: true,
+        ..
+    } = script_expression
+    else {
+        return None;
+    };
+    let first_value = argument_items.first()?;
+    find_own_number(name_value).filter(|&function_number| {
+        is_changing_function(function_number)
+            && !matches!(first_value, ScriptExpression::SpreadValue { .. })
+    })
+}
+
+/// A part of what `sprintf` formats: text, or the next value as a string or
+/// as a whole number.
+enum FormatPart {
+    PlainText(Vec<u8>),
+    TextValue,
+    WholeValue,
+}
+
+/// Whether PHP makes a string with variables in it of a call of `sprintf`
+/// with this format: it then reads a variable only once all the values
+/// are worked out.
+pub fn is_joined_format(function_number: i64, format_bytes: &[u8], argument_count: usize) -> bool {
+    function_number == FORMAT_TEXT_FUNCTION
+        && argument_count > 1
+        && split_plain_format(format_bytes).is_some_and(|format_parts| {
+            let value_parts = format_parts
+                .iter()
+                .filter(|format_part| !matches!(format_part, FormatPart::PlainText(_)));
+            value_parts.count() == argument_count - 1
+        })
+}
+
+/// The parts of a format that has only `%s`, `%d` and `%%`; `None` for any
+/// other.
+fn split_plain_format(format_bytes: &[u8]) -> Option<Vec<FormatPart>> {
+    let mut format_parts = Vec::new();
+    let mut plain_bytes = Vec::new();
+    let mut left_bytes = format_bytes.iter();
+    while let Some(&format_byte) = left_bytes.next() {
+        let value_part = match (format_byte, left_bytes.as_slice().first()) {
+            (b'%', Some(b's')) => FormatPart::TextValue,
+            (b'%', Some(b'd')) => FormatPart::WholeValue,
+            (b'%', Some(b'%')) => {
+                left_bytes.next();
+                plain_bytes.push(b'%');
+                continue;
+            }
+            (b'%', _) => return None,
+            _ => {
+                plain_bytes.push(format_byte);
+                continue;
+            }
+        };
+        left_bytes.next();
+        if !plain_bytes.is_empty() {
+            format_parts.push(FormatPart::PlainText(core::mem::take(&mut plain_bytes)));
+        }
+        format_parts.push(value_part);
+    }
+    if !plain_bytes.is_empty() {
+        format_parts.push(FormatPart::PlainText(plain_bytes));
+    }
+    Some(format_parts)
+}
+
+/// The number of a function that gives more than its result, such as
+/// `sscanf` with variables, which a call by name has instead of a name
+/// (`create_text_scan`).
+fn find_scan_number(name_value: &ScriptExpression) -> Option<i64> {
+    match name_value {
+        ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(own_number))
+            if gives_results(*own_number) =>
+        {
+            Some(*own_number)
+        }
+        _ => None,
+    }
+}
+
 /// The number of nphp's own function a call by name can call, by its name.
 pub fn find_named_own(name_bytes: &[u8]) -> Option<i64> {
     OWN_FUNCTION_ITEMS
@@ -2240,6 +2437,109 @@ pub fn find_changed_target(script_expression: &ScriptExpression) -> Option<Assig
             _ => return None,
         }
     }
+}
+
+/// The variables and elements `sscanf` gives what it reads, when they are
+/// ones it can be given one after the other: none is there twice, or in a
+/// key of another, and a key is only written or a variable.
+pub fn find_scan_targets(given_items: &[ScriptExpression]) -> Option<Vec<AssignTarget>> {
+    // As many as a call can have.
+    if given_items.len() > 253 {
+        return None;
+    }
+    let mut assign_targets = Vec::with_capacity(given_items.len());
+    let mut plain_slots = Vec::new();
+    let mut element_slots = Vec::new();
+    let mut key_slots = Vec::new();
+    for given_value in given_items {
+        let assign_target = find_changed_target(given_value)?;
+        match &assign_target {
+            AssignTarget::VariableSlot(variable_slot) => {
+                if plain_slots.contains(variable_slot) {
+                    return None;
+                }
+                plain_slots.push(*variable_slot);
+            }
+            AssignTarget::TextOffset {
+                base_target,
+                key_items,
+                ..
+            } => {
+                let AssignTarget::VariableSlot(base_slot) = **base_target else {
+                    return None;
+                };
+                let mut has_variable_key = false;
+                for key_value in key_items {
+                    match key_value {
+                        Some(ScriptExpression::ConstantValue(_)) => {}
+                        Some(ScriptExpression::VariableRead { variable_slot, .. }) => {
+                            has_variable_key = true;
+                            key_slots.push(*variable_slot);
+                        }
+                        _ => return None,
+                    }
+                }
+                // Two of the same array are the same or one in the other
+                // only when their written keys are.
+                let is_repeated = element_slots.contains(&base_slot)
+                    && (has_variable_key
+                        || !key_slots.is_empty()
+                        || assign_targets.iter().any(|other_target| {
+                            shares_written_keys(other_target, base_slot, key_items)
+                        }));
+                if is_repeated {
+                    return None;
+                }
+                element_slots.push(base_slot);
+            }
+            _ => return None,
+        }
+        assign_targets.push(assign_target);
+    }
+    let is_mixed = plain_slots
+        .iter()
+        .any(|plain_slot| element_slots.contains(plain_slot) || key_slots.contains(plain_slot))
+        || element_slots
+            .iter()
+            .any(|element_slot| key_slots.contains(element_slot));
+    (!is_mixed).then_some(assign_targets)
+}
+
+/// Whether an element of this array has these written keys, or one of the two
+/// is in the other.
+fn shares_written_keys(
+    other_target: &AssignTarget,
+    base_slot: usize,
+    key_items: &[Option<ScriptExpression>],
+) -> bool {
+    let AssignTarget::TextOffset {
+        base_target,
+        key_items: other_keys,
+        ..
+    } = other_target
+    else {
+        return false;
+    };
+    matches!(**base_target, AssignTarget::VariableSlot(other_slot) if other_slot == base_slot)
+        && other_keys
+            .iter()
+            .zip(key_items)
+            .all(|(other_key, key_value)| match (other_key, key_value) {
+                (
+                    Some(ScriptExpression::ConstantValue(ScriptConstant::TextBytes(other_bytes))),
+                    Some(ScriptExpression::ConstantValue(ScriptConstant::TextBytes(key_bytes))),
+                ) => other_bytes == key_bytes,
+                (
+                    Some(ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(
+                        other_number,
+                    ))),
+                    Some(ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(
+                        key_number,
+                    ))),
+                ) => other_number == key_number,
+                // `'1'` is the key 1.
+                _ => true,
+            })
 }
 
 /// A variable with the keys after it, given from the last to the first.
@@ -2496,8 +2796,6 @@ struct BlockCompiler {
 /// place where a jump over it goes.
 #[derive(Default)]
 struct KnownTypes {
-    /// Whether any function has types: else nothing is followed.
-    is_watching: bool,
     /// By slot: the instruction that wrote it, by index, and the types;
     /// none when they aren't known.
     slot_items: Vec<(usize, TypeSet)>,
@@ -4534,6 +4832,7 @@ pub(crate) fn list_read_slots(
             Some(container_slot),
             read_slot(stored_operand.find_operand()),
         ),
+        CodeInstruction::ChangeArray { changed_slot, .. } => (Some(changed_slot), None),
         CodeInstruction::WriteOffset {
             container_slot,
             key_operand,
@@ -6265,7 +6564,10 @@ fn is_changing_variables(script_expression: &ScriptExpression) -> bool {
             argument_items,
             find_kind: FindKind::VariableCall,
             ..
-        } if find_own_number(name_value).is_some_and(is_array_function) => {
+        } if find_own_number(name_value).is_some_and(|own_number| {
+            is_array_function(own_number) || is_text_function(own_number)
+        }) =>
+        {
             argument_items.iter().any(is_changing_variables)
         }
         _ => true,
@@ -6843,9 +7145,7 @@ impl BlockCompiler {
                     last_index,
                 );
             }
-            if self.known_types.is_watching {
-                self.note_types(self.instruction_items[last_index]);
-            }
+            self.note_types(self.instruction_items[last_index]);
             self.release_body_values(&released_slots, None);
             return;
         }
@@ -6865,9 +7165,7 @@ impl BlockCompiler {
                 target_slot,
                 source_slot,
             };
-            if self.known_types.is_watching {
-                self.note_types(self.instruction_items[last_index]);
-            }
+            self.note_types(self.instruction_items[last_index]);
             self.built_array_end = self.instruction_items.len();
             self.release_body_values(&released_slots, None);
             return;
@@ -6946,9 +7244,7 @@ impl BlockCompiler {
                 *source_operand = ValueOperand::SlotValue(target_slot);
                 *is_moved = false;
             }
-            if self.known_types.is_watching {
-                self.note_types(retargeted_instruction);
-            }
+            self.note_types(retargeted_instruction);
         }
     }
 
@@ -7688,6 +7984,32 @@ impl BlockCompiler {
             | CodeInstruction::ListGlobals { target_slot } => {
                 known_slot(target_slot, TypeSet::ARRAY_TYPE)
             }
+            // The array, or what was there before it.
+            #[cfg(not(nphp_runtime))]
+            CodeInstruction::ChangeArray {
+                target_slot,
+                changed_slot,
+                function_place,
+                ..
+            } if is_written_join(FIRST_ARRAY_FUNCTION - i64::from(function_place))
+                || FIRST_ARRAY_FUNCTION - i64::from(function_place) == TAKE_INNER_FUNCTION =>
+            {
+                second_write = (target_slot != NO_RESULT_SLOT).then_some((
+                    target_slot,
+                    TypeSet::NULL_TYPE.join_types(TypeSet::BOOLEAN_TYPE),
+                ));
+                known_slot(changed_slot, TypeSet::MIXED_TYPE)
+            }
+            // What was no array stopped the script; a reference stays one.
+            CodeInstruction::ChangeArray {
+                target_slot,
+                changed_slot,
+                ..
+            } => {
+                second_write = (target_slot != NO_RESULT_SLOT)
+                    .then_some((target_slot, TypeSet::MIXED_TYPE));
+                known_slot(changed_slot, self.known_types.find_slot_types(changed_slot))
+            }
             CodeInstruction::ReadGlobal { target_slot, .. }
             | CodeInstruction::ReadShared { target_slot, .. } => unknown_slot(target_slot),
             // No step but these reads a variable used with `&`.
@@ -7950,7 +8272,7 @@ impl BlockCompiler {
         self.returned_check = function_body
             .returned_type
             .map(|returned_type| (function_index, returned_type, is_copied));
-        if is_copied && self.known_types.is_watching {
+        if is_copied {
             // The parameters have been checked.
             for (parameter_slot, function_parameter) in (0..).zip(&function_body.parameter_items) {
                 if let Some(declared_type) = function_parameter.declared_type {
@@ -8711,6 +9033,15 @@ impl BlockCompiler {
         {
             return;
         }
+        if let Some(function_number) = own_number.filter(|&number| is_changing_function(number))
+            && self.compile_named_change(
+                function_number,
+                (argument_items, name_items),
+                (line_number, target_slot),
+            )
+        {
+            return;
+        }
         let callee_slot = self.compile_callee(
             name_value,
             FindKind::VariableCall,
@@ -8885,57 +9216,11 @@ impl BlockCompiler {
         (argument_items, name_items): (&[ScriptExpression], &[ArgumentName]),
         (line_number, target_slot): (u32, u32),
     ) -> bool {
-        let function_number = scope_use.find_function();
-        let positional_count = argument_items.len() - name_items.len();
-        if argument_items
-            .iter()
-            .any(|argument_value| matches!(argument_value, ScriptExpression::SpreadValue { .. }))
-        {
+        let Some((place_items, default_items)) =
+            place_named_values(scope_use.find_function(), argument_items, name_items)
+        else {
             return false;
-        }
-        // Which value each parameter has: its place among the call's.
-        let mut place_items: Vec<Option<usize>> = (0..positional_count).map(Some).collect();
-        for (name_index, argument_name) in name_items.iter().enumerate() {
-            let Some(ParameterPlace::KnownParameter(parameter_index)) =
-                find_own_place(function_number, argument_name.argument_name.as_bytes())
-            else {
-                return false;
-            };
-            let parameter_index = parameter_index as usize;
-            if place_items.len() <= parameter_index {
-                place_items.resize(parameter_index + 1, None);
-            }
-            if place_items[parameter_index].is_some() {
-                return false;
-            }
-            place_items[parameter_index] = Some(positional_count + name_index);
-        }
-        let mut default_items = Vec::new();
-        for (parameter_index, value_place) in place_items.iter().enumerate() {
-            if value_place.is_some() {
-                continue;
-            }
-            let default_constant = match find_own_default(function_number, parameter_index as u32) {
-                Ok(ValueView::NullValue) => ScriptConstant::NullValue,
-                Ok(ValueView::BooleanValue(boolean_value)) => {
-                    ScriptConstant::BooleanValue(boolean_value)
-                }
-                Ok(ValueView::IntegerNumber(integer_value)) => {
-                    ScriptConstant::IntegerNumber(integer_value)
-                }
-                Ok(ValueView::TextBytes(text_bytes)) => {
-                    ScriptConstant::TextBytes(text_bytes.to_vec())
-                }
-                _ => return false,
-            };
-            default_items.push((
-                parameter_index,
-                ScriptExpression::ConstantValue(default_constant),
-            ));
-        }
-        if check_own_count(function_number, place_items.len() as u32).is_err() {
-            return false;
-        }
+        };
         let argument_slot = self.slot_count;
         for _ in &place_items {
             self.allocate_temporary();
@@ -8963,6 +9248,57 @@ impl BlockCompiler {
         for parameter_index in 0..place_items.len() as u32 {
             self.release_temporary(argument_slot + parameter_index);
         }
+        true
+    }
+
+    /// `array_splice(offset: 1, array: $list)`: as
+    /// [`Self::compile_named_scope`], of a function that changes the array
+    /// of a variable.
+    fn compile_named_change(
+        &mut self,
+        function_number: i64,
+        (argument_items, name_items): (&[ScriptExpression], &[ArgumentName]),
+        (line_number, target_slot): (u32, u32),
+    ) -> bool {
+        let Some((place_items, default_items)) =
+            place_named_values(function_number, argument_items, name_items)
+        else {
+            return false;
+        };
+        let argument_slot = self.slot_count;
+        for _ in 1..place_items.len() {
+            self.allocate_temporary();
+        }
+        let find_value_slot = |parameter_index: usize| argument_slot + parameter_index as u32 - 1;
+        let mut found_change = None;
+        for (argument_index, argument_value) in argument_items.iter().enumerate() {
+            let parameter_index = place_items
+                .iter()
+                .position(|value_place| *value_place == Some(argument_index))
+                .expect("each value has its parameter");
+            if parameter_index > 0 {
+                self.compile_into(argument_value, find_value_slot(parameter_index));
+                continue;
+            }
+            found_change = self.find_changed_place(argument_value, function_number, line_number);
+            if found_change.is_none() {
+                return true;
+            }
+        }
+        for (parameter_index, default_value) in &default_items {
+            self.compile_into(default_value, find_value_slot(*parameter_index));
+        }
+        let call_bits = if self.is_strict_file() {
+            STRICT_CALL_BIT
+        } else {
+            0
+        };
+        self.emit_array_change(
+            (function_number, call_bits),
+            found_change.expect("the array has no default value"),
+            (argument_slot, place_items.len() as u32 - 1),
+            (line_number, target_slot),
+        );
         true
     }
 
@@ -9500,10 +9836,42 @@ impl BlockCompiler {
         line_number: u32,
         target_slot: u32,
     ) {
+        #[cfg(not(nphp_runtime))]
+        if self.compile_written_join(function_number, argument_items, line_number, target_slot) {
+            return;
+        }
+        if matches!(
+            find_part_number(function_number),
+            JOIN_ITEMS_FUNCTION | JOIN_ITEMS_ALIAS_FUNCTION
+        ) && let Some((mut join_instruction, join_place)) =
+            self.join_written_list(argument_items, line_number)
+        {
+            join_instruction.set_target(target_slot);
+            self.emit_instruction(join_instruction, join_place);
+            return;
+        }
+        let is_joined = match argument_items.first() {
+            Some(ScriptExpression::ConstantValue(ScriptConstant::TextBytes(format_bytes))) => {
+                is_joined_format(function_number, format_bytes, argument_items.len())
+            }
+            _ => false,
+        };
         let reads_late = reads_values_late(function_number);
-        let mut call_operands = self.compile_call_operands(argument_items, line_number, reads_late);
-        self.settle_written_search(&mut call_operands, function_number);
-        if reads_late && argument_items.iter().any(is_shared_read) {
+        let mut call_operands =
+            self.compile_call_operands(argument_items, line_number, is_joined || reads_late);
+        if is_joined {
+            // The join reads them now, in their order.
+            let late_items = call_operands.argument_items.map(|part_operand| {
+                part_operand
+                    .find_operand()
+                    .map(|value_operand| CompiledValue {
+                        value_operand,
+                        read_line: 0,
+                    })
+            });
+            self.settle_late_reads(&late_items);
+        } else if reads_late && argument_items.iter().any(is_shared_read) {
+            self.settle_written_search(&mut call_operands, function_number);
             self.emit_shared_call(
                 function_number,
                 argument_items,
@@ -9513,10 +9881,468 @@ impl BlockCompiler {
             );
             return;
         }
+        let (mut call_instruction, call_place) =
+            self.create_placed_call(&mut call_operands, function_number, line_number);
+        call_instruction.set_target(target_slot);
+        self.emit_instruction(call_instruction, call_place);
+    }
+
+    /// The step of a call whose values are worked out, with no target yet;
+    /// what must run before it is emitted.
+    fn create_placed_call(
+        &mut self,
+        call_operands: &mut CallOperands,
+        function_number: i64,
+        line_number: u32,
+    ) -> (CodeInstruction, InstructionPlace) {
+        if function_number == FORMAT_TEXT_FUNCTION
+            && let Some(joined_parts) = self.join_written_format(call_operands, line_number)
+        {
+            return joined_parts;
+        }
+        self.settle_written_search(call_operands, function_number);
+        (
+            call_operands.create_array_call(function_number, 0),
+            create_place(line_number, call_operands.operand_lines),
+        )
+    }
+
+    /// `sprintf` with a format the script writes there that has only `%s`,
+    /// `%d` and `%%`, one for each value: PHP makes a string with variables
+    /// in it of it too (`zend_compile_func_sprintf`).
+    fn join_written_format(
+        &mut self,
+        call_operands: &CallOperands,
+        line_number: u32,
+    ) -> Option<(CodeInstruction, InstructionPlace)> {
+        let argument_count = usize::from(call_operands.argument_count);
+        let value_items = call_operands.argument_items.get(1..argument_count)?;
+        let format_operand = call_operands.argument_items[0].find_operand()?;
+        let Some(ScriptConstant::TextBytes(format_bytes)) = self.find_constant(format_operand)
+        else {
+            return None;
+        };
+        let format_parts = split_plain_format(&format_bytes)?;
+        let is_value = |format_part: &&FormatPart| !matches!(format_part, FormatPart::PlainText(_));
+        if value_items.is_empty()
+            || format_parts.len() > JOINED_PART_COUNT
+            || format_parts.iter().filter(is_value).count() != value_items.len()
+        {
+            return None;
+        }
+        // Any other value written there is changed when the script runs.
+        let has_other_constant = format_parts.iter().filter(is_value).zip(value_items).any(
+            |(format_part, part_operand)| {
+                part_operand
+                    .find_operand()
+                    .and_then(|value_operand| self.find_constant(value_operand))
+                    .is_some_and(|written_value| match written_value {
+                        ScriptConstant::IntegerNumber(_) => false,
+                        ScriptConstant::TextBytes(_) => {
+                            matches!(format_part, FormatPart::WholeValue)
+                        }
+                        _ => true,
+                    })
+            },
+        );
+        // The warning of a variable with no value has its own order.
+        let has_unset_value = value_items.iter().any(|part_operand| {
+            part_operand.find_slot().is_some_and(|slot_index| {
+                slot_index < self.variable_count && !self.surely_set_slots.contains(&slot_index)
+            })
+        });
+        if has_unset_value || has_other_constant {
+            return None;
+        }
+        // With no warning possible, nothing is changed before the join: it
+        // reads the values itself.
+        let is_quiet = format_parts.iter().filter(is_value).zip(value_items).all(
+            |(format_part, part_operand)| {
+                let quiet_types = match format_part {
+                    FormatPart::WholeValue => TypeSet::INTEGER_TYPE,
+                    _ => TypeSet::INTEGER_TYPE.join_types(TypeSet::TEXT_TYPE),
+                };
+                part_operand.find_operand().is_some_and(|value_operand| {
+                    quiet_types.has_types(self.find_operand_types(value_operand))
+                })
+            },
+        );
+        let mut value_operands = value_items
+            .iter()
+            .filter_map(|part_operand| part_operand.find_operand());
+        let last_whole = format_parts
+            .iter()
+            .rposition(|format_part| matches!(format_part, FormatPart::WholeValue))
+            .unwrap_or(0);
+        let mut joined_items = Vec::with_capacity(format_parts.len());
+        for (part_index, format_part) in format_parts.into_iter().enumerate() {
+            // A value that warns does so in its turn.
+            let cast_kind = match format_part {
+                FormatPart::PlainText(plain_bytes) => {
+                    joined_items.push(CompiledValue {
+                        value_operand: self.add_constant(ScriptConstant::TextBytes(plain_bytes)),
+                        read_line: 0,
+                    });
+                    continue;
+                }
+                FormatPart::TextValue if part_index < last_whole => Some(CastKind::JoinedPart),
+                FormatPart::TextValue => None,
+                FormatPart::WholeValue => Some(CastKind::IntegerNumber),
+            };
+            let source_operand = value_operands.next()?;
+            let value_operand = match cast_kind {
+                Some(cast_kind)
+                    if !is_quiet && matches!(source_operand, ValueOperand::SlotValue(_)) =>
+                {
+                    let target_slot = self.allocate_temporary();
+                    self.emit_instruction(
+                        CodeInstruction::CastValue {
+                            cast_kind,
+                            target_slot,
+                            source_operand,
+                        },
+                        create_place(line_number, [0, 0]),
+                    );
+                    ValueOperand::SlotValue(target_slot)
+                }
+                _ => source_operand,
+            };
+            joined_items.push(CompiledValue {
+                value_operand,
+                read_line: 0,
+            });
+        }
+        Some(self.create_joined_parts(None, &joined_items, Some(line_number), false))
+    }
+
+    /// `array_merge($array, ['key' => $value])` or `array_replace`, where
+    /// the elements of the later arrays are written in the call: they and
+    /// the array go in slots one after the other, and are joined with no
+    /// array made of them ([`MERGE_LISTED_JOIN`]). A call that needs more
+    /// makes the arrays of those slots and is done as any other. `false`,
+    /// with nothing emitted, for any other call.
+    #[cfg(not(nphp_runtime))]
+    fn compile_written_join(
+        &mut self,
+        function_number: i64,
+        argument_items: &[ScriptExpression],
+        line_number: u32,
+        target_slot: u32,
+    ) -> bool {
+        let Some(join_number) = self.find_written_join(function_number, argument_items) else {
+            return false;
+        };
+        let has_keys = join_number != MERGE_LISTED_JOIN;
+        let (array_value, literal_values) = argument_items
+            .split_first()
+            .expect("a join has its first array");
+        let literal_items: Vec<&[ArrayElement]> = literal_values
+            .iter()
+            .filter_map(|literal_value| match literal_value {
+                ScriptExpression::ArrayLiteral { element_items, .. } => Some(&element_items[..]),
+                _ => None,
+            })
+            .collect();
+        let element_count = literal_items.iter().map(|items| items.len()).sum::<usize>() as u32;
+        // Of a key `'text' . $variable` no string is made: the variable is
+        // in the key's place, and the text comes after all the pairs.
+        let key_parts: Vec<_> = literal_items
+            .iter()
+            .copied()
+            .flatten()
+            .map(|array_element| {
+                let key_value = array_element.key_value.as_ref()?;
+                let [text_value, end_value] = find_joined_parts(key_value)?;
+                matches!(self.fold_array(text_value), Some(ScriptConstant::TextBytes(text_bytes))
+                    if is_quick_key(&text_bytes))
+                .then_some([text_value, end_value])
+            })
+            .collect();
+        let part_bits = key_parts
+            .iter()
+            .enumerate()
+            .filter(|(_, key_parts)| key_parts.is_some())
+            .fold(0_u8, |part_bits, (key_index, _)| part_bits | 1 << key_index);
+        let first_slot = self.slot_count;
+        let first_text = first_slot + 1 + element_count * if has_keys { 2 } else { 1 };
+        let value_count = first_text - first_slot + part_bits.count_ones();
+        for _ in 0..value_count {
+            self.allocate_temporary();
+        }
+        self.compile_into(array_value, first_slot);
+        let mut next_slot = first_slot + 1;
+        let written_items = literal_items.iter().copied().flatten();
+        for (array_element, key_parts) in written_items.zip(&key_parts) {
+            if let Some(key_value) = &array_element.key_value {
+                let key_value = key_parts.map_or(key_value, |[_, end_value]| end_value);
+                self.compile_into(key_value, next_slot);
+                next_slot += 1;
+            }
+            self.compile_into(&array_element.element_value, next_slot);
+            next_slot += 1;
+        }
+        debug_assert_eq!(next_slot, first_text);
+        for [text_value, _] in key_parts.iter().flatten() {
+            self.compile_into(text_value, next_slot);
+            next_slot += 1;
+        }
+        let done_slot = self.allocate_temporary();
+        self.emit_instruction(
+            CodeInstruction::ChangeArray {
+                target_slot: done_slot,
+                changed_slot: target_slot,
+                argument_slot: first_slot,
+                argument_count: value_count,
+                function_place: (FIRST_ARRAY_FUNCTION - join_number) as u8,
+                call_bits: part_bits,
+            },
+            create_place(line_number, [0, 0]),
+        );
+        let done_jump = self.emit_instruction(
+            CodeInstruction::JumpIfPresent {
+                checked_slot: done_slot,
+                jump_when: true,
+                target_index: 0,
+            },
+            InstructionPlace::default(),
+        );
+        let mut branch_start = self.enter_branch();
+        let mut call_operands = self.start_call_operands();
+        let given_value = |value_slot: u32| CompiledValue {
+            value_operand: ValueOperand::SlotValue(value_slot),
+            read_line: 0,
+        };
+        self.add_call_operand(
+            &mut call_operands,
+            given_value(first_slot),
+            true,
+            line_number,
+        );
+        // The keys whose text was left out, each in the place of its end.
+        let part_keys = (0..u8::BITS).filter(|key_index| part_bits >> key_index & 1 != 0);
+        for (text_slot, key_index) in (first_text..).zip(part_keys) {
+            let key_slot = first_slot + 1 + 2 * key_index;
+            self.emit_instruction(
+                CodeInstruction::JoinValues {
+                    target_slot: key_slot,
+                    left_operand: ValueOperand::SlotValue(text_slot),
+                    right_operand: ValueOperand::SlotValue(key_slot),
+                },
+                create_place(line_number, [0, 0]),
+            );
+            self.release_temporary(text_slot);
+        }
+        let mut next_slot = first_slot + 1;
+        for element_items in literal_items {
+            let array_slot = self.allocate_temporary();
+            let has_text = self.has_text_key(element_items);
+            let room_count = if has_keys && element_items.len() == 1 {
+                0
+            } else {
+                element_items.len()
+            };
+            self.emit_array_start(array_slot, false, (room_count, has_text), line_number);
+            for array_element in element_items {
+                let key_slot = has_keys.then(|| {
+                    next_slot += 1;
+                    next_slot - 1
+                });
+                self.emit_instruction(
+                    CodeInstruction::AddElement {
+                        target_slot: array_slot,
+                        source_operand: ValueOperand::SlotValue(next_slot),
+                        key_operand: key_slot.map(ValueOperand::SlotValue),
+                        is_moved: true,
+                    },
+                    create_place(array_element.line_number, [0, 0]),
+                );
+                if let Some(key_slot) = key_slot {
+                    self.release_temporary(key_slot);
+                }
+                next_slot += 1;
+            }
+            self.add_call_operand(
+                &mut call_operands,
+                given_value(array_slot),
+                true,
+                line_number,
+            );
+        }
         self.emit_instruction(
             call_operands.create_array_call(function_number, target_slot),
             create_place(line_number, call_operands.operand_lines),
         );
+        self.leave_branch(&mut branch_start);
+        self.patch_jump_here(done_jump);
+        true
+    }
+
+    /// The join a call is, when [`Self::compile_written_join`] takes it:
+    /// its first value is a variable that surely has a value, and the
+    /// elements of the others are worked out in the order PHP does, with
+    /// nothing to say of them but what the call itself says after.
+    #[cfg(not(nphp_runtime))]
+    fn find_written_join(
+        &mut self,
+        function_number: i64,
+        argument_items: &[ScriptExpression],
+    ) -> Option<i64> {
+        let replaces_numbers = match function_number {
+            MERGE_FUNCTION => false,
+            REPLACE_ITEMS_FUNCTION => true,
+            _ => return None,
+        };
+        let (array_value, literal_values) = argument_items.split_first()?;
+        if literal_values.is_empty()
+            || argument_items.len() > SHORT_ARGUMENT_COUNT
+            || !self.is_set_variable(array_value)
+        {
+            return None;
+        }
+        let mut element_count = 0;
+        let mut keyed_count = 0;
+        let mut is_all_written = true;
+        for literal_value in literal_values {
+            let ScriptExpression::ArrayLiteral { element_items, .. } = literal_value else {
+                return None;
+            };
+            element_count += element_items.len();
+            if element_items.is_empty() || element_count > MOST_WRITTEN_PAIRS {
+                return None;
+            }
+            is_all_written &= self.fold_array(literal_value).is_some();
+            for array_element in element_items {
+                let element_value = &array_element.element_value;
+                if array_element.is_spread
+                    || element_value.is_shared_element()
+                    || matches!(element_value, ScriptExpression::VariableRead { .. })
+                        && !self.is_set_variable(element_value)
+                {
+                    return None;
+                }
+                let Some(key_value) = &array_element.key_value else {
+                    continue;
+                };
+                keyed_count += 1;
+                let is_known = match self.fold_array(key_value) {
+                    Some(ScriptConstant::TextBytes(key_bytes)) => is_quick_key(&key_bytes),
+                    Some(ScriptConstant::IntegerNumber(key_number)) => {
+                        replaces_numbers && key_number >= 0
+                    }
+                    Some(_) => return None,
+                    // What the key says when it is none comes after the
+                    // value is worked out here, and before it in PHP.
+                    None => {
+                        self.is_quiet_part(key_value)
+                            && (self.is_quiet_part(element_value)
+                                || self.fold_array(element_value).is_some())
+                    }
+                };
+                if !is_known {
+                    return None;
+                }
+            }
+        }
+        // One array that is written whole takes no time to make.
+        if is_all_written {
+            return None;
+        }
+        match (keyed_count, replaces_numbers) {
+            (0, false) => Some(MERGE_LISTED_JOIN),
+            _ if keyed_count != element_count => None,
+            (_, false) => Some(MERGE_KEYED_JOIN),
+            (_, true) => Some(REPLACE_KEYED_JOIN),
+        }
+    }
+
+    /// Whether it reads a variable of the frame that surely has a value.
+    #[cfg(not(nphp_runtime))]
+    fn is_set_variable(&self, script_expression: &ScriptExpression) -> bool {
+        matches!(script_expression, ScriptExpression::VariableRead { variable_slot, .. }
+            if self.surely_set_slots.contains(&(*variable_slot as u32)))
+    }
+
+    /// Whether it is such a variable, or `'text' . $variable` of one.
+    #[cfg(not(nphp_runtime))]
+    fn is_quiet_part(&self, script_expression: &ScriptExpression) -> bool {
+        self.is_set_variable(script_expression)
+            || find_joined_parts(script_expression)
+                .is_some_and(|[_, number_value]| self.is_set_variable(number_value))
+    }
+
+    /// `implode(', ', [$name, $other])`: the values of a list the script
+    /// writes in the call, joined with no array made of them. `None`, with
+    /// nothing emitted, for any other call ([`Self::is_joined_variable`]).
+    fn join_written_list(
+        &mut self,
+        argument_items: &[ScriptExpression],
+        line_number: u32,
+    ) -> Option<(CodeInstruction, InstructionPlace)> {
+        let (glue_bytes, element_items) = match argument_items {
+            [ScriptExpression::ArrayLiteral { element_items, .. }] => (&[][..], element_items),
+            [
+                ScriptExpression::ConstantValue(ScriptConstant::TextBytes(glue_bytes)),
+                ScriptExpression::ArrayLiteral { element_items, .. },
+            ] => (&glue_bytes[..], element_items),
+            _ => return None,
+        };
+        if !is_joined_count(element_items.len(), glue_bytes) {
+            return None;
+        }
+        let mut value_items = Vec::with_capacity(element_items.len());
+        for array_element in element_items {
+            if array_element.key_value.is_some() || array_element.is_spread {
+                return None;
+            }
+            value_items.push(match &array_element.element_value {
+                ScriptExpression::ConstantValue(
+                    script_constant @ (ScriptConstant::IntegerNumber(_)
+                    | ScriptConstant::TextBytes(_)),
+                ) => ValueOperand::ConstantItem(self.find_constant_index(script_constant.clone())),
+                ScriptExpression::VariableRead { variable_slot, .. }
+                    if self.is_joined_variable(*variable_slot as u32) =>
+                {
+                    ValueOperand::SlotValue(*variable_slot as u32)
+                }
+                _ => return None,
+            });
+        }
+        Some(self.create_joined_list(glue_bytes, &value_items, line_number))
+    }
+
+    /// Whether a variable surely has a value that is no array: a join of it
+    /// gives no warning, so it doesn't matter when it is read.
+    fn is_joined_variable(&self, variable_slot: u32) -> bool {
+        const JOINED_TYPES: TypeSet = TypeSet::NULL_TYPE
+            .join_types(TypeSet::BOOLEAN_TYPE)
+            .join_types(TypeSet::NUMBER_TYPE)
+            .join_types(TypeSet::TEXT_TYPE);
+        self.surely_set_slots.contains(&variable_slot)
+            && JOINED_TYPES.has_types(self.known_types.find_slot_types(variable_slot))
+    }
+
+    /// The join of as many values as [`is_joined_count`] tells, with
+    /// `glue_bytes` between them.
+    fn create_joined_list(
+        &mut self,
+        glue_bytes: &[u8],
+        value_items: &[ValueOperand],
+        line_number: u32,
+    ) -> (CodeInstruction, InstructionPlace) {
+        let mut joined_items = Vec::with_capacity(JOINED_PART_COUNT);
+        for &value_operand in value_items {
+            if !glue_bytes.is_empty() && !joined_items.is_empty() {
+                joined_items.push(CompiledValue {
+                    value_operand: self.add_constant(ScriptConstant::TextBytes(glue_bytes.into())),
+                    read_line: 0,
+                });
+            }
+            joined_items.push(CompiledValue {
+                value_operand,
+                read_line: 0,
+            });
+        }
+        self.create_joined_parts(None, &joined_items, Some(line_number), false)
     }
 
     /// The end of [`Self::compile_array_function`] with a variable used
@@ -10111,14 +10937,12 @@ impl BlockCompiler {
         // Only the copy's own jumps are in it: what it writes isn't known
         // after them, but for what its type says it gives.
         self.known_types.forget_after(start_index.saturating_sub(1));
-        if self.known_types.is_watching {
-            self.note_types(CodeInstruction::FinishCall {
-                function_index: inline_body.function_index,
-                argument_count: 0,
-                target_slot,
-                leaves_gap: false,
-            });
-        }
+        self.note_types(CodeInstruction::FinishCall {
+            function_index: inline_body.function_index,
+            argument_count: 0,
+            target_slot,
+            leaves_gap: false,
+        });
         released_slots
     }
 
@@ -10409,9 +11233,7 @@ impl BlockCompiler {
             self.settle_waiting_name(code_instruction, instruction_place.instruction_line);
         }
         self.forget_unset(code_instruction);
-        if self.known_types.is_watching {
-            self.note_types(code_instruction);
-        }
+        self.note_types(code_instruction);
         #[cfg(not(nphp_runtime))]
         self.extension_needs
             .note_instruction(code_instruction, &self.constant_items);
@@ -12098,9 +12920,7 @@ impl BlockCompiler {
             return false;
         }
         *taken_slot = target_slot;
-        if self.known_types.is_watching {
-            self.note_types(self.instruction_items[share_index]);
-        }
+        self.note_types(self.instruction_items[share_index]);
         true
     }
 
@@ -13061,9 +13881,7 @@ impl BlockCompiler {
             match (retargeted_instruction, source_operand) {
                 (Some(retargeted_instruction), _) => {
                     self.instruction_items[last_index] = retargeted_instruction;
-                    if self.known_types.is_watching {
-                        self.note_types(retargeted_instruction);
-                    }
+                    self.note_types(retargeted_instruction);
                 }
                 (None, ValueOperand::SlotValue(moved_slot)) if is_moved => {
                     self.emit_instruction(
@@ -13511,63 +14329,12 @@ impl BlockCompiler {
                 self.compile_into(spread_value, array_slot);
             }
             [values_value] if is_array_call => self.compile_into(values_value, array_slot),
-            _ => {
-                self.emit_array_start(
-                    array_slot,
-                    matches!(argument_items[0], ScriptExpression::SpreadValue { .. }),
-                    (argument_items.len(), false),
-                    line_number,
-                );
-                for (argument_index, argument_value) in argument_items.iter().enumerate() {
-                    if let ScriptExpression::SpreadValue {
-                        spread_value,
-                        line_number: spread_line,
-                    } = argument_value
-                    {
-                        self.share_spread(
-                            &spread_sharing,
-                            callee_slot,
-                            (array_slot, line_number),
-                            Some(spread_value),
-                        );
-                        let source_compiled = self.compile_value(spread_value);
-                        self.emit_spread(
-                            array_slot,
-                            source_compiled,
-                            (argument_items.len() - 1 - argument_index, true),
-                            *spread_line,
-                        );
-                        continue;
-                    }
-                    if spread_sharing.is_some() {
-                        let reference_slot = self.allocate_temporary();
-                        match argument_value {
-                            ScriptExpression::ShareFound(found_argument) => self
-                                .compile_found_argument(
-                                    found_argument,
-                                    (reference_slot, callee_slot),
-                                ),
-                            _ => self.compile_into(argument_value, reference_slot),
-                        }
-                        self.emit_reference_store(
-                            (&AssignTarget::VariableSlot(array_slot as usize), None),
-                            &[None],
-                            (reference_slot, line_number),
-                        );
-                        continue;
-                    }
-                    let source_compiled = self.compile_value(argument_value);
-                    self.emit_instruction(
-                        CodeInstruction::AddElement {
-                            target_slot: array_slot,
-                            source_operand: source_compiled.value_operand,
-                            key_operand: None,
-                            is_moved: source_compiled.is_moved(),
-                        },
-                        create_place(line_number, [source_compiled.read_line, 0]),
-                    );
-                }
-            }
+            _ => self.compile_value_list(
+                argument_items,
+                &spread_sharing,
+                (array_slot, callee_slot),
+                line_number,
+            ),
         }
         self.share_spread(
             &spread_sharing,
@@ -13595,6 +14362,69 @@ impl BlockCompiler {
             },
             create_place(line_number, [0, 0]),
         );
+    }
+
+    /// The values of a call with `...` among them, in one array.
+    fn compile_value_list(
+        &mut self,
+        argument_items: &[ScriptExpression],
+        spread_sharing: &Option<SpreadSources>,
+        (array_slot, callee_slot): (u32, u32),
+        line_number: u32,
+    ) {
+        self.emit_array_start(
+            array_slot,
+            matches!(argument_items[0], ScriptExpression::SpreadValue { .. }),
+            (argument_items.len(), false),
+            line_number,
+        );
+        for (argument_index, argument_value) in argument_items.iter().enumerate() {
+            if let ScriptExpression::SpreadValue {
+                spread_value,
+                line_number: spread_line,
+            } = argument_value
+            {
+                self.share_spread(
+                    spread_sharing,
+                    callee_slot,
+                    (array_slot, line_number),
+                    Some(spread_value),
+                );
+                let source_compiled = self.compile_value(spread_value);
+                self.emit_spread(
+                    array_slot,
+                    source_compiled,
+                    (argument_items.len() - 1 - argument_index, true),
+                    *spread_line,
+                );
+                continue;
+            }
+            if spread_sharing.is_some() {
+                let reference_slot = self.allocate_temporary();
+                match argument_value {
+                    ScriptExpression::ShareFound(found_argument) => {
+                        self.compile_found_argument(found_argument, (reference_slot, callee_slot))
+                    }
+                    _ => self.compile_into(argument_value, reference_slot),
+                }
+                self.emit_reference_store(
+                    (&AssignTarget::VariableSlot(array_slot as usize), None),
+                    &[None],
+                    (reference_slot, line_number),
+                );
+                continue;
+            }
+            let source_compiled = self.compile_value(argument_value);
+            self.emit_instruction(
+                CodeInstruction::AddElement {
+                    target_slot: array_slot,
+                    source_operand: source_compiled.value_operand,
+                    key_operand: None,
+                    is_moved: source_compiled.is_moved(),
+                },
+                create_place(line_number, [source_compiled.read_line, 0]),
+            );
+        }
     }
 
     /// The end of a `foreach`, after its body.
@@ -14414,6 +15244,17 @@ impl BlockCompiler {
                     **name_value,
                     ScriptExpression::SharedName { .. } | ScriptExpression::LinkedName { .. }
                 ) => {}
+            ScriptExpression::CallByName { .. }
+                if let Some(function_number) = find_array_change(script_expression) =>
+            {
+                self.compile_array_change(function_number, script_expression, NO_RESULT_SLOT);
+            }
+            // `settype($name, 'int');`: that it gives `true` isn't used.
+            ScriptExpression::CastValue {
+                cast_kind: CastKind::AnyTest,
+                inner_value,
+                ..
+            } => self.compile_effect(inner_value),
             // What the call gives isn't used.
             ScriptExpression::CallFunction { .. } | ScriptExpression::CallByName { .. } => {
                 let unused_slot = self.allocate_temporary();
@@ -14710,6 +15551,11 @@ impl BlockCompiler {
                     }
                 }
             }
+            ScriptExpression::CallByName { .. }
+                if let Some(function_number) = find_array_change(script_expression) =>
+            {
+                self.compile_array_change(function_number, script_expression, target_slot);
+            }
             ScriptExpression::CallByName {
                 name_value,
                 argument_items,
@@ -14958,6 +15804,24 @@ impl BlockCompiler {
                 line_number,
                 find_kind,
                 ..
+            } if let [named_value] = &argument_items[..]
+                && *find_kind == FindKind::VariableCall
+                && !matches!(named_value, ScriptExpression::ShareElement { .. })
+                && let Some(type_names) = find_own_number(name_value).and_then(find_type_names) =>
+            {
+                let named_compiled = self.compile_value(named_value);
+                let name_read = self.emit_type_name(type_names, named_compiled, *line_number);
+                self.emit_instruction(
+                    name_read.create_instruction(target_slot),
+                    create_place(*line_number, [0, 0]),
+                );
+            }
+            ScriptExpression::CallByName {
+                name_value,
+                argument_items,
+                line_number,
+                find_kind,
+                ..
             } if let [pointed_value] = &argument_items[..]
                 && *find_kind == FindKind::VariableCall
                 && let Some(pointer_use) =
@@ -14986,8 +15850,9 @@ impl BlockCompiler {
                 is_named: true,
                 line_number,
                 ..
-            } if let Some(function_number) = find_own_number(name_value)
-                && takes_count(function_number, argument_items.len() as u32) =>
+            } if let Some(function_number) =
+                find_own_number(name_value).or_else(|| find_scan_number(name_value))
+                && takes_placed_count(function_number, argument_items.len() as u32) =>
             {
                 self.compile_array_function(
                     find_named_number(function_number, argument_items.len() as u32),
@@ -15023,6 +15888,12 @@ impl BlockCompiler {
                 // The function is found first, then the values are worked
                 // out, one after the other, as PHP does.
                 self.note_own_call(own_number, argument_items, false);
+                if own_number == Some(SET_TYPE_FUNCTION)
+                    && let [changed_value, type_value] = &argument_items[..]
+                {
+                    self.compile_type_change(changed_value, type_value, *line_number, target_slot);
+                    return;
+                }
                 // A function on numbers is written right before the call,
                 // after its values: one step can then do all of it.
                 let argument_count = argument_items.len() as u32;
@@ -15779,7 +16650,7 @@ impl BlockCompiler {
         inner_value: &ScriptExpression,
         target_slot: u32,
     ) {
-        let compiled_value = self.compile_value(inner_value);
+        let compiled_value = self.compile_value(self.skip_null_check(inner_value));
         let mut source_operand = compiled_value.value_operand;
         if let Some(script_constant) = self.find_constant(source_operand)
             && let Some(cast_constant) = cast_constant(cast_kind, &script_constant)
@@ -15802,6 +16673,24 @@ impl BlockCompiler {
             },
             create_place(line_number, [compiled_value.read_line, 0]),
         );
+    }
+
+    /// `$name` for `$name ?? null` where the variable surely has a value.
+    fn skip_null_check<'value>(
+        &self,
+        script_expression: &'value ScriptExpression,
+    ) -> &'value ScriptExpression {
+        if let ScriptExpression::FallbackValue {
+            checked_value,
+            other_value,
+        } = script_expression
+            && let ScriptExpression::VariableRead { variable_slot, .. } = **checked_value
+            && let ScriptExpression::ConstantValue(ScriptConstant::NullValue) = **other_value
+            && self.surely_set_slots.contains(&(variable_slot as u32))
+        {
+            return checked_value;
+        }
+        script_expression
     }
 
     /// What `isset` and `empty` check: as [`Self::compile_quiet`], with
@@ -16088,6 +16977,11 @@ impl BlockCompiler {
         let array_slot = self.allocate_temporary();
         if let Some((array_template, written_places)) = self.create_array_template(element_items) {
             let is_kept = self.kept_array_slot.take() == Some(target_slot);
+            #[cfg(not(nphp_runtime))]
+            if is_kept && let Some(filled_array) = self.compile_nested(element_items, target_slot) {
+                self.emit_nested(filled_array, target_slot, array_slot);
+                return;
+            }
             self.compile_template(
                 element_items,
                 (array_template, &written_places),
@@ -16103,10 +16997,19 @@ impl BlockCompiler {
             return;
         }
         let has_keys = self.has_text_key(element_items);
+        // `[key => value]`: its key says what its block is.
+        let room_count = match element_items {
+            [
+                ArrayElement {
+                    key_value: Some(_), ..
+                },
+            ] => 0,
+            _ => element_items.len(),
+        };
         self.emit_array_start(
             array_slot,
             element_items[0].is_spread,
-            (element_items.len(), has_keys),
+            (room_count, has_keys),
             line_number,
         );
         for (element_index, array_element) in element_items.iter().enumerate() {
@@ -16538,17 +17441,11 @@ impl BlockCompiler {
             .iter()
             .enumerate()
             .filter(|(place_index, _)| !written_places[*place_index]);
-        let is_read_later = |array_element: &ArrayElement| {
-            matches!(
-                array_element.element_value,
-                ScriptExpression::VariableRead { .. } | ScriptExpression::ConstantValue(_)
-            )
-        };
         let mut compiled_elements = Vec::new();
         if is_kept {
             let last_worked = filled_elements
                 .clone()
-                .filter(|(_, array_element)| !is_read_later(array_element))
+                .filter(|(_, array_element)| !is_late_read(&array_element.element_value))
                 .map(|(place_index, _)| place_index)
                 .next_back();
             for (place_index, array_element) in filled_elements.clone() {
@@ -16588,6 +17485,169 @@ impl BlockCompiler {
                 create_place(element_line, [element_line, 0]),
             );
         }
+    }
+
+    /// The values of an array written in the script that has others inside,
+    /// for a variable that keeps it: `None`, with nothing emitted, when it
+    /// has none that is made from a template too. Every value of all of
+    /// them is worked out here, in the order PHP does it, so that nothing
+    /// that may warn comes once the variable's array is taken apart.
+    #[cfg(not(nphp_runtime))]
+    fn compile_nested(
+        &mut self,
+        element_items: &[ArrayElement],
+        kept_slot: u32,
+    ) -> Option<FilledArray> {
+        let has_inner = element_items
+            .iter()
+            .take(INNER_PLACE_COUNT)
+            .any(|array_element| self.find_inner_template(array_element).is_some());
+        has_inner.then(|| {
+            let mut worked_count = self.count_worked(element_items);
+            self.compile_filled(element_items, kept_slot, &mut worked_count)
+        })
+    }
+
+    /// How many values of an array written in the script, and of those
+    /// inside it, are neither written nor a variable's.
+    #[cfg(not(nphp_runtime))]
+    fn count_worked(&mut self, element_items: &[ArrayElement]) -> usize {
+        element_items
+            .iter()
+            .map(
+                |array_element| match self.find_inner_template(array_element) {
+                    Some(inner_items) => self.count_worked(inner_items),
+                    None => usize::from(!is_late_read(&array_element.element_value)),
+                },
+            )
+            .sum()
+    }
+
+    /// The elements of an element's array, and its template, when it has
+    /// one and is not written whole.
+    #[cfg(not(nphp_runtime))]
+    fn find_inner_template<'element>(
+        &mut self,
+        array_element: &'element ArrayElement,
+    ) -> Option<&'element [ArrayElement]> {
+        let ScriptExpression::ArrayLiteral { element_items, .. } = &array_element.element_value
+        else {
+            return None;
+        };
+        if self.fold_array(&array_element.element_value).is_some() {
+            return None;
+        }
+        self.create_array_template(element_items)
+            .map(|_| &element_items[..])
+    }
+
+    #[cfg(not(nphp_runtime))]
+    fn compile_filled(
+        &mut self,
+        element_items: &[ArrayElement],
+        kept_slot: u32,
+        worked_count: &mut usize,
+    ) -> FilledArray {
+        let (array_template, written_places) = self
+            .create_array_template(element_items)
+            .expect("the caller asked for a template");
+        let mut place_values = Vec::new();
+        for (place_index, array_element) in element_items.iter().enumerate() {
+            if written_places[place_index] {
+                continue;
+            }
+            let place_value = match self.find_inner_template(array_element) {
+                Some(inner_items) if place_index < INNER_PLACE_COUNT => PlaceValue::InnerArray(
+                    self.compile_filled(inner_items, kept_slot, worked_count),
+                ),
+                _ => {
+                    let element_value = &array_element.element_value;
+                    if !is_late_read(element_value) {
+                        *worked_count -= 1;
+                    }
+                    let read_compiled = self.compile_value(element_value);
+                    // What comes after may change a variable, the one that
+                    // keeps the array is taken apart, and one with no value
+                    // has PHP's warning, whose handler may look at that one.
+                    PlaceValue::WorkedValue(
+                        if read_compiled.is_moved()
+                            || *worked_count == 0
+                                && self.is_set_variable(element_value)
+                                && read_compiled.value_operand != ValueOperand::SlotValue(kept_slot)
+                        {
+                            read_compiled
+                        } else {
+                            self.copy_read_value(read_compiled, read_compiled.read_line)
+                        },
+                    )
+                }
+            };
+            place_values.push((place_index as u32, array_element.line_number, place_value));
+        }
+        FilledArray {
+            array_template,
+            place_values,
+        }
+    }
+
+    /// Makes the array of [`Self::compile_nested`] in `array_slot`, and
+    /// moves it to `kept_slot`: the arrays inside first, each over the one
+    /// at its place of the array there, which is taken out for it.
+    #[cfg(not(nphp_runtime))]
+    fn emit_nested(&mut self, filled_array: FilledArray, kept_slot: u32, array_slot: u32) {
+        let mut set_steps = Vec::new();
+        for (place_index, element_line, place_value) in filled_array.place_values {
+            let worked_value = match place_value {
+                PlaceValue::WorkedValue(worked_value) => worked_value,
+                PlaceValue::InnerArray(inner_array) => {
+                    let [inner_slot, made_slot] =
+                        core::array::from_fn(|_| self.allocate_temporary());
+                    self.emit_instruction(
+                        CodeInstruction::ChangeArray {
+                            target_slot: NO_RESULT_SLOT,
+                            changed_slot: inner_slot,
+                            argument_slot: kept_slot,
+                            argument_count: 1,
+                            function_place: (FIRST_ARRAY_FUNCTION - TAKE_INNER_FUNCTION) as u8,
+                            call_bits: (place_index as u8) << INNER_PLACE_SHIFT,
+                        },
+                        InstructionPlace::default(),
+                    );
+                    self.emit_nested(inner_array, inner_slot, made_slot);
+                    CompiledValue {
+                        value_operand: ValueOperand::SlotValue(inner_slot),
+                        read_line: 0,
+                    }
+                }
+            };
+            set_steps.push((
+                CodeInstruction::SetPlace {
+                    target_slot: array_slot,
+                    source_operand: worked_value.value_operand,
+                    place_index,
+                    is_moved: worked_value.is_moved(),
+                },
+                create_place(element_line, [element_line, 0]),
+            ));
+        }
+        let source_operand = self.add_constant(filled_array.array_template);
+        self.emit_instruction(
+            CodeInstruction::CopyValue {
+                target_slot: array_slot,
+                source_operand,
+            },
+            InstructionPlace::default(),
+        );
+        for (set_step, set_place) in set_steps {
+            self.emit_instruction(set_step, set_place);
+        }
+        self.emit_instruction(
+            CodeInstruction::MoveValue {
+                target_slot: kept_slot,
+                source_slot: array_slot,
+            },
+            InstructionPlace::default(),
+        );
     }
 
     /// Whether a key written in an array literal is a string that is no
@@ -17202,24 +18262,13 @@ impl BlockCompiler {
                 self.give_result(target_slot, result_slot);
             }
             None => {
-                let is_call = matches!(
+                let Some(held_slot) = self.compile_plain_value(
                     pointed_value,
-                    ScriptExpression::CallFunction { .. }
-                        | ScriptExpression::CallByName { .. }
-                        | ScriptExpression::EvalCode { .. }
-                        | ScriptExpression::IncludeFile { .. }
-                        | ScriptExpression::IncludePath { .. }
-                );
-                let held_slot = self.allocate_temporary();
-                self.compile_into(pointed_value, held_slot);
-                if !is_call {
-                    self.emit_instruction(
-                        CodeInstruction::RefuseReference { pointer_use },
-                        create_place(line_number, [0, 0]),
-                    );
+                    pointer_use.find_function(),
+                    line_number,
+                ) else {
                     return;
-                }
-                self.give_notice(E_NOTICE, PASSED_NOTICE, line_number);
+                };
                 emit_use(
                     self,
                     CompiledValue {
@@ -17229,6 +18278,285 @@ impl BlockCompiler {
                 );
             }
         }
+    }
+
+    /// What is no variable, for a function that takes one by reference: the
+    /// slot of what a call gives, with PHP's notice; `None` after PHP's
+    /// error for any other value.
+    fn compile_plain_value(
+        &mut self,
+        plain_value: &ScriptExpression,
+        function_number: i64,
+        line_number: u32,
+    ) -> Option<u32> {
+        let is_call = matches!(
+            plain_value,
+            ScriptExpression::CallFunction { .. }
+                | ScriptExpression::CallByName { .. }
+                | ScriptExpression::EvalCode { .. }
+                | ScriptExpression::IncludeFile { .. }
+                | ScriptExpression::IncludePath { .. }
+        );
+        let held_slot = self.allocate_temporary();
+        self.compile_into(plain_value, held_slot);
+        if !is_call {
+            self.emit_instruction(
+                CodeInstruction::RefuseReference {
+                    function_number: function_number as i32,
+                },
+                create_place(line_number, [0, 0]),
+            );
+            return None;
+        }
+        self.give_notice(E_NOTICE, PASSED_NOTICE, line_number);
+        Some(held_slot)
+    }
+
+    /// `array_push($array, ...)` and the others that change the array of
+    /// their first value, a variable or an element. It is found first, as
+    /// PHP does, then the other values are worked out.
+    fn compile_array_change(
+        &mut self,
+        function_number: i64,
+        change_call: &ScriptExpression,
+        target_slot: u32,
+    ) {
+        let ScriptExpression::CallByName {
+            argument_items,
+            line_number,
+            ..
+        } = change_call
+        else {
+            unreachable!("a call by its name")
+        };
+        let (changed_value, later_items) = argument_items
+            .split_first()
+            .expect("the array's place is a value");
+        let Some(changed_place) =
+            self.find_changed_place(changed_value, function_number, *line_number)
+        else {
+            return;
+        };
+        let mut call_bits = if self.is_strict_file() {
+            STRICT_CALL_BIT
+        } else {
+            0
+        };
+        let argument_slot = self.slot_count;
+        if has_spread(later_items) {
+            call_bits |= SPREAD_CHANGE_BIT;
+            let list_slot = self.allocate_temporary();
+            self.compile_value_list(
+                later_items,
+                &None,
+                (list_slot, NO_RESULT_SLOT),
+                *line_number,
+            );
+        } else {
+            for _ in later_items {
+                self.allocate_temporary();
+            }
+            for (value_slot, later_value) in (argument_slot..).zip(later_items) {
+                self.compile_into(later_value, value_slot);
+            }
+        }
+        let argument_count = if call_bits & SPREAD_CHANGE_BIT != 0 {
+            1
+        } else {
+            later_items.len() as u32
+        };
+        self.emit_array_change(
+            (function_number, call_bits),
+            changed_place,
+            (argument_slot, argument_count),
+            (*line_number, target_slot),
+        );
+    }
+
+    /// The call itself, once its values are worked out.
+    fn emit_array_change(
+        &mut self,
+        (function_number, call_bits): (i64, u8),
+        changed_place: ChangedPlace,
+        (argument_slot, argument_count): (u32, u32),
+        (line_number, target_slot): (u32, u32),
+    ) {
+        let (changed_slot, result_slot) = match changed_place {
+            ChangedPlace::OwnSlot(changed_slot) | ChangedPlace::HeldSlot(changed_slot) => {
+                (changed_slot, target_slot)
+            }
+            ChangedPlace::NamedVariable(name_operand) => {
+                let changed_slot = self.allocate_temporary();
+                self.emit_instruction(
+                    CodeInstruction::ReadByName {
+                        target_slot: changed_slot,
+                        name_operand,
+                        frame_index: self.current_frame_index,
+                        is_quiet: true,
+                        is_taken: true,
+                    },
+                    create_place(line_number, [0, 0]),
+                );
+                let result_slot = match target_slot {
+                    NO_RESULT_SLOT => NO_RESULT_SLOT,
+                    _ => self.allocate_temporary(),
+                };
+                (changed_slot, result_slot)
+            }
+        };
+        self.emit_instruction(
+            CodeInstruction::ChangeArray {
+                target_slot: result_slot,
+                changed_slot,
+                argument_slot,
+                argument_count,
+                function_place: (FIRST_ARRAY_FUNCTION - function_number) as u8,
+                call_bits,
+            },
+            create_place(line_number, [0, 0]),
+        );
+        match changed_place {
+            ChangedPlace::OwnSlot(_) => {}
+            ChangedPlace::HeldSlot(_) => self.release_temporary(changed_slot),
+            ChangedPlace::NamedVariable(name_operand) => {
+                self.give_named_value(name_operand, changed_slot, line_number);
+                if target_slot != NO_RESULT_SLOT {
+                    self.give_result(target_slot, result_slot);
+                }
+            }
+        }
+    }
+
+    /// Where the array a function changes is; `None` after PHP's error for
+    /// what is no variable.
+    fn find_changed_place(
+        &mut self,
+        changed_value: &ScriptExpression,
+        function_number: i64,
+        line_number: u32,
+    ) -> Option<ChangedPlace> {
+        let changed_target = match changed_value {
+            // The reader made every element one of these.
+            ScriptExpression::ShareElement { element_target, .. } => Some(element_target.clone()),
+            _ => find_changed_target(changed_value),
+        };
+        let Some(changed_target) = changed_target else {
+            let held_slot =
+                self.compile_plain_value(changed_value, function_number, line_number)?;
+            return Some(ChangedPlace::HeldSlot(held_slot));
+        };
+        if let AssignTarget::VariableSlot(variable_slot) = changed_target {
+            return Some(ChangedPlace::OwnSlot(variable_slot as u32));
+        }
+        if let Some(variable_slot) = find_shared_slot(&changed_target) {
+            return Some(ChangedPlace::OwnSlot(variable_slot));
+        }
+        if let AssignTarget::NamedVariable { name_value, .. } = &changed_target {
+            return Some(ChangedPlace::NamedVariable(
+                self.compile_steady_name(name_value, None),
+            ));
+        }
+        let reference_slot = self.allocate_temporary();
+        self.compile_share(&changed_target, reference_slot);
+        Some(ChangedPlace::HeldSlot(reference_slot))
+    }
+
+    /// `gettype(<value>)`: the number of the value's type, then the read of
+    /// its name.
+    pub(crate) fn emit_type_name(
+        &mut self,
+        type_names: &[&str],
+        named_compiled: CompiledValue,
+        line_number: u32,
+    ) -> TypeNameRead {
+        let type_slot = self.allocate_temporary();
+        self.emit_instruction(
+            CodeInstruction::CastValue {
+                cast_kind: CastKind::TypeNumber,
+                target_slot: type_slot,
+                source_operand: named_compiled.value_operand,
+            },
+            create_place(line_number, [named_compiled.read_line, 0]),
+        );
+        TypeNameRead {
+            container_operand: self.add_text_list(type_names),
+            type_slot,
+        }
+    }
+
+    /// The constant list of these strings.
+    fn add_text_list(&mut self, text_items: &[&str]) -> ValueOperand {
+        let mut array_value =
+            ArrayValue::create_with_room(false, text_items.len()).expect("room for a few names");
+        for text_item in text_items {
+            let element_item =
+                create_constant_item(&ScriptConstant::TextBytes(text_item.as_bytes().to_vec()))
+                    .expect("room for a few names");
+            array_value.append_item(element_item).expect("a new list");
+        }
+        self.add_constant(ScriptConstant::ArrayItems(array_value))
+    }
+
+    /// `settype(<value>, <type>)`: what the value becomes, written in the
+    /// element it is, when it is one's reference.
+    #[cold]
+    #[inline(never)]
+    fn compile_type_change(
+        &mut self,
+        changed_value: &ScriptExpression,
+        type_value: &ScriptExpression,
+        line_number: u32,
+        target_slot: u32,
+    ) {
+        let callee_slot = self.allocate_temporary();
+        let value_slot = self.allocate_temporary();
+        let type_slot = self.allocate_temporary();
+        let mut element_slot = None;
+        if let ScriptExpression::ShareElement { .. } = changed_value {
+            let shared_slot = self.allocate_temporary();
+            self.compile_into(changed_value, shared_slot);
+            element_slot = Some(shared_slot);
+        }
+        // PHP gives the function the variable itself: its value is read
+        // once the type is worked out.
+        self.compile_into(type_value, type_slot);
+        match element_slot {
+            Some(shared_slot) => {
+                self.emit_instruction(
+                    CodeInstruction::ReadShared {
+                        target_slot: value_slot,
+                        variable_slot: shared_slot,
+                        frame_index: 0,
+                        is_quiet: true,
+                        is_taken: false,
+                    },
+                    InstructionPlace::default(),
+                );
+            }
+            None => self.compile_into(changed_value, value_slot),
+        }
+        self.emit_own_number(SET_TYPE_FUNCTION, callee_slot);
+        let result_slot = self.allocate_temporary();
+        self.emit_instruction(
+            CodeInstruction::CallFound {
+                target_slot: result_slot,
+                callee_slot,
+                argument_slot: value_slot,
+                argument_count: 2,
+            },
+            create_place(line_number, [0, 0]),
+        );
+        if let Some(shared_slot) = element_slot {
+            self.emit_instruction(
+                CodeInstruction::WriteShared {
+                    variable_slot: shared_slot,
+                    source_operand: ValueOperand::SlotValue(result_slot),
+                },
+                InstructionPlace::default(),
+            );
+            self.release_temporary(shared_slot);
+        }
+        self.give_result(target_slot, result_slot);
     }
 
     /// A value of a call of the function found in `callee_slot`.
@@ -18571,6 +19899,24 @@ fn add_constant_element(
         .ok()
 }
 
+/// The read of a type's name out of the constant list of them.
+pub(crate) struct TypeNameRead {
+    container_operand: ValueOperand,
+    type_slot: u32,
+}
+
+impl TypeNameRead {
+    pub(crate) fn create_instruction(&self, target_slot: u32) -> CodeInstruction {
+        CodeInstruction::ReadOffset {
+            target_slot,
+            container_operand: self.container_operand,
+            key_operand: ValueOperand::SlotValue(self.type_slot),
+            read_kind: OffsetReadKind::PlainRead,
+            is_compared: false,
+        }
+    }
+}
+
 /// The most variables of a function `get_defined_vars()` lists from an
 /// array of their names made when the script is compiled.
 const MOST_LISTED_NAMES: usize = 64;
@@ -18990,6 +20336,30 @@ fn create_place(instruction_line: u32, operand_lines: [u32; 2]) -> InstructionPl
     }
 }
 
+/// Whether nothing but a variable or what is written in the script is read
+/// for a value, so that it can be read after others are worked out.
+fn is_late_read(element_value: &ScriptExpression) -> bool {
+    matches!(
+        element_value,
+        ScriptExpression::VariableRead { .. } | ScriptExpression::ConstantValue(_)
+    )
+}
+
+/// An array written in the script with the values that are not written in
+/// it worked out ([`ScriptCompiler::compile_nested`]).
+#[cfg(not(nphp_runtime))]
+struct FilledArray {
+    array_template: ScriptConstant,
+    /// The place of each value, and its line.
+    place_values: Vec<(u32, u32, PlaceValue)>,
+}
+
+#[cfg(not(nphp_runtime))]
+enum PlaceValue {
+    WorkedValue(CompiledValue),
+    InnerArray(FilledArray),
+}
+
 /// What follows the copy of an array written in the script when a
 /// variable keeps the array and each value that is worked out comes from
 /// a slot ([`find_array_refill`]).
@@ -19097,9 +20467,68 @@ pub fn find_array_refill(
     })
 }
 
-/// The types of what a function on arrays gives.
+/// Whether a call of one of nphp's own functions is a
+/// [`CodeInstruction::CallArray`]: it is one on arrays, or one that prints
+/// or formats, and takes as many values.
+pub fn takes_placed_count(function_number: i64, argument_count: u32) -> bool {
+    takes_count(function_number, argument_count)
+        || (argument_count as usize <= SHORT_ARGUMENT_COUNT
+            && takes_text_count(function_number, argument_count))
+}
+
+/// The types of what a function of `text_parts.rs` gives.
+fn find_part_types(function_number: i64) -> TypeSet {
+    match function_number {
+        TEXT_LENGTH_FUNCTION
+        | COUNT_FOUND_FUNCTION..=COMPARE_TEXTS_FUNCTION
+        | COUNT_START_IN_FUNCTION
+        | COUNT_START_OUT_FUNCTION
+        | READ_BYTE_FUNCTION => TypeSet::INTEGER_TYPE,
+        CUT_TEXT_FUNCTION | CREATE_BYTE_FUNCTION => TypeSet::TEXT_TYPE,
+        HOLDS_TEXT_FUNCTION | STARTS_TEXT_FUNCTION | ENDS_TEXT_FUNCTION => TypeSet::BOOLEAN_TYPE,
+        FIND_TEXT_FUNCTION
+        | FIND_ANY_CASE_FUNCTION
+        | FIND_LAST_FUNCTION
+        | FIND_LAST_ANY_CASE_FUNCTION => TypeSet::FALSE_TYPE.join_types(TypeSet::INTEGER_TYPE),
+        CUT_FOUND_FUNCTION
+        | CUT_FOUND_ALIAS_FUNCTION
+        | CUT_ANY_CASE_FUNCTION
+        | CUT_LAST_FUNCTION
+        | CUT_AT_ANY_FUNCTION
+        | READ_TOKEN_FUNCTION => TypeSet::FALSE_TYPE.join_types(TypeSet::TEXT_TYPE),
+        REPLACE_PART_FUNCTION | COUNT_BYTES_FUNCTION => {
+            TypeSet::ARRAY_TYPE.join_types(TypeSet::TEXT_TYPE)
+        }
+        COUNT_WORDS_FUNCTION => TypeSet::ARRAY_TYPE.join_types(TypeSet::INTEGER_TYPE),
+        REPLACE_TEXTS_FUNCTION | REPLACE_ANY_CASE_FUNCTION => {
+            TypeSet::ARRAY_TYPE.join_types(TypeSet::TEXT_TYPE)
+        }
+        COUNT_ALIKE_FUNCTION | MEASURE_DISTANCE_FUNCTION => TypeSet::INTEGER_TYPE,
+        SPLIT_TEXT_FUNCTION
+        | LIST_PIECES_FUNCTION
+        | READ_FIELDS_FUNCTION
+        | COUNT_REPLACED_FUNCTION
+        | COUNT_REPLACED_ANY_CASE_FUNCTION
+        | MEASURE_ALIKE_FUNCTION => TypeSet::ARRAY_TYPE,
+        _ if is_change_function(function_number) => TypeSet::TEXT_TYPE,
+        _ => TypeSet::INTEGER_TYPE.join_types(TypeSet::BOOLEAN_TYPE),
+    }
+}
+
+/// The types of what a function of a [`CodeInstruction::CallArray`] gives.
 pub fn find_array_types(function_number: i64) -> TypeSet {
     match function_number {
+        DUMP_VALUE_FUNCTION => TypeSet::NULL_TYPE,
+        PRINT_VALUE_FUNCTION => TypeSet::BOOLEAN_TYPE.join_types(TypeSet::TEXT_TYPE),
+        EXPORT_VALUE_FUNCTION => TypeSet::NULL_TYPE.join_types(TypeSet::TEXT_TYPE),
+        PRINT_FORMAT_FUNCTION | PRINT_LIST_FUNCTION => TypeSet::INTEGER_TYPE,
+        FORMAT_TEXT_FUNCTION | FORMAT_LIST_FUNCTION | FORMAT_NUMBER_FUNCTION => TypeSet::TEXT_TYPE,
+        SCAN_TEXT_FUNCTION => {
+            TypeSet::ARRAY_TYPE.join_types(TypeSet::NULL_TYPE.join_types(TypeSet::INTEGER_TYPE))
+        }
+        _ if is_part_function(function_number) => {
+            find_part_types(find_part_number(function_number))
+        }
         SEARCH_FUNCTION => {
             TypeSet::FALSE_TYPE.join_types(TypeSet::INTEGER_TYPE.join_types(TypeSet::TEXT_TYPE))
         }
@@ -19123,6 +20552,17 @@ pub fn find_array_types(function_number: i64) -> TypeSet {
         _ if is_array_look(function_number) => find_look_types(function_number),
         _ => TypeSet::ARRAY_TYPE,
     }
+}
+
+/// Whether a string is a key that a table keeps in itself, and no whole
+/// number: at most 7 bytes, the first of them a letter or another byte past
+/// the digits.
+#[cfg(not(nphp_runtime))]
+fn is_quick_key(key_bytes: &[u8]) -> bool {
+    key_bytes.len() <= 7
+        && key_bytes
+            .first()
+            .is_some_and(|&first_byte| first_byte > b'9')
 }
 
 /// Whether an expression is the call of a look (`array_looks.rs`).
@@ -19313,7 +20753,7 @@ pub fn replace_operand(
         ) {
             (NAMED_SEARCH_FUNCTION, _) => UNSET_SEARCH_FUNCTION,
             (NAMED_KEY_FUNCTION, 0) => UNSET_KEY_FUNCTION,
-            (function_number, _) => function_number,
+            (function_number, _) => find_unset_part(function_number),
         };
         *function_place = (FIRST_ARRAY_FUNCTION - unset_function) as u8;
     }
@@ -19596,8 +21036,19 @@ pub fn find_whole_cast(
     })
 }
 
-/// The joins, casts to a string and reads of an element into a temporary
-/// slot (from
+/// Whether `implode` of a written list of `value_count` values is one join
+/// ([`CodeInstruction::JoinParts`]) with `glue_bytes` between them.
+pub fn is_joined_count(value_count: usize, glue_bytes: &[u8]) -> bool {
+    let glue_count = if glue_bytes.is_empty() {
+        0
+    } else {
+        value_count.saturating_sub(1)
+    };
+    value_count >= 2 && value_count.saturating_add(glue_count) <= JOINED_PART_COUNT
+}
+
+/// The joins, casts to a string, tests of a type and reads of an element
+/// into a temporary slot (from
 /// `temporary_start`) whose value one instruction reads, by index: one
 /// pass from the end, which counts the reads of each slot up to the
 /// instruction that writes it next. An instruction whose writes aren't
@@ -19620,7 +21071,7 @@ pub fn find_once_read_texts(
                 .map_or(0, core::mem::take);
             once_read_items[instruction_index] = written_slot >= temporary_start
                 && read_count == 1
-                && matches!(
+                && (matches!(
                     code_instruction,
                     CodeInstruction::JoinParts { .. }
                         | CodeInstruction::JoinValues { .. }
@@ -19629,7 +21080,10 @@ pub fn find_once_read_texts(
                             cast_kind: CastKind::TextBytes,
                             ..
                         }
-                );
+                ) || matches!(code_instruction, CodeInstruction::CastValue { cast_kind, .. }
+                    if cast_kind.is_type_test())
+                    || matches!(code_instruction, CodeInstruction::CallArray { function_place, .. }
+                        if is_cut_part(FIRST_ARRAY_FUNCTION - i64::from(function_place))));
         }
         for value_operand in list_operands(code_instruction).into_iter().flatten() {
             if let ValueOperand::SlotValue(slot_index) = value_operand {

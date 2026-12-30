@@ -18,6 +18,7 @@ use crate::array_items::{ItemValue, TextStart};
 use crate::array_looks::call_array_look;
 use crate::item_scans::{add_numbers, find_number_stop, has_text_blocks};
 use crate::key_texts::{find_kept_key, is_packed_word, read_kept_address, share_kept_key};
+use crate::quick_builds::build_quick_array;
 use crate::value_rules::*;
 
 /// A call of the function `function_number`, which its caller knows when it
@@ -114,7 +115,8 @@ pub fn call_quick_array<'value>(
             read_item(1),
             (argument_count == 3).then(|| read_item(2)),
         ),
-        _ => None,
+        _ => build_quick_array(function_number, argument_count, read_item)
+            .map(ItemValue::create_array),
     }
 }
 
@@ -227,7 +229,7 @@ fn find_past_other(
 
 /// `array_keys($array)`.
 #[inline(always)]
-fn list_quick_keys(array_view: ArrayView<'_>) -> Option<ItemValue> {
+pub fn list_quick_keys(array_view: ArrayView<'_>) -> Option<ItemValue> {
     let element_count = array_view.count_elements();
     if element_count == 0 {
         return Some(ItemValue::create_array(ArrayValue::create_empty()));

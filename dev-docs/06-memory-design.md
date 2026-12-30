@@ -221,9 +221,11 @@ table with no index was measured: looking at each hash in turn.
 
 The index wins at every size, and 1-byte places make it 4 to 16 bytes.
 
-**Two functions make tables with no index** (epic 21, story 1).
+**Some functions make tables with no index** (epic 21, stories 1 and 2).
 `array_column` with an index column and `array_count_values` make a table
-in every call, and a script often looks for nothing in it. When it has 2
+in every call, and a script often looks for nothing in it; so do
+`array_merge`, `array_flip`, `array_combine` and the others that build an
+array. When it has 2
 to 64 keys, all whole numbers or all packed strings, the first byte of
 its index says that there is none (`UNMADE_INDEX` in `array_blocks.rs`)
 and its hashes only say of which kind its keys are. A search in such a

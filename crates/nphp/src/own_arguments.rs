@@ -41,20 +41,26 @@ impl OwnFunction {
     pub fn check_count(&self, given_count: u32) -> Result<(), FunctionFailure<'static>> {
         let expected_text = if given_count < u32::from(self.needed_count) {
             match (self.needed_count, self.needed_count == self.most_count) {
+                // Its two forms are counted apart.
+                (2, false) if self.function_name == "strtr" => "exactly 2 arguments",
                 (1, true) => "exactly 1 argument",
                 (2, true) => "exactly 2 arguments",
                 (3, true) => "exactly 3 arguments",
                 (2, false) => "at least 2 arguments",
+                (3, false) => "at least 3 arguments",
                 _ => "at least 1 argument",
             }
         } else if self.most_count != ANY_COUNT && given_count > u32::from(self.most_count) {
             match (self.most_count, self.needed_count == self.most_count) {
                 (0, _) => "exactly 0 arguments",
+                (3, false) if self.function_name == "strtr" => "exactly 3 arguments",
                 (1, _) => "exactly 1 argument",
                 (2, true) => "exactly 2 arguments",
                 (3, true) => "exactly 3 arguments",
                 (2, false) => "at most 2 arguments",
-                _ => "at most 3 arguments",
+                (3, false) => "at most 3 arguments",
+                (4, false) => "at most 4 arguments",
+                _ => "at most 5 arguments",
             }
         } else {
             return Ok(());
@@ -65,6 +71,15 @@ impl OwnFunction {
             given_count,
         ))
     }
+}
+
+/// A call of one of those functions.
+#[derive(Clone, Copy)]
+pub struct OwnCall {
+    pub function_number: i64,
+    pub argument_count: u32,
+    /// Whether the call is in code with `declare(strict_types=1)`.
+    pub is_strict: bool,
 }
 
 /// Reads a call's values, as PHP converts them for its parameters.
@@ -82,7 +97,13 @@ impl<'value, ReadArgument: Fn(u32) -> ValueView<'value>> ArgumentReader<'_, Read
         ArgumentSpot {
             function_name: self.own_function.function_name,
             argument_number: argument_index as u8 + 1,
-            parameter_name: self.own_function.parameter_names[argument_index as usize],
+            // One of `...$arrays` has none.
+            parameter_name: self
+                .own_function
+                .parameter_names
+                .get(argument_index as usize)
+                .copied()
+                .unwrap_or_default(),
         }
     }
 
@@ -111,7 +132,7 @@ impl<'value, ReadArgument: Fn(u32) -> ValueView<'value>> ArgumentReader<'_, Read
     }
 
     #[cold]
-    fn add_null_notice(&self, argument_index: u32, type_name: &'static str) {
+    pub(crate) fn add_null_notice(&self, argument_index: u32, type_name: &'static str) {
         self.notice_list.add_notice(ValueNotice::NullArgument(
             self.find_spot(argument_index),
             type_name,
@@ -185,10 +206,35 @@ impl<'value, ReadArgument: Fn(u32) -> ValueView<'value>> ArgumentReader<'_, Read
             .map_err(|_| self.refuse_type(argument_index, type_name, value_view))
     }
 
+    /// A value for a parameter of type `?int`.
+    #[allow(dead_code)]
+    pub fn find_optional_integer(
+        &self,
+        argument_index: u32,
+    ) -> Result<Option<i64>, FunctionFailure<'static>> {
+        if (self.read_argument)(argument_index) == ValueView::NullValue {
+            return Ok(None);
+        }
+        self.find_integer(argument_index, "?int").map(Some)
+    }
+
     /// A value for a parameter of type `string`.
     pub fn find_text<'text>(
         &self,
         argument_index: u32,
+        value_buffer: &'text mut ValueBuffer,
+    ) -> Result<&'text [u8], FunctionFailure<'static>>
+    where
+        'value: 'text,
+    {
+        self.convert_text(argument_index, "string", value_buffer)
+    }
+
+    /// A value for a parameter that takes a string, by its types' names.
+    pub fn convert_text<'text>(
+        &self,
+        argument_index: u32,
+        type_name: &'static str,
         value_buffer: &'text mut ValueBuffer,
     ) -> Result<&'text [u8], FunctionFailure<'static>>
     where
@@ -202,7 +248,7 @@ impl<'value, ReadArgument: Fn(u32) -> ValueView<'value>> ArgumentReader<'_, Read
             _ => self.is_strict,
         };
         if is_refused {
-            return Err(self.refuse_type(argument_index, "string", value_view));
+            return Err(self.refuse_type(argument_index, type_name, value_view));
         }
         Ok(convert_to_text_argument(
             argument_spot,

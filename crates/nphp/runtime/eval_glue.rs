@@ -45,8 +45,12 @@ use crate::scope_rules::add_listed_text;
 use crate::native_layout::{
     ARRAY_TAG, CLOSURE_TAG, DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_CLOSURE_ADDRESS, EVAL_FIND_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_LIST_ADDRESS, EVAL_PARAMETER_ADDRESS, EVAL_PLACE_ADDRESS, EVAL_SPOT_ADDRESS, EVAL_STATE_ADDRESS, FALSE_TAG, FLOAT_TAG, GLOBAL_USE_ADDRESS, INTEGER_TAG, LINKS_GLOBALS_USE, MAKES_REFERENCES_USE, NULL_TAG, REACHES_GLOBALS_USE, REFERENCE_TAG, RETURN_CELL_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
-use crate::number_cells::{NumberPair, call_number};
+use crate::native_layout::FAILED_CALL_TAG;
+use crate::number_cells::{NumberPair, call_number, give_pair};
 use crate::array_cells::call_with_cells;
+use crate::own_arguments::OwnCall;
+use crate::late_code::open_late_code;
+use crate::text_cells::call_text_cells;
 use crate::array_functions::ArrayCall;
 use crate::number_functions::NumberCall;
 use crate::php_messages::{ReportHead, ThrownClass, shorten_first_frame, write_fatal_report, write_lossy_path};
@@ -1178,9 +1182,39 @@ pub unsafe extern "C" fn nphp_call_eval_array(
     // Safety: a function reads only the values it got.
     unsafe {
         call_with_cells(array_call, &|argument_index| {
-            view_cell(argument_cells.add(argument_index as usize))
+            &*(argument_cells.add(argument_index as usize) as *const ItemValue)
         })
     }
+}
+
+/// As `nphp_call_text_list` for the functions that print or format, in such
+/// a program.
+///
+/// # Safety
+/// `argument_count` cells with values, of the program's memory.
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".gate_text")]
+pub unsafe extern "C" fn nphp_call_eval_text(
+    argument_cells: *const ValueCell,
+    argument_count: u64,
+    function_number: i64,
+) -> NumberPair {
+    if !open_late_code() {
+        return give_pair(
+            write_failure(crate::script_memory::find_text_failure()),
+            FAILED_CALL_TAG,
+        );
+    }
+    let text_call = OwnCall {
+        function_number,
+        argument_count: argument_count as u32,
+        // Safety: the field is in the program's memory.
+        is_strict: unsafe { *(CALL_RULE_ADDRESS as *const u64) } == CallRule::StrictCode as u64,
+    };
+    // Safety: a function reads only the values it got.
+    call_text_cells(text_call, &|argument_index| unsafe {
+        view_cell(argument_cells.add(argument_index as usize))
+    })
 }
 
 /// As `nphp_pick_seeded`, in such a program: `rand(first_number,

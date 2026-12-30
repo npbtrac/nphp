@@ -19,10 +19,10 @@ use super::{
     LevelJumps, PairOperation, SideRank, ValueOperand, cast_constant, create_pair_place,
     create_place, test_constant, turn_sides,
 };
-use crate::array_functions::takes_count;
 use crate::direct_lexer::{DirectKind, DirectToken, DirectTokens, read_direct_tokens};
 use crate::extension_registry::{find_constant, find_function_name};
 use crate::scope_names::ScopeNames;
+use crate::script_bytecode::{is_joined_count, is_joined_format, takes_placed_count};
 use crate::script_program::{
     AssignTarget, CombineOperator, LogicOperator, PlainFinder, ScriptConstant, ScriptFile,
     ScriptFunction, ScriptProgram, UnsetScope,
@@ -31,11 +31,13 @@ use crate::script_reader::{
     create_extension_constant, find_folder_path, is_php_constant, is_php_function,
 };
 use crate::source_words::{MarkKind, WordKind, mark, word};
+use crate::type_functions::{find_type_cast, find_type_names};
 use crate::value_rules::{
-    ArithmeticOperator, CastKind, ComparisonOperator, FindKind, GREATEST_PAIR_FUNCTION,
-    LEAST_PAIR_FUNCTION, OWN_FUNCTION_ITEMS, OffsetReadKind, StepDirection, ValueView,
-    WRITE_HEX_FUNCTION, find_named_number, find_number_constant, is_number_function,
-    reads_values_late,
+    ArithmeticOperator, CastKind, ComparisonOperator, FORMAT_TEXT_FUNCTION, FindKind,
+    GREATEST_PAIR_FUNCTION, JOIN_ITEMS_ALIAS_FUNCTION, JOIN_ITEMS_FUNCTION, LEAST_PAIR_FUNCTION,
+    OWN_FUNCTION_ITEMS, OffsetReadKind, StepDirection, ValueView, WRITE_HEX_FUNCTION,
+    find_named_number, find_number_constant, find_own_number, find_part_number, is_changing_name,
+    is_number_function, reads_values_late,
 };
 use alloc::boxed::Box;
 use alloc::rc::Rc;
@@ -72,6 +74,10 @@ pub fn read_direct_program(
     let mut block_compiler = BlockCompiler::create_compiler(variable_count);
     // A variable it shares may hold one.
     block_compiler.has_closures = true;
+    // Any function called may change each variable of arriving code.
+    block_compiler.changes_outside = true;
+    block_compiler.static_start = variable_count;
+    block_compiler.outside_end = variable_count;
     let mut unset_scope = find_unset_scope(&direct_tokens)?;
     block_compiler.unset_scope = unset_scope.clone();
     // Most tokens are a mark or a value of an instruction.
@@ -648,11 +654,16 @@ impl<'code> DirectReader<'code, '_> {
 
     /// The operand for a string's token.
     fn add_text_token(&mut self, text_token: DirectToken) -> ValueOperand {
-        let text_bytes = match text_token.token_kind {
+        let text_bytes = self.find_token_text(text_token);
+        self.block_compiler.add_text(text_bytes)
+    }
+
+    /// The bytes of a string's token.
+    fn find_token_text(&self, text_token: DirectToken) -> &'code [u8] {
+        match text_token.token_kind {
             DirectKind::OwnedText => &self.owned_text_items[text_token.token_number as usize][..],
             _ => &self.source_bytes[text_token.find_range()],
-        };
-        self.block_compiler.add_text(text_bytes)
+        }
     }
 
     /// The text of a name's token.
@@ -817,6 +828,15 @@ impl DirectReader<'_, '_> {
                         ),
                     ));
                 }
+                // `boolval(...)` as a condition jumps on what is in it,
+                // which the other reader does.
+                PendingKind::LastInstruction(
+                    CodeInstruction::CastValue {
+                        cast_kind: CastKind::BooleanValue,
+                        ..
+                    },
+                    _,
+                ) => return None,
                 _ => {}
             }
         }
@@ -2060,6 +2080,16 @@ impl DirectReader<'_, '_> {
             _ => CastKind::TextBytes,
         };
         let inner_compiled = self.finish_value(inner_value)?;
+        self.create_cast(cast_kind, inner_compiled, line_number)
+    }
+
+    /// `(int)` and the other casts of a value that is read.
+    fn create_cast(
+        &mut self,
+        cast_kind: CastKind,
+        inner_compiled: CompiledValue,
+        line_number: u32,
+    ) -> Option<PendingValue> {
         if let Some(script_constant) = self
             .block_compiler
             .find_constant(inner_compiled.value_operand)
@@ -2595,6 +2625,120 @@ impl DirectReader<'_, '_> {
         ))
     }
 
+    /// After a value of a call: whether the values after it are only
+    /// variables and written values, which can't change it.
+    fn are_rest_simple(&self) -> bool {
+        let mut rest_tokens = self.token_items[self.token_offset..].iter().copied();
+        let mut next_token = rest_tokens.next();
+        while next_token.is_some_and(|comma_token| comma_token.is_mark(mark!(","))) {
+            let mut value_token = rest_tokens.next();
+            if value_token.is_some_and(|sign_token| {
+                sign_token.is_mark(mark!("-")) || sign_token.is_mark(mark!("+"))
+            }) {
+                value_token = rest_tokens.next().filter(|number_token| {
+                    matches!(
+                        number_token.token_kind,
+                        DirectKind::IntegerLiteral | DirectKind::FloatLiteral
+                    )
+                });
+            }
+            let Some(value_token) = value_token else {
+                return false;
+            };
+            match value_token.token_kind {
+                DirectKind::VariableSlot
+                | DirectKind::IntegerLiteral
+                | DirectKind::FloatLiteral
+                | DirectKind::SourceText
+                | DirectKind::OwnedText => {}
+                DirectKind::NameWord
+                    if ["true", "false", "null"].iter().any(|constant_name| {
+                        constant_name.eq_ignore_ascii_case(self.find_name_text(value_token))
+                    }) => {}
+                // The comma after the last value.
+                DirectKind::PunctuationMark => return value_token.is_mark(mark!(")")),
+                _ => return false,
+            }
+            next_token = rest_tokens.next();
+        }
+        next_token.is_some_and(|close_token| close_token.is_mark(mark!(")")))
+    }
+
+    /// [`BlockCompiler::join_written_list`] for the values of a call, up to
+    /// its `)`. `None`, with nothing read, for any others.
+    fn read_written_list(
+        &mut self,
+        line_number: u32,
+    ) -> Option<(CodeInstruction, InstructionPlace)> {
+        let rest_tokens = &self.token_items[self.token_offset..];
+        let (glue_token, list_offset) = match rest_tokens {
+            [glue_token, comma_token, ..]
+                if matches!(
+                    glue_token.token_kind,
+                    DirectKind::SourceText | DirectKind::OwnedText
+                ) && comma_token.is_mark(mark!(",")) =>
+            {
+                (Some(*glue_token), 2)
+            }
+            _ => (None, 0),
+        };
+        let [open_token, value_tokens @ ..] = rest_tokens.get(list_offset..)? else {
+            return None;
+        };
+        if !open_token.is_mark(mark!("[")) {
+            return None;
+        }
+        // Each value, and the mark after it.
+        let mut value_count = 0;
+        loop {
+            let [value_token, mark_token] = *value_tokens.get(value_count * 2..)?.first_chunk()?;
+            let is_joined = match value_token.token_kind {
+                DirectKind::VariableSlot => self
+                    .block_compiler
+                    .is_joined_variable(value_token.token_number as u32),
+                DirectKind::IntegerLiteral | DirectKind::SourceText | DirectKind::OwnedText => true,
+                _ => false,
+            };
+            value_count += 1;
+            if !is_joined || value_count > JOINED_PART_COUNT {
+                return None;
+            }
+            if mark_token.is_mark(mark!("]")) {
+                break;
+            }
+            if !mark_token.is_mark(mark!(",")) {
+                return None;
+            }
+        }
+        if !value_tokens.get(value_count * 2)?.is_mark(mark!(")")) {
+            return None;
+        }
+        let glue_bytes = glue_token.map_or(Vec::new(), |glue_token| {
+            self.find_token_text(glue_token).to_vec()
+        });
+        if !is_joined_count(value_count, &glue_bytes) {
+            return None;
+        }
+        self.token_offset += list_offset + 1;
+        let mut value_items = Vec::with_capacity(value_count);
+        for _ in 0..value_count {
+            let plain_value = self.take_plain_value()?;
+            value_items.push(match plain_value.value_operand {
+                ValueOperand::ConstantValue(integer_value) => ValueOperand::ConstantItem(
+                    self.block_compiler
+                        .find_constant_index(ScriptConstant::IntegerNumber(integer_value)),
+                ),
+                value_operand => value_operand,
+            });
+            self.skip_token();
+        }
+        self.expect_mark(mark!(")"))?;
+        Some(
+            self.block_compiler
+                .create_joined_list(&glue_bytes, &value_items, line_number),
+        )
+    }
+
     /// The values of a call of a function on arrays, up to its `)`, looked
     /// at where they are when it runs ([`CodeInstruction::CallArray`]).
     fn read_array_call(
@@ -2603,7 +2747,18 @@ impl DirectReader<'_, '_> {
         argument_count: u32,
         line_number: u32,
     ) -> Option<PendingValue> {
+        if matches!(
+            find_part_number(function_number),
+            JOIN_ITEMS_FUNCTION | JOIN_ITEMS_ALIAS_FUNCTION
+        ) && let Some((join_instruction, join_place)) = self.read_written_list(line_number)
+        {
+            return Some(PendingValue::create_called(
+                PendingKind::LastInstruction(join_instruction, join_place),
+                line_number,
+            ));
+        }
         let mut call_operands = self.block_compiler.start_call_operands();
+        let mut reads_late = reads_values_late(function_number);
         for argument_index in 0..argument_count {
             // An argument given by its name.
             if self.peek_token().token_kind == DirectKind::NameWord
@@ -2614,8 +2769,16 @@ impl DirectReader<'_, '_> {
             let argument_value = self.read_expression(None)?;
             let argument_compiled = self.finish_value(argument_value)?;
             // What comes after a variable may change it.
-            let stays_variable =
-                argument_index + 1 == argument_count || reads_values_late(function_number);
+            let stays_variable = reads_late || self.are_rest_simple();
+            if argument_index == 0
+                && function_number == FORMAT_TEXT_FUNCTION
+                && let Some(ScriptConstant::TextBytes(format_bytes)) = self
+                    .block_compiler
+                    .find_constant(argument_compiled.value_operand)
+            {
+                reads_late =
+                    is_joined_format(function_number, &format_bytes, argument_count as usize);
+            }
             self.block_compiler.add_call_operand(
                 &mut call_operands,
                 argument_compiled,
@@ -2627,13 +2790,13 @@ impl DirectReader<'_, '_> {
             }
         }
         self.expect_mark(mark!(")"))?;
-        self.block_compiler
-            .settle_written_search(&mut call_operands, function_number);
+        let (call_instruction, call_place) = self.block_compiler.create_placed_call(
+            &mut call_operands,
+            function_number,
+            line_number,
+        );
         Some(PendingValue::create_called(
-            PendingKind::LastInstruction(
-                call_operands.create_array_call(function_number, 0),
-                create_place(line_number, call_operands.operand_lines),
-            ),
+            PendingKind::LastInstruction(call_instruction, call_place),
             line_number,
         ))
     }
@@ -2685,6 +2848,12 @@ impl DirectReader<'_, '_> {
             || word_kind == word!("prev")
             || word_kind == word!("reset")
             || word_kind == word!("end")
+            || is_changing_name(word_kind.find_text())
+            || word_kind == word!("settype")
+            || (word_kind == word!("sscanf") && argument_count > 2)
+            || (word_kind == word!("similar_text") && argument_count > 2)
+            || ((word_kind == word!("str_replace") || word_kind == word!("str_ireplace"))
+                && argument_count > 3)
         {
             return None;
         }
@@ -2706,8 +2875,41 @@ impl DirectReader<'_, '_> {
                 line_number,
             ));
         }
+        if argument_count == 1
+            && let Some(cast_kind) = find_word_number(word_kind).and_then(find_type_cast)
+        {
+            let cast_source = self.read_expression(None)?;
+            let source_compiled = self.finish_value(cast_source)?;
+            if self.is_mark_next(mark!(",")) {
+                self.skip_token();
+            }
+            self.expect_mark(mark!(")"))?;
+            let mut cast_value = self.create_cast(cast_kind, source_compiled, line_number)?;
+            cast_value.is_call_result = cast_kind.is_call();
+            return Some(cast_value);
+        }
+        if argument_count == 1
+            && let Some(type_names) = find_word_number(word_kind).and_then(find_type_names)
+        {
+            let named_value = self.read_expression(None)?;
+            let named_compiled = self.finish_value(named_value)?;
+            if self.is_mark_next(mark!(",")) {
+                self.skip_token();
+            }
+            self.expect_mark(mark!(")"))?;
+            let name_read =
+                self.block_compiler
+                    .emit_type_name(type_names, named_compiled, line_number);
+            return Some(PendingValue::create_pending(
+                PendingKind::LastInstruction(
+                    name_read.create_instruction(0),
+                    create_place(line_number, [0, 0]),
+                ),
+                line_number,
+            ));
+        }
         if let Some(function_number) = find_word_number(word_kind)
-            && takes_count(function_number, argument_count)
+            && takes_placed_count(function_number, argument_count)
         {
             return self.read_array_call(
                 find_named_number(function_number, argument_count),
@@ -3173,11 +3375,7 @@ impl DirectReader<'_, '_> {
 
 /// The number of one of nphp's own functions, by its word.
 fn find_word_number(word_kind: WordKind) -> Option<i64> {
-    let function_name = word_kind.find_text();
-    OWN_FUNCTION_ITEMS
-        .iter()
-        .find(|(own_name, _)| *own_name == function_name)
-        .map(|(_, own_number)| *own_number)
+    find_own_number(word_kind.find_text())
 }
 
 /// Whether one of nphp's own functions has this name, in any case.

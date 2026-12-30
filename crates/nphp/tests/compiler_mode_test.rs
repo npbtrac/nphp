@@ -785,8 +785,8 @@ fn refuse_like_interpreter_mode() {
         ("<?php A::b();", "the name \"A\""),
         ("<?php echo PHP_VERSION;", "the constant PHP_VERSION"),
         (
-            "<?php echo strlen(1);",
-            "the function \"strlen()\" (only rand() and the functions the script declares are)",
+            "<?php echo serialize(1);",
+            "the function \"serialize()\" (only rand() and the functions the script declares are)",
         ),
         ("<?php try { } finally { }", "the keyword \"try\""),
         ("<?php #[A] echo 1;", "attributes (\"#[\")"),

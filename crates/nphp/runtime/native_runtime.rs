@@ -237,7 +237,17 @@ pub unsafe extern "C" fn nphp_release_cell(value_cell: *mut ValueCell) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nphp_copy_value(target_cell: *mut ValueCell, source_cell: *const ValueCell) {
     // Safety: the code's promise is copy_cell's.
-    unsafe { copy_cell(target_cell, source_cell) }
+    unsafe {
+        // An array where nothing is to be let go of: most often one that a
+        // call is given.
+        if value_cells::read_tag(source_cell) == ARRAY_TAG && value_cells::read_tag(target_cell) < TEXT_TAG {
+            let array_view = ArrayView::from_address((*source_cell).cell_payload);
+            (*target_cell).cell_payload = array_view.share_array().into_address();
+            (*target_cell).cell_tag = u64::from(ARRAY_TAG);
+            return;
+        }
+        copy_cell(target_cell, source_cell);
+    }
 }
 
 /// `target = source`, where an array is moved, and the source has `[]`.
@@ -1089,7 +1099,9 @@ impl PathCells {
     }
 
     /// The value of an item, with PHP's warning when it is a variable that
-    /// has none.
+    /// has none. Called, not copied into its callers: every compiled program
+    /// has this code.
+    #[inline(never)]
     fn view_item<'cell>(&self, item_index: usize) -> Option<value_rules::ValueView<'cell>> {
         let (value_cell, name_bytes) = self.find_item(item_index)?;
         if value_cells::read_tag(value_cell) == UNSET_TAG {
@@ -1351,7 +1363,8 @@ pub unsafe extern "C" fn nphp_read_path(
 }
 
 /// `target = [...]`: an empty array, with room for as many elements as
-/// are written in it (`has_keys`: a table, for a key that is a string). 0,
+/// are written in it (`has_keys`: a table, for a key that is a string), or
+/// for none, when the first element makes the block (`[key => value]`). 0,
 /// or the length of the message of why it fails. `kept_cell`: the variable
 /// an array with keys goes to, whose own array's block it may take, or null.
 ///
@@ -1368,8 +1381,8 @@ pub unsafe extern "C" fn nphp_start_array(
     // Safety: the caller's promise; a cell is an item's.
     let kept_item = unsafe { (kept_cell as *mut ItemValue).as_mut() };
     let new_array = kept_item
-        .and_then(|kept_item| ArrayValue::create_over(kept_item, (true, room_count)))
-        .or_else(|| ArrayValue::create_with_room(has_keys != 0, room_count));
+        .and_then(|kept_item| ArrayValue::create_over(kept_item, (true, room_count.max(1))))
+        .or_else(|| ArrayValue::create_started((has_keys != 0, room_count)));
     match new_array {
         Some(array_value) => {
             // Safety: the caller's promise.
@@ -1436,10 +1449,8 @@ pub unsafe extern "C" fn nphp_use_pointer(
 /// `next(<value>)` of what is no variable: the length of PHP's message.
 #[cold]
 #[unsafe(no_mangle)]
-pub extern "C" fn nphp_refuse_reference(use_number: u64) -> u64 {
-    PointerUse::find_number(use_number as u8).map_or(0, |pointer_use| {
-        write_failure(OperationFailure::ValueByReference(pointer_use.find_spot()))
-    })
+pub extern "C" fn nphp_refuse_reference(function_number: i64) -> u64 {
+    write_failure(value_rules::refuse_plain_value(function_number))
 }
 
 /// PHP's warning for a `foreach` over a value that is no array; a closure
@@ -1839,6 +1850,27 @@ pub unsafe extern "C" fn nphp_set_place(
         array_value
             .replace_item(place_index as usize, ItemValue::copy_from(source_cell))
             .map_or_else(|array_failure| write_failure(array_failure.into()), |_| 0)
+    }
+}
+
+/// Moves the array at a place of the one in `kept_cell` to `target_cell`
+/// ([`ArrayValue::take_inner_array`]); `null` there when it can't.
+///
+/// # Safety
+/// Both are cells.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_take_inner_array(
+    target_cell: *mut ValueCell,
+    kept_cell: *mut ValueCell,
+    place_index: u64,
+) {
+    // Safety: the caller's promise; a cell is an item's.
+    unsafe {
+        let inner_item = (*(kept_cell as *mut ItemValue))
+            .find_array_mut()
+            .and_then(|kept_array| kept_array.take_inner_array(place_index as usize))
+            .map_or(ItemValue::NULL_VALUE, ItemValue::create_array);
+        (*(target_cell as *mut ItemValue)).write_over(inner_item);
     }
 }
 
@@ -2840,23 +2872,9 @@ pub unsafe extern "C" fn nphp_cast_value(
     } else if source_tag == INTEGER_TAG && cast_kind == value_rules::CastKind::TextBytes {
         // Safety: the caller's promise, and the tag.
         let whole_number = unsafe { (*source_cell).cell_payload } as i64;
-        // Safety: the target's own block, when nothing else uses it.
-        if let short_number @ 0..10_000 = whole_number
-            && value_cells::read_tag(target_cell) == TEXT_TAG
-        {
-            let (digit_bytes, digit_count) =
-                value_rules::pack_short_number(short_number as u32);
-            unsafe {
-                let text_block = text_heap::reuse_text(
-                    find_heap_state(),
-                    (*target_cell).cell_payload as *mut TextBlock,
-                    digit_count as u64,
-                );
-                if !text_block.is_null() {
-                    write_last_digits(text_block, 0, digit_bytes, digit_count);
-                    return 0;
-                }
-            }
+        if let long_number @ 0..100_000_000 = whole_number {
+            // Safety: the target is a cell.
+            return unsafe { write_number_text(target_cell, long_number as u32) };
         }
         let mut integer_buffer = [0; 20];
         let number_text = value_rules::format_integer(whole_number, &mut integer_buffer);
@@ -2867,6 +2885,42 @@ pub unsafe extern "C" fn nphp_cast_value(
     }
     // Safety: the caller's promise.
     unsafe { cast_any_value(target_cell, source_cell, cast_kind) }
+}
+
+/// Puts the digits of a number below 100,000,000 in a cell, as
+/// [`write_joined_text`] puts a string there.
+///
+/// # Safety
+/// `target_cell` is a cell.
+#[inline(always)]
+unsafe fn write_number_text(target_cell: *mut ValueCell, long_number: u32) -> u64 {
+    let (digit_items, digit_count) = value_rules::pack_long_number(long_number);
+    let heap_state = find_heap_state();
+    // Safety: the tag says whether the payload is a live block, whose bytes
+    // are written over only when nothing else uses it.
+    unsafe {
+        let mut text_block = core::ptr::null_mut();
+        if value_cells::read_tag(target_cell) == TEXT_TAG {
+            text_block = text_heap::reuse_text(
+                heap_state,
+                (*target_cell).cell_payload as *mut TextBlock,
+                digit_count as u64,
+            );
+        }
+        if text_block.is_null() {
+            text_block = text_heap::allocate_text(heap_state, digit_count as u64);
+            if text_block.is_null() {
+                return write_failure(crate::script_memory::find_text_failure());
+            }
+            release_value(target_cell);
+            (*target_cell) = ValueCell {
+                cell_payload: text_block as u64,
+                cell_tag: u64::from(TEXT_TAG),
+            };
+        }
+        write_last_digits(text_block, 0, digit_items.to_le_bytes(), digit_count);
+    }
+    0
 }
 
 /// [`nphp_cast_value`] for the rest.
@@ -3175,7 +3229,7 @@ unsafe fn join_short_texts(
     true
 }
 
-/// `target = <string> . <number below 10,000>` or the other way round,
+/// `target = <string> . <number below 100,000,000>` or the other way round,
 /// written over the string the target holds as [`nphp_join_number`] does:
 /// `false`, with nothing done, for any other join.
 ///
@@ -3203,13 +3257,14 @@ unsafe fn join_short_number(
     // Safety: the tags say what the payloads are. The target's block is
     // used once, so the joined string's is another.
     unsafe {
-        let short_number = (*number_cell).cell_payload;
-        if short_number >= 10_000 {
+        let long_number = (*number_cell).cell_payload;
+        if long_number >= 100_000_000 {
             return false;
         }
         let part_block = (*text_cell).cell_payload as *mut TextBlock;
         let part_length = u64::from((*part_block).text_length);
-        let (digit_bytes, digit_count) = value_rules::pack_short_number(short_number as u32);
+        let (digit_items, digit_count) = value_rules::pack_long_number(long_number as u32);
+        let digit_bytes = digit_items.to_le_bytes();
         let text_block = text_heap::reuse_text(
             find_heap_state(),
             (*target_cell).cell_payload as *mut TextBlock,
@@ -3236,25 +3291,25 @@ unsafe fn join_short_number(
     true
 }
 
-/// The digits of a short number after the first `left_length` bytes of a
+/// The digits of a number after the first `left_length` bytes of a
 /// block: the bytes of 0 after them, inside the block, are nobody's.
 ///
 /// # Safety
 /// The block has room for the digits.
 #[inline(always)]
-unsafe fn write_last_digits(
+unsafe fn write_last_digits<const DIGIT_ROOM: usize>(
     text_block: *mut TextBlock,
     left_length: usize,
-    digit_bytes: [u8; 4],
+    digit_bytes: [u8; DIGIT_ROOM],
     digit_count: usize,
 ) {
-    // Safety: four bytes when the block has them, else the digits alone.
+    // Safety: all the bytes when the block has them, else the digits alone.
     unsafe {
         let last_bytes = text_heap::find_text_bytes(text_block).add(left_length);
-        if text_heap::TEXT_HEADER_SIZE as usize + left_length + 4
+        if text_heap::TEXT_HEADER_SIZE as usize + left_length + DIGIT_ROOM
             <= (*text_block).block_size as usize
         {
-            last_bytes.cast::<[u8; 4]>().write_unaligned(digit_bytes);
+            last_bytes.cast::<[u8; DIGIT_ROOM]>().write_unaligned(digit_bytes);
         } else {
             runtime_support::copy_text_part(last_bytes, digit_bytes.as_ptr(), digit_count);
         }
@@ -3437,6 +3492,31 @@ unsafe fn join_number_slowly(
             write_last_digits(text_block, left_length, digit_bytes, digit_count);
             return 0;
         }
+        // Five digits to eight, with a sign or not, over the string it holds
+        // alone: written where they go.
+        let number_size = right_number.unsigned_abs();
+        if let 10_000..100_000_000 = number_size
+            && !held_block.is_null()
+        {
+            let (digit_bytes, digit_count) = value_rules::pack_long_number(number_size as u32);
+            let digit_start = left_length + usize::from(right_number < 0);
+            let joined_length = digit_start + digit_count;
+            if text_heap::resize_kept_text(find_heap_state(), held_block, joined_length as u64) {
+                let joined_bytes = text_heap::find_text_bytes(held_block);
+                runtime_support::copy_text_part(joined_bytes, left_bytes, left_length);
+                // The first digit is written over a sign that isn't there.
+                *joined_bytes.add(left_length) = b'-';
+                // The first four and the last four, which may overlap: no
+                // byte after the string's last one is written.
+                let last_digits = digit_bytes >> (8 * (digit_count - 4));
+                joined_bytes.add(digit_start).cast::<u32>().write_unaligned(digit_bytes as u32);
+                joined_bytes
+                    .add(joined_length - 4)
+                    .cast::<u32>()
+                    .write_unaligned(last_digits as u32);
+                return 0;
+            }
+        }
         let mut integer_buffer = [0; 20];
         let number_bytes = value_rules::format_integer(right_number, &mut integer_buffer);
         let text_block = take_joined_block(
@@ -3542,6 +3622,31 @@ unsafe fn write_joined_text(
     joined_length: usize,
     is_target_read: bool,
 ) -> u64 {
+    // Safety: the caller's promise; the bytes are as many as the block has
+    // room for.
+    unsafe {
+        fill_target_text(target_cell, joined_length, is_target_read, |mut joined_bytes| {
+            for text_bytes in text_items {
+                runtime_support::copy_text_part(joined_bytes, text_bytes.as_ptr(), text_bytes.len());
+                joined_bytes = joined_bytes.add(text_bytes.len());
+            }
+        })
+    }
+}
+
+/// [`write_joined_text`] of a text that `write_bytes` writes at the place it
+/// gets. A block's size is a multiple of 8, so there is room after the text
+/// up to the next multiple.
+///
+/// # Safety
+/// As [`write_joined_text`]; `write_bytes` writes nothing past that room.
+#[inline(always)]
+unsafe fn fill_target_text(
+    target_cell: *mut ValueCell,
+    joined_length: usize,
+    is_target_read: bool,
+    write_bytes: impl FnOnce(*mut u8),
+) -> u64 {
     let heap_state = find_heap_state();
     // Safety: the tag says whether the payload is a live block. Two or more
     // strings of at most 1 GiB each can't overflow the sum, and the heap
@@ -3563,11 +3668,7 @@ unsafe fn write_joined_text(
                 return write_failure(crate::script_memory::find_text_failure());
             }
         }
-        let mut joined_bytes = text_heap::find_text_bytes(text_block);
-        for text_bytes in text_items {
-            runtime_support::copy_text_part(joined_bytes, text_bytes.as_ptr(), text_bytes.len());
-            joined_bytes = joined_bytes.add(text_bytes.len());
-        }
+        write_bytes(text_heap::find_text_bytes(text_block));
         if !is_reused {
             release_value(target_cell);
             (*target_cell) = ValueCell {
@@ -3602,8 +3703,8 @@ const GATHERED_TEXT_SIZE: usize = 256;
 /// than the text, as [`runtime_support::copy_next_part`] writes them.
 type GatheredText = core::mem::MaybeUninit<[u8; GATHERED_TEXT_SIZE + 32]>;
 
-/// A part of [`gather_parts`] that is no string and no short number: the
-/// length of its text, or `None`, as there.
+/// A part of [`gather_parts`] that is no string and no number below
+/// 100,000,000: the length of its text, or `None`, as there.
 ///
 /// # Safety
 /// `value_cell` is a cell, and `gathered_bytes` has room for the longest
@@ -3614,10 +3715,11 @@ unsafe fn gather_other_part(
     gathered_bytes: *mut u8,
     gathered_length: usize,
 ) -> Option<usize> {
-    let mut number_buffer = value_rules::ValueBuffer::default();
     // Safety: a cell.
     let cell_payload = unsafe { (*value_cell).cell_payload };
-    let number_bytes: &[u8] = match value_cells::read_tag(value_cell) {
+    let part_tag = value_cells::read_tag(value_cell);
+    let mut number_buffer = value_rules::ValueBuffer::default();
+    let number_bytes: &[u8] = match part_tag {
         INTEGER_TAG => {
             let (integer_buffer, _) = number_buffer.split_first_chunk_mut::<20>()?;
             value_rules::format_integer(cell_payload as i64, integer_buffer)
@@ -3706,6 +3808,20 @@ unsafe fn gather_parts(
                         .write_unaligned(digit_bytes);
                     gathered_length += sign_count + digit_count;
                     continue;
+                } else if cell_tag == INTEGER_TAG
+                    && let number_size = (cell_payload as i64).unsigned_abs()
+                    && number_size < 100_000_000
+                    && gathered_length <= GATHERED_TEXT_SIZE - 9
+                {
+                    // Up to eight digits, in one write as well.
+                    let sign_count = usize::from((cell_payload as i64) < 0);
+                    let (digit_bytes, digit_count) =
+                        value_rules::pack_long_number(number_size as u32);
+                    let number_bytes = gathered_bytes.add(gathered_length);
+                    *number_bytes = b'-';
+                    number_bytes.add(sign_count).cast::<u64>().write_unaligned(digit_bytes);
+                    gathered_length += sign_count + digit_count;
+                    continue;
                 } else {
                     gathered_length +=
                         gather_other_part(value_cell, gathered_bytes, gathered_length)?;
@@ -3752,13 +3868,47 @@ pub unsafe extern "C" fn nphp_join_parts(
     // The text is apart from the target, whatever parts it was made of.
     unsafe {
         if let Some(gathered_length) = gather_parts(first_slot, joined_parts, &mut gathered_text) {
-            let gathered_bytes = core::slice::from_raw_parts(
-                gathered_text.as_ptr().cast::<u8>(),
-                gathered_length,
-            );
-            return write_joined_text(target_cell, &[gathered_bytes], gathered_length, false);
+            let gathered_bytes = gathered_text.as_ptr().cast::<u8>();
+            return fill_target_text(target_cell, gathered_length, false, |joined_bytes| {
+                copy_gathered_text(joined_bytes, gathered_bytes, gathered_length);
+            });
         }
         join_long_parts(target_cell, first_slot, part_record, joined_parts)
+    }
+}
+
+/// Copies a text [`gather_parts`] made to its block: 16 bytes at most in one
+/// write, so that whoever reads them next, both ends at once, waits for no
+/// second one.
+///
+/// # Safety
+/// `gathered_bytes` are a [`GatheredText`]'s, and `joined_bytes` have room
+/// for as many up to the next multiple of 8.
+#[inline(always)]
+unsafe fn copy_gathered_text(
+    joined_bytes: *mut u8,
+    gathered_bytes: *const u8,
+    gathered_length: usize,
+) {
+    // Bytes past the text may never have been written: they are copied as
+    // they are, and nobody reads them.
+    type EightBytes = core::mem::MaybeUninit<u64>;
+    type SixteenBytes = core::mem::MaybeUninit<core::arch::x86_64::__m128i>;
+    // Safety: the gathered text has room for more than 16 bytes; the block
+    // for 8 when there is one byte, for 16 when there are nine.
+    unsafe {
+        match gathered_length {
+            0 => {}
+            1..=8 => {
+                let text_bytes = gathered_bytes.cast::<EightBytes>().read_unaligned();
+                joined_bytes.cast::<EightBytes>().write_unaligned(text_bytes);
+            }
+            9..=16 => {
+                let text_bytes = gathered_bytes.cast::<SixteenBytes>().read_unaligned();
+                joined_bytes.cast::<SixteenBytes>().write_unaligned(text_bytes);
+            }
+            _ => runtime_support::copy_text_part(joined_bytes, gathered_bytes, gathered_length),
+        }
     }
 }
 

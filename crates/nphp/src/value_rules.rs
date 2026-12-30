@@ -1035,9 +1035,14 @@ impl ArgumentSpot {
     pub fn write_start(self, message_writer: &mut impl Write) -> core::fmt::Result {
         write!(
             message_writer,
-            "{}(): Argument #{} (${})",
-            self.function_name, self.argument_number, self.parameter_name
-        )
+            "{}(): Argument #{}",
+            self.function_name, self.argument_number
+        )?;
+        // One of `...$arrays` has no name of its own.
+        if !self.parameter_name.is_empty() {
+            write!(message_writer, " (${})", self.parameter_name)?;
+        }
+        Ok(())
     }
 }
 
@@ -1222,6 +1227,27 @@ pub enum CastKind {
     /// A key that is the variable being written (`$list[$list] = 1`), which
     /// PHP reads once it is an array: `false` is one by then.
     OwnKey = 6,
+    /// `is_null(value)`, and the other functions that say whether a value
+    /// is of a type: `true` or `false`.
+    NullTest = 7,
+    BooleanTest = 8,
+    IntegerTest = 9,
+    FloatTest = 10,
+    TextTest = 11,
+    ArrayTest = 12,
+    ObjectTest = 13,
+    ScalarTest = 14,
+    ResourceTest = 15,
+    NumericTest = 16,
+    /// `is_countable(value)` and `is_iterable(value)`: of nphp's values,
+    /// arrays alone. PHP makes a call for them, and none for the others.
+    CountableTest = 17,
+    /// `true` for any value: what `settype` gives, once it wrote the
+    /// variable.
+    AnyTest = 18,
+    /// The place of a value's type in the names of `gettype` and
+    /// `get_debug_type` (`type_functions.rs`).
+    TypeNumber = 19,
 }
 
 impl CastKind {
@@ -1247,8 +1273,31 @@ impl CastKind {
             3 => CastKind::BooleanValue,
             4 => CastKind::ArrayItems,
             5 => CastKind::JoinedPart,
-            _ => CastKind::OwnKey,
+            6 => CastKind::OwnKey,
+            7 => CastKind::NullTest,
+            8 => CastKind::BooleanTest,
+            9 => CastKind::IntegerTest,
+            10 => CastKind::FloatTest,
+            11 => CastKind::TextTest,
+            12 => CastKind::ArrayTest,
+            13 => CastKind::ObjectTest,
+            14 => CastKind::ScalarTest,
+            15 => CastKind::ResourceTest,
+            16 => CastKind::NumericTest,
+            17 => CastKind::CountableTest,
+            18 => CastKind::AnyTest,
+            _ => CastKind::TypeNumber,
         }
+    }
+
+    /// Whether PHP makes a call for it.
+    pub fn is_call(self) -> bool {
+        matches!(self, CastKind::CountableTest | CastKind::AnyTest)
+    }
+
+    /// Whether it says if a value is of a type: it never warns.
+    pub const fn is_type_test(self) -> bool {
+        self as u8 >= CastKind::NullTest as u8 && self as u8 <= CastKind::AnyTest as u8
     }
 }
 
@@ -1281,6 +1330,7 @@ pub fn cast_value(
         }
         _ => convert_to_number(value_view).unwrap_or(NumberValue::IntegerNumber(0)),
     };
+    let test_type = ValueView::BooleanValue;
     Some(match cast_kind {
         CastKind::IntegerNumber => ValueView::IntegerNumber(match find_number() {
             NumberValue::IntegerNumber(integer_value) => integer_value,
@@ -1317,6 +1367,32 @@ pub fn cast_value(
         }),
         CastKind::BooleanValue => ValueView::BooleanValue(test_condition(value_view, notice_list)),
         CastKind::TextBytes | CastKind::ArrayItems | CastKind::OwnKey => return None,
+        CastKind::NullTest => test_type(value_view == ValueView::NullValue),
+        CastKind::BooleanTest => test_type(matches!(value_view, ValueView::BooleanValue(_))),
+        CastKind::IntegerTest => test_type(matches!(value_view, ValueView::IntegerNumber(_))),
+        CastKind::FloatTest => test_type(matches!(value_view, ValueView::FloatNumber(_))),
+        CastKind::TextTest => test_type(matches!(value_view, ValueView::TextBytes(_))),
+        CastKind::AnyTest => test_type(true),
+        CastKind::TypeNumber => ValueView::IntegerNumber(value_view.find_type_number()),
+        CastKind::ArrayTest | CastKind::CountableTest => {
+            test_type(matches!(value_view, ValueView::ArrayItems(_)))
+        }
+        CastKind::ObjectTest => test_type(matches!(value_view, ValueView::ClosureItem(_))),
+        CastKind::ScalarTest => test_type(matches!(
+            value_view,
+            ValueView::BooleanValue(_)
+                | ValueView::IntegerNumber(_)
+                | ValueView::FloatNumber(_)
+                | ValueView::TextBytes(_)
+        )),
+        CastKind::ResourceTest => test_type(false),
+        CastKind::NumericTest => test_type(match value_view {
+            ValueView::IntegerNumber(_) | ValueView::FloatNumber(_) => true,
+            ValueView::TextBytes(text_bytes) => {
+                matches!(parse_numeric_text(text_bytes), TextNumber::WholeText(_))
+            }
+            _ => false,
+        }),
         CastKind::JoinedPart => match value_view {
             ValueView::IntegerNumber(integer_value) => ValueView::IntegerNumber(integer_value),
             ValueView::BooleanValue(boolean_value) => ValueView::BooleanValue(boolean_value),
@@ -1367,8 +1443,8 @@ impl TextNumber {
 /// a sign, digits with a `.` and an exponent, white space. A whole number
 /// that doesn't fit 64 bits is a float.
 pub fn parse_numeric_text(text_bytes: &[u8]) -> TextNumber {
-    if let Some(integer_value) = read_digit_text(text_bytes) {
-        return TextNumber::WholeText(NumberValue::IntegerNumber(integer_value));
+    if let Some(number_value) = read_short_number(text_bytes) {
+        return TextNumber::WholeText(number_value);
     }
     let is_space = |text_byte: u8| matches!(text_byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C);
     let mut byte_offset = 0;
@@ -1410,12 +1486,15 @@ pub fn parse_numeric_text(text_bytes: &[u8]) -> TextNumber {
             byte_offset = exponent_offset + exponent_digits;
         }
     }
-    // Only ASCII so far, so this is text.
-    let number_text = core::str::from_utf8(&text_bytes[number_start..byte_offset]).unwrap_or("0");
-    let number_value = match number_text.parse::<i64>() {
-        Ok(integer_value) if !is_float => NumberValue::IntegerNumber(integer_value),
-        _ => NumberValue::FloatNumber(number_text.parse::<f64>().unwrap_or(0.0)),
-    };
+    let number_bytes = &text_bytes[number_start..byte_offset];
+    let number_value = read_short_number(number_bytes).unwrap_or_else(|| {
+        // Only ASCII so far, so this is text.
+        let number_text = core::str::from_utf8(number_bytes).unwrap_or("0");
+        match number_text.parse::<i64>() {
+            Ok(integer_value) if !is_float => NumberValue::IntegerNumber(integer_value),
+            _ => NumberValue::FloatNumber(number_text.parse::<f64>().unwrap_or(0.0)),
+        }
+    });
     while byte_offset < text_bytes.len() && is_space(text_bytes[byte_offset]) {
         byte_offset += 1;
     }
@@ -1424,6 +1503,46 @@ pub fn parse_numeric_text(text_bytes: &[u8]) -> TextNumber {
     } else {
         TextNumber::LeadingNumber(number_value)
     }
+}
+
+/// The powers of ten [`read_short_number`] divides by.
+static SHORT_POWERS: [f64; 16] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+];
+
+/// The number of a string of digits only, or of up to 15 digits with a `.`
+/// before, between or after them: most of the numbers in strings. `None` for
+/// any other string. Both the
+/// digits as a whole number and the power of ten are floats with nothing
+/// rounded, so their quotient is the float nearest to the number.
+#[inline(always)]
+fn read_short_number(text_bytes: &[u8]) -> Option<NumberValue> {
+    if text_bytes.is_empty() || text_bytes.len() > 18 {
+        return None;
+    }
+    let mut whole_digits: i64 = 0;
+    let mut point_index = None;
+    for (byte_index, &text_byte) in text_bytes.iter().enumerate() {
+        let digit_value = text_byte.wrapping_sub(b'0');
+        if digit_value > 9 {
+            if text_byte != b'.' || point_index.is_some() {
+                return None;
+            }
+            point_index = Some(byte_index);
+            continue;
+        }
+        whole_digits = whole_digits * 10 + i64::from(digit_value);
+    }
+    let Some(point_index) = point_index else {
+        return Some(NumberValue::IntegerNumber(whole_digits));
+    };
+    let fraction_count = text_bytes.len() - point_index - 1;
+    // A `.` alone is no number.
+    if !(2..=16).contains(&text_bytes.len()) {
+        return None;
+    }
+    let power_value = SHORT_POWERS.get(fraction_count)?;
+    Some(NumberValue::FloatNumber(whole_digits as f64 / power_value))
 }
 
 /// The whole number of a string of digits only, too few to pass 64 bits:
@@ -1445,14 +1564,60 @@ pub fn read_digit_text(text_bytes: &[u8]) -> Option<i64> {
 }
 
 /// The whole number a string starts with, when it starts with 1 to 18
-/// digits and nothing that would make it a float.
+/// digits, a minus before them or not, and nothing that would make it a
+/// float.
 #[inline(always)]
 pub fn read_first_digits(text_bytes: &[u8]) -> Option<i64> {
+    let is_negative = text_bytes.first() == Some(&b'-');
+    let digit_bytes = &text_bytes[usize::from(is_negative)..];
+    let whole_number = match read_digit_group(digit_bytes) {
+        Some(whole_number) => whole_number,
+        None => read_plain_digits(digit_bytes)?,
+    };
+    Some(if is_negative {
+        -whole_number
+    } else {
+        whole_number
+    })
+}
+
+/// The whole number 4 to 8 digits are, worked out for all of them at once;
+/// `None` for fewer or more bytes, or when one is no digit.
+#[inline(always)]
+fn read_digit_group(text_bytes: &[u8]) -> Option<i64> {
+    const EACH_BYTE: u64 = 0x0101_0101_0101_0101;
+    let byte_count = text_bytes.len();
+    if byte_count > 8 {
+        return None;
+    }
+    let first_half = u64::from(u32::from_le_bytes(*text_bytes.first_chunk()?));
+    let last_half = u64::from(u32::from_le_bytes(*text_bytes.last_chunk()?));
+    let digit_word = first_half | last_half << (8 * (byte_count - 4));
+    // The last digit is the highest byte, with zeros before the first one.
+    let digit_values = (digit_word ^ (EACH_BYTE * u64::from(b'0'))) << (8 * (8 - byte_count));
+    if (digit_values.wrapping_add(EACH_BYTE * (0x80 - 10)) | digit_values) & (EACH_BYTE << 7) != 0 {
+        return None;
+    }
+    // Two digits to a number below 100, two of those to one below 10,000.
+    let digit_pairs = (digit_values * 10 + (digit_values >> 8)) & 0x00FF_00FF_00FF_00FF;
+    let digit_fours = (digit_pairs * 100 + (digit_pairs >> 16)) & 0x0000_FFFF_0000_FFFF;
+    Some(((digit_fours * 10_000 + (digit_fours >> 32)) & 0xFFFF_FFFF) as i64)
+}
+
+/// [`read_first_digits`] of what is after the sign.
+#[inline(always)]
+fn read_plain_digits(text_bytes: &[u8]) -> Option<i64> {
     let mut whole_number = 0;
     for (byte_index, &text_byte) in text_bytes.iter().enumerate() {
         if !text_byte.is_ascii_digit() {
-            return (byte_index > 0 && !matches!(text_byte, b'.' | b'e' | b'E'))
-                .then_some(whole_number);
+            // A point with no digit and no exponent after it adds nothing.
+            let is_float = match text_byte {
+                b'.' => text_bytes
+                    .get(byte_index + 1)
+                    .is_some_and(|next_byte| matches!(next_byte, b'0'..=b'9' | b'e' | b'E')),
+                _ => matches!(text_byte, b'e' | b'E'),
+            };
+            return (byte_index > 0 && !is_float).then_some(whole_number);
         }
         if byte_index == 18 {
             return None;
@@ -1556,6 +1721,9 @@ const NUMBER_CONSTANT_ITEMS: &[(&[u8], ValueView<'static>)] = &[
     (b"PHP_ROUND_HALF_EVEN", ValueView::IntegerNumber(3)),
     (b"PHP_ROUND_HALF_ODD", ValueView::IntegerNumber(4)),
     (b"MT_RAND_MT19937", ValueView::IntegerNumber(0)),
+    (b"STR_PAD_LEFT", ValueView::IntegerNumber(0)),
+    (b"STR_PAD_RIGHT", ValueView::IntegerNumber(1)),
+    (b"STR_PAD_BOTH", ValueView::IntegerNumber(2)),
     (b"COUNT_NORMAL", ValueView::IntegerNumber(0)),
     (b"COUNT_RECURSIVE", ValueView::IntegerNumber(1)),
     (b"EXTR_OVERWRITE", ValueView::IntegerNumber(0)),
@@ -1566,6 +1734,14 @@ const NUMBER_CONSTANT_ITEMS: &[(&[u8], ValueView<'static>)] = &[
     (b"EXTR_PREFIX_IF_EXISTS", ValueView::IntegerNumber(5)),
     (b"EXTR_IF_EXISTS", ValueView::IntegerNumber(6)),
     (b"EXTR_REFS", ValueView::IntegerNumber(256)),
+    (b"CASE_LOWER", ValueView::IntegerNumber(0)),
+    (b"CASE_UPPER", ValueView::IntegerNumber(1)),
+    (b"SORT_REGULAR", ValueView::IntegerNumber(0)),
+    (b"SORT_NUMERIC", ValueView::IntegerNumber(1)),
+    (b"SORT_STRING", ValueView::IntegerNumber(2)),
+    (b"SORT_LOCALE_STRING", ValueView::IntegerNumber(5)),
+    (b"SORT_NATURAL", ValueView::IntegerNumber(6)),
+    (b"SORT_FLAG_CASE", ValueView::IntegerNumber(8)),
 ];
 
 /// One of PHP's own constants of numbers that nphp has (epic 17, story 2;
@@ -2433,6 +2609,31 @@ fn convert_to_float(number_value: NumberValue) -> f64 {
     }
 }
 
+impl ValueView<'_> {
+    /// [`CastKind::TypeNumber`]: compiler mode's tag of the value.
+    #[inline(always)]
+    pub fn find_type_number(self) -> i64 {
+        match self {
+            ValueView::NullValue => 1,
+            ValueView::BooleanValue(is_true) => 2 + i64::from(is_true),
+            ValueView::IntegerNumber(_) => 4,
+            ValueView::FloatNumber(_) => 5,
+            ValueView::TextBytes(_) => 6,
+            ValueView::ArrayItems(_) => 7,
+            ValueView::ClosureItem(_) => 9,
+        }
+    }
+}
+
+impl From<NumberValue> for ValueView<'_> {
+    fn from(number_value: NumberValue) -> Self {
+        match number_value {
+            NumberValue::IntegerNumber(whole_number) => ValueView::IntegerNumber(whole_number),
+            NumberValue::FloatNumber(float_value) => ValueView::FloatNumber(float_value),
+        }
+    }
+}
+
 /// A number used with `%`, as a whole number: a float is cut (one with a
 /// fraction is deprecated), and one out of the range of whole numbers
 /// warns and wraps around 2^64, as PHP's `zend_dval_to_lval` (NAN and
@@ -3102,6 +3303,16 @@ pub fn format_integer(integer_value: i64, integer_buffer: &mut IntegerBuffer) ->
         return &integer_buffer[19 - usize::from(short_number >= 10)..];
     }
     let mut remaining_value = integer_value.unsigned_abs();
+    // Up to eight digits in one write: whoever copies them next reads
+    // several at once, and waits for no write of a few of them.
+    if remaining_value < 100_000_000 {
+        let (digit_bytes, digit_count) = pack_long_number(remaining_value as u32);
+        let digit_start = integer_buffer.len() - digit_count;
+        integer_buffer[12..]
+            .copy_from_slice(&(digit_bytes << (64 - 8 * digit_count)).to_le_bytes());
+        integer_buffer[digit_start - 1] = b'-';
+        return &integer_buffer[digit_start - usize::from(integer_value < 0)..];
+    }
     let mut end_offset = integer_buffer.len();
     // Four digits at a time: each division of the whole number waits for
     // the one before it, so the fewer the better.
@@ -3341,14 +3552,6 @@ impl CallFailure {
                 message_writer.write_str(self.find_count_words())?;
                 write!(message_writer, "{parameter_count} expected")
             }
-            CallFailure::CallsTooDeep => {
-                write!(
-                    message_writer,
-                    "calls nested deeper than {MAX_CALL_DEPTH} levels, in "
-                )?;
-                write_lossy_text(function_name, message_writer)?;
-                message_writer.write_str("()")
-            }
             CallFailure::FunctionRedeclared => {
                 message_writer.write_str("Cannot redeclare function ")?;
                 write_lossy_text(function_name, message_writer)?;
@@ -3360,16 +3563,33 @@ impl CallFailure {
                 }
                 Ok(())
             }
-            CallFailure::FramesTooLarge => {
-                write!(
-                    message_writer,
-                    "calls nested so deep that their variables take more than {} MiB, in ",
-                    FRAME_MEMORY_SIZE / (1024 * 1024)
-                )?;
-                write_lossy_text(function_name, message_writer)?;
-                message_writer.write_str("()")
+            CallFailure::CallsTooDeep | CallFailure::FramesTooLarge => {
+                self.write_limit(function_name, message_writer)
             }
         }
+    }
+
+    /// The message of a limit of nphp's own, the only ones the code of a
+    /// function that starts can come to.
+    pub fn write_limit(
+        self,
+        function_name: &[u8],
+        message_writer: &mut impl Write,
+    ) -> core::fmt::Result {
+        if self == CallFailure::FramesTooLarge {
+            write!(
+                message_writer,
+                "calls nested so deep that their variables take more than {} MiB, in ",
+                FRAME_MEMORY_SIZE / (1024 * 1024)
+            )?;
+        } else {
+            write!(
+                message_writer,
+                "calls nested deeper than {MAX_CALL_DEPTH} levels, in "
+            )?;
+        }
+        write_lossy_text(function_name, message_writer)?;
+        message_writer.write_str("()")
     }
 }
 
@@ -3460,7 +3680,36 @@ pub const COMBINED_FRACTION_NOTICE: &str =
 /// when one is NAN, and when both compare the same. No name finds them.
 pub const LEAST_PAIR_FUNCTION: i64 = -101;
 pub const GREATEST_PAIR_FUNCTION: i64 = -102;
-const LAST_NUMBER_FUNCTION: i64 = GREATEST_PAIR_FUNCTION;
+/// The first of the functions on types (`type_functions.rs`, epic 20, story
+/// 1), which are called as those on numbers: their numbers go down from it,
+/// in the order of its table.
+pub const FIRST_TYPE_FUNCTION: i64 = IS_ARRAY_FUNCTION;
+pub const IS_ARRAY_FUNCTION: i64 = -103;
+pub const IS_BOOL_FUNCTION: i64 = -104;
+pub const IS_DOUBLE_FUNCTION: i64 = -105;
+pub const IS_FLOAT_FUNCTION: i64 = -106;
+pub const IS_INT_FUNCTION: i64 = -107;
+pub const IS_INTEGER_FUNCTION: i64 = -108;
+pub const IS_LONG_FUNCTION: i64 = -109;
+pub const IS_NULL_FUNCTION: i64 = -110;
+pub const IS_NUMERIC_FUNCTION: i64 = -111;
+pub const IS_OBJECT_FUNCTION: i64 = -112;
+pub const IS_RESOURCE_FUNCTION: i64 = -113;
+pub const IS_SCALAR_FUNCTION: i64 = -114;
+pub const IS_STRING_FUNCTION: i64 = -115;
+pub const IS_COUNTABLE_FUNCTION: i64 = -116;
+pub const IS_ITERABLE_FUNCTION: i64 = -117;
+pub const GET_TYPE_FUNCTION: i64 = -118;
+pub const GET_DEBUG_TYPE_FUNCTION: i64 = -119;
+pub const INTEGER_VALUE_FUNCTION: i64 = -120;
+pub const FLOAT_VALUE_FUNCTION: i64 = -121;
+pub const DOUBLE_VALUE_FUNCTION: i64 = -122;
+pub const BOOLEAN_VALUE_FUNCTION: i64 = -123;
+pub const TEXT_VALUE_FUNCTION: i64 = -124;
+/// `settype`, which gives here what the variable becomes: only a call that
+/// writes the variable itself finds it.
+pub const SET_TYPE_FUNCTION: i64 = -125;
+const LAST_NUMBER_FUNCTION: i64 = SET_TYPE_FUNCTION;
 /// The most elements an array of PHP's has room for (`HT_MAX_SIZE`).
 pub const MOST_RANGE_COUNT: u64 = 1 << 30;
 /// PHP's functions on arrays (epic 21), from this number down: all are in
@@ -3484,54 +3733,213 @@ pub const PRODUCT_FUNCTION: i64 = -141;
 pub const COLUMN_FUNCTION: i64 = -142;
 pub const PICK_KEYS_FUNCTION: i64 = -143;
 pub const RANGE_FUNCTION: i64 = -144;
+/// Those that build an array of others (story 2).
+pub const MERGE_FUNCTION: i64 = -145;
+pub const MERGE_DEEP_FUNCTION: i64 = -146;
+pub const REPLACE_ITEMS_FUNCTION: i64 = -147;
+pub const REPLACE_DEEP_FUNCTION: i64 = -148;
+pub const COMBINE_FUNCTION: i64 = -149;
+pub const FILL_LIST_FUNCTION: i64 = -150;
+pub const FILL_KEYS_FUNCTION: i64 = -151;
+pub const PAD_ARRAY_FUNCTION: i64 = -152;
+pub const FLIP_ARRAY_FUNCTION: i64 = -153;
+pub const SLICE_ARRAY_FUNCTION: i64 = -154;
+pub const CHUNK_ARRAY_FUNCTION: i64 = -155;
+pub const REVERSE_ARRAY_FUNCTION: i64 = -156;
+pub const UNIQUE_VALUES_FUNCTION: i64 = -157;
+pub const CHANGE_CASE_FUNCTION: i64 = -158;
+/// Those that change the array a variable has ([`is_changing_function`]).
+pub const PUSH_VALUES_FUNCTION: i64 = -159;
+pub const POP_VALUE_FUNCTION: i64 = -160;
+pub const SHIFT_VALUE_FUNCTION: i64 = -161;
+pub const UNSHIFT_VALUES_FUNCTION: i64 = -162;
+pub const SPLICE_ARRAY_FUNCTION: i64 = -163;
 /// `array_key_exists(key, array)` where the script names the function
 /// itself: PHP has an instruction for it, which words an error in its own
 /// way. No name finds it.
-pub const NAMED_KEY_FUNCTION: i64 = -145;
+pub const NAMED_KEY_FUNCTION: i64 = -164;
 /// `in_array` where the script names the function itself, with its values
 /// in order: PHP calls it with an instruction of its own, as an operator.
 /// No name finds it.
-pub const NAMED_SEARCH_FUNCTION: i64 = -146;
+pub const NAMED_SEARCH_FUNCTION: i64 = -165;
 /// The same call when a variable given to it has no value: PHP's stack
 /// traces then don't show the call.
-pub const UNSET_SEARCH_FUNCTION: i64 = -147;
+pub const UNSET_SEARCH_FUNCTION: i64 = -166;
 /// [`NAMED_KEY_FUNCTION`] when the variable given as the key has no value:
 /// PHP warns of that, and not that the key is `null` too.
-pub const UNSET_KEY_FUNCTION: i64 = -148;
-const LAST_NAMED_FUNCTION: i64 = UNSET_KEY_FUNCTION;
+pub const UNSET_KEY_FUNCTION: i64 = -167;
 /// The looks (`array_looks.rs`): what the script asks of an array a
 /// function would make is worked out from what the function was given, and
 /// the array is not made. Each gives `null` when it can't tell; the
 /// function is then called. No name finds them. These make the result: a
 /// number that stands for the array.
-pub const PLAN_KEYS_LOOK: i64 = -149;
-pub const PLAN_VALUES_LOOK: i64 = -150;
-pub const PLAN_COUNTS_LOOK: i64 = -151;
-pub const PLAN_MATCHES_LOOK: i64 = -152;
-pub const PLAN_COLUMN_LOOK: i64 = -153;
-pub const PLAN_ROWS_LOOK: i64 = -154;
-pub const PLAN_RANGE_LOOK: i64 = -155;
-pub const PLAN_FLOATS_LOOK: i64 = -156;
+pub const PLAN_KEYS_LOOK: i64 = -168;
+pub const PLAN_VALUES_LOOK: i64 = -169;
+pub const PLAN_COUNTS_LOOK: i64 = -170;
+pub const PLAN_MATCHES_LOOK: i64 = -171;
+pub const PLAN_COLUMN_LOOK: i64 = -172;
+pub const PLAN_ROWS_LOOK: i64 = -173;
+pub const PLAN_RANGE_LOOK: i64 = -174;
+pub const PLAN_FLOATS_LOOK: i64 = -175;
 /// These read an element of a result.
-pub const READ_KEYS_LOOK: i64 = -157;
-pub const READ_VALUES_LOOK: i64 = -158;
-pub const READ_COUNTS_LOOK: i64 = -159;
-pub const READ_COLUMN_LOOK: i64 = -160;
-pub const READ_ROWS_LOOK: i64 = -161;
-pub const READ_RANGE_LOOK: i64 = -162;
-pub const READ_FLOATS_LOOK: i64 = -163;
+pub const READ_KEYS_LOOK: i64 = -176;
+pub const READ_VALUES_LOOK: i64 = -177;
+pub const READ_COUNTS_LOOK: i64 = -178;
+pub const READ_COLUMN_LOOK: i64 = -179;
+pub const READ_ROWS_LOOK: i64 = -180;
+pub const READ_RANGE_LOOK: i64 = -181;
+pub const READ_FLOATS_LOOK: i64 = -182;
 /// `count` of a result, of one of [`PLAN_RANGE_LOOK`] or
 /// [`PLAN_FLOATS_LOOK`], and `array_sum` of one of [`PLAN_COUNTS_LOOK`].
-pub const COUNT_RESULT_LOOK: i64 = -164;
-pub const COUNT_RANGE_LOOK: i64 = -165;
-pub const SUM_COUNTS_LOOK: i64 = -166;
+pub const COUNT_RESULT_LOOK: i64 = -183;
+pub const COUNT_RANGE_LOOK: i64 = -184;
+pub const SUM_COUNTS_LOOK: i64 = -185;
 /// The result itself, when it is the array.
-pub const KEEP_ARRAY_LOOK: i64 = -167;
+pub const KEEP_ARRAY_LOOK: i64 = -186;
 /// `array_key_exists('<text>' . $number, $array)`, from the text, the
 /// number and the array, with no string made; `null` when the number is
 /// none.
-pub const JOINED_KEY_LOOK: i64 = -168;
-const LAST_ARRAY_FUNCTION: i64 = JOINED_KEY_LOOK;
+pub const JOINED_KEY_LOOK: i64 = -187;
+/// `array_merge($array, [...])` and `array_replace($array, [...])`, where
+/// the elements of the arrays after the first are written in the call, as
+/// changes of what the result takes the place of
+/// (`quick_builds.rs`: `join_written_items`): the array and the elements are given one after
+/// the other, and no array is made of those. Each gives `true`, or `null`,
+/// with nothing done, when it can't tell; the function is then called. No
+/// name finds them. The first is for values with no key; the others have a
+/// key before each value.
+pub const MERGE_LISTED_JOIN: i64 = -188;
+pub const MERGE_KEYED_JOIN: i64 = -189;
+pub const REPLACE_KEYED_JOIN: i64 = -190;
+/// Takes the array out of one place of another one, for an array written
+/// in the script inside the one that is written over
+/// (`ArrayValue::take_inner_array`): as the joins above, but that the
+/// value it reads is a variable's, which keeps the rest. No name finds it.
+pub const TAKE_INNER_FUNCTION: i64 = -191;
+const LAST_ARRAY_FUNCTION: i64 = TAKE_INNER_FUNCTION;
+/// PHP's functions that print a value or make a string from a format
+/// (epic 20, story 2), from this number down: all are in
+/// `text_functions.rs`. A call has them as it has those on arrays.
+pub const FIRST_TEXT_FUNCTION: i64 = DUMP_VALUE_FUNCTION;
+pub const DUMP_VALUE_FUNCTION: i64 = -192;
+pub const PRINT_VALUE_FUNCTION: i64 = -193;
+pub const EXPORT_VALUE_FUNCTION: i64 = -194;
+pub const PRINT_FORMAT_FUNCTION: i64 = -195;
+pub const FORMAT_TEXT_FUNCTION: i64 = -196;
+pub const PRINT_LIST_FUNCTION: i64 = -197;
+pub const FORMAT_LIST_FUNCTION: i64 = -198;
+pub const FORMAT_NUMBER_FUNCTION: i64 = -199;
+pub const SCAN_TEXT_FUNCTION: i64 = -200;
+/// `sscanf` with variables: it gets the string, the format and how many
+/// they are, and gives an array of what `sscanf` gives and of what each
+/// variable gets. No name finds it.
+pub const SCAN_VARIABLES_FUNCTION: i64 = -201;
+/// PHP's functions that measure, compare, search and cut a string (epic 20,
+/// story 3), from this number down: all are in `text_parts.rs`.
+pub const FIRST_PART_FUNCTION: i64 = TEXT_LENGTH_FUNCTION;
+pub const TEXT_LENGTH_FUNCTION: i64 = -202;
+pub const CUT_TEXT_FUNCTION: i64 = -203;
+pub const FIND_TEXT_FUNCTION: i64 = -204;
+pub const HOLDS_TEXT_FUNCTION: i64 = -205;
+pub const STARTS_TEXT_FUNCTION: i64 = -206;
+pub const CUT_FOUND_FUNCTION: i64 = -207;
+pub const ENDS_TEXT_FUNCTION: i64 = -208;
+pub const FIND_ANY_CASE_FUNCTION: i64 = -209;
+pub const FIND_LAST_FUNCTION: i64 = -210;
+pub const FIND_LAST_ANY_CASE_FUNCTION: i64 = -211;
+pub const CUT_FOUND_ALIAS_FUNCTION: i64 = -212;
+pub const CUT_ANY_CASE_FUNCTION: i64 = -213;
+pub const CUT_LAST_FUNCTION: i64 = -214;
+pub const COMPARE_TEXTS_FUNCTION: i64 = -215;
+pub const COMPARE_STARTS_FUNCTION: i64 = -216;
+pub const COMPARE_ANY_CASE_FUNCTION: i64 = -217;
+pub const COMPARE_STARTS_ANY_CASE_FUNCTION: i64 = -218;
+pub const COLLATE_FUNCTION: i64 = -219;
+pub const COMPARE_NATURALLY_FUNCTION: i64 = -220;
+pub const COMPARE_NATURALLY_ANY_CASE_FUNCTION: i64 = -221;
+pub const COMPARE_PART_FUNCTION: i64 = -222;
+pub const COUNT_FOUND_FUNCTION: i64 = -223;
+pub const REPLACE_PART_FUNCTION: i64 = -224;
+pub const COUNT_START_IN_FUNCTION: i64 = -225;
+pub const COUNT_START_OUT_FUNCTION: i64 = -226;
+pub const CUT_AT_ANY_FUNCTION: i64 = -227;
+pub const READ_TOKEN_FUNCTION: i64 = -228;
+pub const COUNT_WORDS_FUNCTION: i64 = -229;
+pub const COUNT_BYTES_FUNCTION: i64 = -230;
+pub const READ_BYTE_FUNCTION: i64 = -231;
+pub const CREATE_BYTE_FUNCTION: i64 = -232;
+pub const COMPARE_VERSIONS_FUNCTION: i64 = -233;
+/// PHP's functions that change a string (epic 20, story 4): `text_changes.rs`
+/// has them.
+pub const FIRST_CHANGE_FUNCTION: i64 = TRIM_BOTH_FUNCTION;
+pub const TRIM_BOTH_FUNCTION: i64 = -234;
+pub const JOIN_ITEMS_FUNCTION: i64 = -235;
+pub const TRANSLATE_TEXT_FUNCTION: i64 = -236;
+pub const REPLACE_TEXTS_FUNCTION: i64 = -237;
+pub const TRIM_START_FUNCTION: i64 = -238;
+pub const TRIM_END_FUNCTION: i64 = -239;
+pub const TRIM_END_ALIAS_FUNCTION: i64 = -240;
+pub const REPLACE_ANY_CASE_FUNCTION: i64 = -241;
+pub const PAD_TEXT_FUNCTION: i64 = -242;
+pub const REPEAT_TEXT_FUNCTION: i64 = -243;
+pub const REVERSE_TEXT_FUNCTION: i64 = -244;
+pub const LOWER_TEXT_FUNCTION: i64 = -245;
+pub const UPPER_TEXT_FUNCTION: i64 = -246;
+pub const UPPER_FIRST_FUNCTION: i64 = -247;
+pub const LOWER_FIRST_FUNCTION: i64 = -248;
+pub const UPPER_WORDS_FUNCTION: i64 = -249;
+pub const WRAP_WORDS_FUNCTION: i64 = -250;
+pub const BREAK_LINES_FUNCTION: i64 = -251;
+pub const SPLIT_CHUNKS_FUNCTION: i64 = -252;
+pub const JOIN_ITEMS_ALIAS_FUNCTION: i64 = -253;
+pub const SPLIT_TEXT_FUNCTION: i64 = -254;
+pub const LIST_PIECES_FUNCTION: i64 = -255;
+pub const SHUFFLE_TEXT_FUNCTION: i64 = -256;
+pub const INCREMENT_TEXT_FUNCTION: i64 = -257;
+pub const DECREMENT_TEXT_FUNCTION: i64 = -258;
+pub const COUNT_ALIKE_FUNCTION: i64 = -259;
+pub const MEASURE_DISTANCE_FUNCTION: i64 = -260;
+pub const SOUND_CODE_FUNCTION: i64 = -261;
+pub const PHONE_CODE_FUNCTION: i64 = -262;
+pub const ROTATE_LETTERS_FUNCTION: i64 = -263;
+pub const REORDER_HEBREW_FUNCTION: i64 = -264;
+pub const STRIP_TAGS_FUNCTION: i64 = -265;
+pub const READ_FIELDS_FUNCTION: i64 = -266;
+/// `str_replace` and `str_ireplace` with a variable for how many they
+/// replaced, and `similar_text` with one for the percentage. They get that
+/// variable's value as the last one, for a stack trace, and give an array of
+/// what the function gives and of what the variable gets. No name finds them.
+pub const COUNT_REPLACED_FUNCTION: i64 = -267;
+pub const COUNT_REPLACED_ANY_CASE_FUNCTION: i64 = -268;
+pub const MEASURE_ALIKE_FUNCTION: i64 = -269;
+const LAST_CHANGE_FUNCTION: i64 = MEASURE_ALIKE_FUNCTION;
+/// The first six of story 3 and the first four of story 4 where the script
+/// names the function itself, in the same order: PHP has instructions for
+/// these calls. They read a variable only once all the values are worked
+/// out, and show the values in an error as they were given; that of `strlen`
+/// shows no call. No name finds them.
+pub const NAMED_TEXT_LENGTH_FUNCTION: i64 = -270;
+pub const NAMED_CUT_TEXT_FUNCTION: i64 = -271;
+pub const NAMED_FIND_TEXT_FUNCTION: i64 = -272;
+pub const NAMED_HOLDS_TEXT_FUNCTION: i64 = -273;
+pub const NAMED_STARTS_TEXT_FUNCTION: i64 = -274;
+pub const NAMED_CUT_FOUND_FUNCTION: i64 = -275;
+pub const NAMED_TRIM_BOTH_FUNCTION: i64 = -276;
+pub const NAMED_JOIN_ITEMS_FUNCTION: i64 = -277;
+pub const NAMED_TRANSLATE_TEXT_FUNCTION: i64 = -278;
+pub const NAMED_REPLACE_TEXTS_FUNCTION: i64 = -279;
+/// How many those are. After them they are once more, for a call with a
+/// variable that has no value: PHP shows no call in an error then.
+const NAMED_PART_COUNT: i64 = NAMED_TEXT_LENGTH_FUNCTION - NAMED_REPLACE_TEXTS_FUNCTION + 1;
+/// How many of them are of story 3.
+const NAMED_LOOK_COUNT: i64 = NAMED_TEXT_LENGTH_FUNCTION - NAMED_CUT_FOUND_FUNCTION + 1;
+const LAST_PART_FUNCTION: i64 = NAMED_REPLACE_TEXTS_FUNCTION - NAMED_PART_COUNT;
+#[cfg(not(nphp_lacks_numbers))]
+const LAST_NAMED_FUNCTION: i64 = LAST_PART_FUNCTION;
+/// The runtime every program carries calls no function on numbers, nor one
+/// after those: their pieces have their names.
+#[cfg(nphp_lacks_numbers)]
+const LAST_NAMED_FUNCTION: i64 = FIRST_NUMBER_FUNCTION + 1;
 pub const CURRENT_FUNCTION: i64 = -36;
 /// `pos`, the same as `current`.
 pub const POSITION_FUNCTION: i64 = -37;
@@ -3665,8 +4073,7 @@ impl PointerUse {
     /// PHP's warning when `call_user_func` gives an array to a function
     /// that takes it by reference.
     pub fn write_value_warning(self, message_writer: &mut impl Write) -> core::fmt::Result {
-        self.find_spot().write_start(message_writer)?;
-        message_writer.write_str(" must be passed by reference, value given")
+        write_value_warning(self.find_spot(), message_writer)
     }
 
     /// A call of one that moves the pointer by a name in a variable: PHP
@@ -3681,6 +4088,51 @@ impl PointerUse {
     }
 }
 
+/// PHP's warning when `call_user_func` gives a value to a function that
+/// takes a variable by reference.
+pub fn write_value_warning(
+    argument_spot: ArgumentSpot,
+    message_writer: &mut impl Write,
+) -> core::fmt::Result {
+    argument_spot.write_start(message_writer)?;
+    message_writer.write_str(" must be passed by reference, value given")
+}
+
+/// PHP's error for a call of a function that changes an array by a name in
+/// a variable: it gives it the variable itself there too, which nphp can't
+/// yet.
+#[cold]
+fn refuse_change_name(function_number: i64) -> FunctionFailure<'static> {
+    FunctionFailure::MissingForm(match function_number {
+        PUSH_VALUES_FUNCTION => "array_push() called by a name in a variable",
+        POP_VALUE_FUNCTION => "array_pop() called by a name in a variable",
+        SHIFT_VALUE_FUNCTION => "array_shift() called by a name in a variable",
+        UNSHIFT_VALUES_FUNCTION => "array_unshift() called by a name in a variable",
+        _ => "array_splice() called by a name in a variable",
+    })
+}
+
+/// The error of a function that changes a variable it is given, called by a
+/// name that is found while the script runs: PHP gives it the variable
+/// itself there too, which nphp can't yet.
+pub fn find_dynamic_refusal(
+    function_number: i64,
+    find_kind: FindKind,
+) -> Option<FunctionFailure<'static>> {
+    if function_number == SET_TYPE_FUNCTION {
+        let is_check = matches!(find_kind, FindKind::ExistsCheck | FindKind::CallableCheck);
+        return (!is_check).then_some(FunctionFailure::MissingForm(
+            "settype() called by a name in a variable, or by another function",
+        ));
+    }
+    if is_changing_function(function_number) && find_kind == FindKind::VariableCall {
+        return Some(refuse_change_name(function_number));
+    }
+    PointerUse::find_use(function_number)
+        .filter(|pointer_use| find_kind == FindKind::VariableCall && pointer_use.is_moving())
+        .map(PointerUse::refuse_dynamic_call)
+}
+
 /// Not a function: what compiler mode's runtime gives back once it has
 /// worked out what a call of one of nphp's own functions gives.
 #[allow(dead_code)]
@@ -3693,7 +4145,7 @@ pub const EVAL_FUNCTION_BASE: i64 = 1 << 40;
 
 /// The names of nphp's own functions, in lower case, with what a call by
 /// name finds.
-pub const OWN_FUNCTION_ITEMS: [(&str, i64); 103] = [
+pub const OWN_FUNCTION_ITEMS: [(&str, i64); 219] = [
     ("rand", RAND_FUNCTION),
     ("function_exists", EXISTS_FUNCTION),
     ("is_callable", CALLABLE_FUNCTION),
@@ -3780,6 +4232,103 @@ pub const OWN_FUNCTION_ITEMS: [(&str, i64); 103] = [
     ("getrandmax", LARGEST_RAND_FUNCTION),
     ("mt_getrandmax", LARGEST_MERSENNE_FUNCTION),
     ("lcg_value", COMBINED_FRACTION_FUNCTION),
+    ("is_array", IS_ARRAY_FUNCTION),
+    ("is_bool", IS_BOOL_FUNCTION),
+    ("is_double", IS_DOUBLE_FUNCTION),
+    ("is_float", IS_FLOAT_FUNCTION),
+    ("is_int", IS_INT_FUNCTION),
+    ("is_integer", IS_INTEGER_FUNCTION),
+    ("is_long", IS_LONG_FUNCTION),
+    ("is_null", IS_NULL_FUNCTION),
+    ("is_numeric", IS_NUMERIC_FUNCTION),
+    ("is_object", IS_OBJECT_FUNCTION),
+    ("is_resource", IS_RESOURCE_FUNCTION),
+    ("is_scalar", IS_SCALAR_FUNCTION),
+    ("is_string", IS_STRING_FUNCTION),
+    ("is_countable", IS_COUNTABLE_FUNCTION),
+    ("is_iterable", IS_ITERABLE_FUNCTION),
+    ("gettype", GET_TYPE_FUNCTION),
+    ("get_debug_type", GET_DEBUG_TYPE_FUNCTION),
+    ("intval", INTEGER_VALUE_FUNCTION),
+    ("floatval", FLOAT_VALUE_FUNCTION),
+    ("doubleval", DOUBLE_VALUE_FUNCTION),
+    ("boolval", BOOLEAN_VALUE_FUNCTION),
+    ("strval", TEXT_VALUE_FUNCTION),
+    ("settype", SET_TYPE_FUNCTION),
+    ("var_dump", DUMP_VALUE_FUNCTION),
+    ("print_r", PRINT_VALUE_FUNCTION),
+    ("var_export", EXPORT_VALUE_FUNCTION),
+    ("printf", PRINT_FORMAT_FUNCTION),
+    ("sprintf", FORMAT_TEXT_FUNCTION),
+    ("vprintf", PRINT_LIST_FUNCTION),
+    ("vsprintf", FORMAT_LIST_FUNCTION),
+    ("number_format", FORMAT_NUMBER_FUNCTION),
+    ("sscanf", SCAN_TEXT_FUNCTION),
+    ("strlen", TEXT_LENGTH_FUNCTION),
+    ("substr", CUT_TEXT_FUNCTION),
+    ("strpos", FIND_TEXT_FUNCTION),
+    ("str_contains", HOLDS_TEXT_FUNCTION),
+    ("str_starts_with", STARTS_TEXT_FUNCTION),
+    ("strstr", CUT_FOUND_FUNCTION),
+    ("str_ends_with", ENDS_TEXT_FUNCTION),
+    ("stripos", FIND_ANY_CASE_FUNCTION),
+    ("strrpos", FIND_LAST_FUNCTION),
+    ("strripos", FIND_LAST_ANY_CASE_FUNCTION),
+    ("strchr", CUT_FOUND_ALIAS_FUNCTION),
+    ("stristr", CUT_ANY_CASE_FUNCTION),
+    ("strrchr", CUT_LAST_FUNCTION),
+    ("strcmp", COMPARE_TEXTS_FUNCTION),
+    ("strncmp", COMPARE_STARTS_FUNCTION),
+    ("strcasecmp", COMPARE_ANY_CASE_FUNCTION),
+    ("strncasecmp", COMPARE_STARTS_ANY_CASE_FUNCTION),
+    ("strcoll", COLLATE_FUNCTION),
+    ("strnatcmp", COMPARE_NATURALLY_FUNCTION),
+    ("strnatcasecmp", COMPARE_NATURALLY_ANY_CASE_FUNCTION),
+    ("substr_compare", COMPARE_PART_FUNCTION),
+    ("substr_count", COUNT_FOUND_FUNCTION),
+    ("substr_replace", REPLACE_PART_FUNCTION),
+    ("strspn", COUNT_START_IN_FUNCTION),
+    ("strcspn", COUNT_START_OUT_FUNCTION),
+    ("strpbrk", CUT_AT_ANY_FUNCTION),
+    ("strtok", READ_TOKEN_FUNCTION),
+    ("str_word_count", COUNT_WORDS_FUNCTION),
+    ("count_chars", COUNT_BYTES_FUNCTION),
+    ("ord", READ_BYTE_FUNCTION),
+    ("chr", CREATE_BYTE_FUNCTION),
+    ("version_compare", COMPARE_VERSIONS_FUNCTION),
+    ("trim", TRIM_BOTH_FUNCTION),
+    ("implode", JOIN_ITEMS_FUNCTION),
+    ("strtr", TRANSLATE_TEXT_FUNCTION),
+    ("str_replace", REPLACE_TEXTS_FUNCTION),
+    ("ltrim", TRIM_START_FUNCTION),
+    ("rtrim", TRIM_END_FUNCTION),
+    ("chop", TRIM_END_ALIAS_FUNCTION),
+    ("str_ireplace", REPLACE_ANY_CASE_FUNCTION),
+    ("str_pad", PAD_TEXT_FUNCTION),
+    ("str_repeat", REPEAT_TEXT_FUNCTION),
+    ("strrev", REVERSE_TEXT_FUNCTION),
+    ("strtolower", LOWER_TEXT_FUNCTION),
+    ("strtoupper", UPPER_TEXT_FUNCTION),
+    ("ucfirst", UPPER_FIRST_FUNCTION),
+    ("lcfirst", LOWER_FIRST_FUNCTION),
+    ("ucwords", UPPER_WORDS_FUNCTION),
+    ("wordwrap", WRAP_WORDS_FUNCTION),
+    ("nl2br", BREAK_LINES_FUNCTION),
+    ("chunk_split", SPLIT_CHUNKS_FUNCTION),
+    ("join", JOIN_ITEMS_ALIAS_FUNCTION),
+    ("explode", SPLIT_TEXT_FUNCTION),
+    ("str_split", LIST_PIECES_FUNCTION),
+    ("str_shuffle", SHUFFLE_TEXT_FUNCTION),
+    ("str_increment", INCREMENT_TEXT_FUNCTION),
+    ("str_decrement", DECREMENT_TEXT_FUNCTION),
+    ("similar_text", COUNT_ALIKE_FUNCTION),
+    ("levenshtein", MEASURE_DISTANCE_FUNCTION),
+    ("soundex", SOUND_CODE_FUNCTION),
+    ("metaphone", PHONE_CODE_FUNCTION),
+    ("str_rot13", ROTATE_LETTERS_FUNCTION),
+    ("hebrev", REORDER_HEBREW_FUNCTION),
+    ("strip_tags", STRIP_TAGS_FUNCTION),
+    ("str_getcsv", READ_FIELDS_FUNCTION),
     ("in_array", IN_ARRAY_FUNCTION),
     ("array_search", SEARCH_FUNCTION),
     ("array_key_exists", HAS_KEY_FUNCTION),
@@ -3797,6 +4346,25 @@ pub const OWN_FUNCTION_ITEMS: [(&str, i64); 103] = [
     ("array_column", COLUMN_FUNCTION),
     ("array_rand", PICK_KEYS_FUNCTION),
     ("range", RANGE_FUNCTION),
+    ("array_merge", MERGE_FUNCTION),
+    ("array_merge_recursive", MERGE_DEEP_FUNCTION),
+    ("array_replace", REPLACE_ITEMS_FUNCTION),
+    ("array_replace_recursive", REPLACE_DEEP_FUNCTION),
+    ("array_combine", COMBINE_FUNCTION),
+    ("array_fill", FILL_LIST_FUNCTION),
+    ("array_fill_keys", FILL_KEYS_FUNCTION),
+    ("array_pad", PAD_ARRAY_FUNCTION),
+    ("array_flip", FLIP_ARRAY_FUNCTION),
+    ("array_slice", SLICE_ARRAY_FUNCTION),
+    ("array_chunk", CHUNK_ARRAY_FUNCTION),
+    ("array_reverse", REVERSE_ARRAY_FUNCTION),
+    ("array_unique", UNIQUE_VALUES_FUNCTION),
+    ("array_change_key_case", CHANGE_CASE_FUNCTION),
+    ("array_push", PUSH_VALUES_FUNCTION),
+    ("array_pop", POP_VALUE_FUNCTION),
+    ("array_shift", SHIFT_VALUE_FUNCTION),
+    ("array_unshift", UNSHIFT_VALUES_FUNCTION),
+    ("array_splice", SPLICE_ARRAY_FUNCTION),
 ];
 
 /// A parameter of one of nphp's own functions, as PHP names it.
@@ -3830,8 +4398,7 @@ pub enum OwnDefault {
     FalseValue,
     TrueValue,
     IntegerNumber(i64),
-    /// A string with no bytes.
-    EmptyText,
+    TextBytes(&'static [u8]),
     /// `...$args`: any number of values, and those whose names no
     /// parameter has.
     RestValues,
@@ -3845,7 +4412,7 @@ impl OwnDefault {
             OwnDefault::NullValue => Some(ValueView::NullValue),
             OwnDefault::FalseValue => Some(ValueView::BooleanValue(false)),
             OwnDefault::TrueValue => Some(ValueView::BooleanValue(true)),
-            OwnDefault::EmptyText => Some(ValueView::TextBytes(b"")),
+            OwnDefault::TextBytes(text_bytes) => Some(ValueView::TextBytes(text_bytes)),
             OwnDefault::IntegerNumber(integer_value) => {
                 Some(ValueView::IntegerNumber(integer_value))
             }
@@ -4050,7 +4617,7 @@ pub fn list_own_parameters(function_number: i64) -> &'static [OwnParameter] {
                     OwnParameter::create_parameter("array", OwnDefault::MustPass),
                     // `EXTR_OVERWRITE`.
                     OwnParameter::create_parameter("flags", OwnDefault::IntegerNumber(0)),
-                    OwnParameter::create_parameter("prefix", OwnDefault::EmptyText),
+                    OwnParameter::create_parameter("prefix", OwnDefault::TextBytes(b"")),
                 ]
             }
         }
@@ -4127,6 +4694,30 @@ pub fn list_own_parameters(function_number: i64) -> &'static [OwnParameter] {
                 ]
             }
         }
+        INTEGER_VALUE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("value", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("base", OwnDefault::IntegerNumber(10)),
+                ]
+            }
+        }
+        SET_TYPE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("var", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("type", OwnDefault::MustPass),
+                ]
+            }
+        }
+        TEXT_VALUE_FUNCTION..=FIRST_TYPE_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "value",
+                    OwnDefault::MustPass,
+                )]
+            }
+        }
         LEAST_FUNCTION | GREATEST_FUNCTION => {
             const {
                 &[
@@ -4192,6 +4783,415 @@ pub fn list_own_parameters(function_number: i64) -> &'static [OwnParameter] {
                 )]
             }
         }
+        DUMP_VALUE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("value", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("values", OwnDefault::RestValues),
+                ]
+            }
+        }
+        PRINT_VALUE_FUNCTION | EXPORT_VALUE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("value", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("return", OwnDefault::FalseValue),
+                ]
+            }
+        }
+        PRINT_FORMAT_FUNCTION | FORMAT_TEXT_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("format", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("values", OwnDefault::RestValues),
+                ]
+            }
+        }
+        PRINT_LIST_FUNCTION | FORMAT_LIST_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("format", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("values", OwnDefault::MustPass),
+                ]
+            }
+        }
+        FORMAT_NUMBER_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("num", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("decimals", OwnDefault::IntegerNumber(0)),
+                    // `null` is as good as the default there.
+                    OwnParameter::create_parameter("decimal_separator", OwnDefault::NullValue),
+                    OwnParameter::create_parameter("thousands_separator", OwnDefault::NullValue),
+                ]
+            }
+        }
+        SCAN_TEXT_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("format", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("vars", OwnDefault::RestValues),
+                ]
+            }
+        }
+        TEXT_LENGTH_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "string",
+                    OwnDefault::MustPass,
+                )]
+            }
+        }
+        CUT_TEXT_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("offset", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("length", OwnDefault::NullValue),
+                ]
+            }
+        }
+        FIND_TEXT_FUNCTION
+        | FIND_ANY_CASE_FUNCTION
+        | FIND_LAST_FUNCTION
+        | FIND_LAST_ANY_CASE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("haystack", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("needle", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("offset", OwnDefault::IntegerNumber(0)),
+                ]
+            }
+        }
+        HOLDS_TEXT_FUNCTION | STARTS_TEXT_FUNCTION | ENDS_TEXT_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("haystack", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("needle", OwnDefault::MustPass),
+                ]
+            }
+        }
+        CUT_FOUND_FUNCTION
+        | CUT_FOUND_ALIAS_FUNCTION
+        | CUT_ANY_CASE_FUNCTION
+        | CUT_LAST_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("haystack", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("needle", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("before_needle", OwnDefault::FalseValue),
+                ]
+            }
+        }
+        COMPARE_TEXTS_FUNCTION
+        | COMPARE_ANY_CASE_FUNCTION
+        | COLLATE_FUNCTION
+        | COMPARE_NATURALLY_FUNCTION
+        | COMPARE_NATURALLY_ANY_CASE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string1", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("string2", OwnDefault::MustPass),
+                ]
+            }
+        }
+        COMPARE_STARTS_FUNCTION | COMPARE_STARTS_ANY_CASE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string1", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("string2", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("length", OwnDefault::MustPass),
+                ]
+            }
+        }
+        COMPARE_PART_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("haystack", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("needle", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("offset", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("length", OwnDefault::NullValue),
+                    OwnParameter::create_parameter("case_insensitive", OwnDefault::FalseValue),
+                ]
+            }
+        }
+        COUNT_FOUND_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("haystack", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("needle", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("offset", OwnDefault::IntegerNumber(0)),
+                    OwnParameter::create_parameter("length", OwnDefault::NullValue),
+                ]
+            }
+        }
+        REPLACE_PART_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("replace", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("offset", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("length", OwnDefault::NullValue),
+                ]
+            }
+        }
+        COUNT_START_IN_FUNCTION | COUNT_START_OUT_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("characters", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("offset", OwnDefault::IntegerNumber(0)),
+                    OwnParameter::create_parameter("length", OwnDefault::NullValue),
+                ]
+            }
+        }
+        CUT_AT_ANY_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("characters", OwnDefault::MustPass),
+                ]
+            }
+        }
+        READ_TOKEN_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("token", OwnDefault::NullValue),
+                ]
+            }
+        }
+        COUNT_WORDS_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("format", OwnDefault::IntegerNumber(0)),
+                    OwnParameter::create_parameter("characters", OwnDefault::NullValue),
+                ]
+            }
+        }
+        COUNT_BYTES_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("mode", OwnDefault::IntegerNumber(0)),
+                ]
+            }
+        }
+        READ_BYTE_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "character",
+                    OwnDefault::MustPass,
+                )]
+            }
+        }
+        CREATE_BYTE_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "codepoint",
+                    OwnDefault::MustPass,
+                )]
+            }
+        }
+        COMPARE_VERSIONS_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("version1", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("version2", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("operator", OwnDefault::NullValue),
+                ]
+            }
+        }
+        TRIM_BOTH_FUNCTION | TRIM_START_FUNCTION | TRIM_END_FUNCTION | TRIM_END_ALIAS_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter(
+                        "characters",
+                        OwnDefault::TextBytes(b" \n\r\t\x0B\0"),
+                    ),
+                ]
+            }
+        }
+        JOIN_ITEMS_FUNCTION | JOIN_ITEMS_ALIAS_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("separator", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("array", OwnDefault::NullValue),
+                ]
+            }
+        }
+        TRANSLATE_TEXT_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("from", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("to", OwnDefault::NullValue),
+                ]
+            }
+        }
+        REPLACE_TEXTS_FUNCTION | REPLACE_ANY_CASE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("search", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("replace", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("subject", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("count", OwnDefault::NullValue),
+                ]
+            }
+        }
+        PAD_TEXT_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("length", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("pad_string", OwnDefault::TextBytes(b" ")),
+                    OwnParameter::create_parameter("pad_type", OwnDefault::IntegerNumber(1)),
+                ]
+            }
+        }
+        REPEAT_TEXT_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("times", OwnDefault::MustPass),
+                ]
+            }
+        }
+        REVERSE_TEXT_FUNCTION
+        | LOWER_TEXT_FUNCTION
+        | UPPER_TEXT_FUNCTION
+        | UPPER_FIRST_FUNCTION
+        | LOWER_FIRST_FUNCTION
+        | SHUFFLE_TEXT_FUNCTION
+        | INCREMENT_TEXT_FUNCTION
+        | DECREMENT_TEXT_FUNCTION
+        | SOUND_CODE_FUNCTION
+        | ROTATE_LETTERS_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "string",
+                    OwnDefault::MustPass,
+                )]
+            }
+        }
+        UPPER_WORDS_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter(
+                        "separators",
+                        OwnDefault::TextBytes(b" \t\r\n\x0C\x0B"),
+                    ),
+                ]
+            }
+        }
+        WRAP_WORDS_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("width", OwnDefault::IntegerNumber(75)),
+                    OwnParameter::create_parameter("break", OwnDefault::TextBytes(b"\n")),
+                    OwnParameter::create_parameter("cut_long_words", OwnDefault::FalseValue),
+                ]
+            }
+        }
+        BREAK_LINES_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("use_xhtml", OwnDefault::TrueValue),
+                ]
+            }
+        }
+        SPLIT_CHUNKS_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("length", OwnDefault::IntegerNumber(76)),
+                    OwnParameter::create_parameter("separator", OwnDefault::TextBytes(b"\r\n")),
+                ]
+            }
+        }
+        SPLIT_TEXT_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("separator", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("limit", OwnDefault::IntegerNumber(i64::MAX)),
+                ]
+            }
+        }
+        LIST_PIECES_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("length", OwnDefault::IntegerNumber(1)),
+                ]
+            }
+        }
+        COUNT_ALIKE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string1", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("string2", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("percent", OwnDefault::NullValue),
+                ]
+            }
+        }
+        MEASURE_DISTANCE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string1", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("string2", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("insertion_cost", OwnDefault::IntegerNumber(1)),
+                    OwnParameter::create_parameter(
+                        "replacement_cost",
+                        OwnDefault::IntegerNumber(1),
+                    ),
+                    OwnParameter::create_parameter("deletion_cost", OwnDefault::IntegerNumber(1)),
+                ]
+            }
+        }
+        PHONE_CODE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("max_phonemes", OwnDefault::IntegerNumber(0)),
+                ]
+            }
+        }
+        REORDER_HEBREW_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter(
+                        "max_chars_per_line",
+                        OwnDefault::IntegerNumber(0),
+                    ),
+                ]
+            }
+        }
+        STRIP_TAGS_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("allowed_tags", OwnDefault::NullValue),
+                ]
+            }
+        }
+        READ_FIELDS_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("string", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("separator", OwnDefault::TextBytes(b",")),
+                    OwnParameter::create_parameter("enclosure", OwnDefault::TextBytes(b"\"")),
+                    OwnParameter::create_parameter("escape", OwnDefault::TextBytes(b"\\")),
+                ]
+            }
+        }
         IN_ARRAY_FUNCTION | SEARCH_FUNCTION => {
             const {
                 &[
@@ -4226,7 +5226,10 @@ pub fn list_own_parameters(function_number: i64) -> &'static [OwnParameter] {
         | IS_LIST_FUNCTION
         | COUNT_VALUES_FUNCTION
         | SUM_FUNCTION
-        | PRODUCT_FUNCTION => {
+        | PRODUCT_FUNCTION
+        | FLIP_ARRAY_FUNCTION
+        | POP_VALUE_FUNCTION
+        | SHIFT_VALUE_FUNCTION => {
             const {
                 &[OwnParameter::create_parameter(
                     "array",
@@ -4248,6 +5251,118 @@ pub fn list_own_parameters(function_number: i64) -> &'static [OwnParameter] {
                 &[
                     OwnParameter::create_parameter("array", OwnDefault::MustPass),
                     OwnParameter::create_parameter("num", OwnDefault::IntegerNumber(1)),
+                ]
+            }
+        }
+        MERGE_FUNCTION | MERGE_DEEP_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "arrays",
+                    OwnDefault::RestValues,
+                )]
+            }
+        }
+        REPLACE_ITEMS_FUNCTION | REPLACE_DEEP_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("replacements", OwnDefault::RestValues),
+                ]
+            }
+        }
+        COMBINE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("keys", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("values", OwnDefault::MustPass),
+                ]
+            }
+        }
+        FILL_LIST_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("start_index", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("count", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("value", OwnDefault::MustPass),
+                ]
+            }
+        }
+        FILL_KEYS_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("keys", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("value", OwnDefault::MustPass),
+                ]
+            }
+        }
+        PAD_ARRAY_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("length", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("value", OwnDefault::MustPass),
+                ]
+            }
+        }
+        SLICE_ARRAY_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("offset", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("length", OwnDefault::NullValue),
+                    OwnParameter::create_parameter("preserve_keys", OwnDefault::FalseValue),
+                ]
+            }
+        }
+        CHUNK_ARRAY_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("length", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("preserve_keys", OwnDefault::FalseValue),
+                ]
+            }
+        }
+        REVERSE_ARRAY_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("preserve_keys", OwnDefault::FalseValue),
+                ]
+            }
+        }
+        UNIQUE_VALUES_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("flags", OwnDefault::IntegerNumber(2)),
+                ]
+            }
+        }
+        CHANGE_CASE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("case", OwnDefault::IntegerNumber(0)),
+                ]
+            }
+        }
+        PUSH_VALUES_FUNCTION | UNSHIFT_VALUES_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("values", OwnDefault::RestValues),
+                ]
+            }
+        }
+        SPLICE_ARRAY_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("offset", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("length", OwnDefault::NullValue),
+                    // PHP says `[]`, which `null` is taken for.
+                    OwnParameter::create_parameter("replacement", OwnDefault::NullValue),
                 ]
             }
         }
@@ -4327,7 +5442,7 @@ pub static OWN_NAME_FILTER: NameFilter = NameFilter::create_from_items(&OWN_FUNC
 
 /// The names of [`OWN_FUNCTION_ITEMS`] one after the other, by their
 /// functions' numbers, and where each starts: a table of strings would
-/// take 2 KB of every compiled program, this one takes 260 bytes.
+/// take 2 KB of every compiled program, this one takes a few hundred bytes.
 static OWN_NAME_TEXT: [u8; join_own_names().0] = {
     let (text_length, joined_bytes, _) = join_own_names();
     let mut name_text = [0; join_own_names().0];
@@ -4352,6 +5467,30 @@ pub fn is_number_function(function_number: i64, argument_count: u32) -> bool {
         || (function_number == RAND_FUNCTION && argument_count != 2)
 }
 
+/// Whether a function is one for the handler of messages, or for
+/// settings, limits and memory in use, which interpreter mode does in a
+/// few steps.
+#[inline(always)]
+pub const fn is_handler_function(function_number: i64) -> bool {
+    matches!(
+        function_number,
+        SET_HANDLER_FUNCTION
+            | GET_HANDLER_FUNCTION
+            | RESTORE_HANDLER_FUNCTION
+            | TRIGGER_ERROR_FUNCTION
+            | USER_ERROR_FUNCTION
+            | INI_GET_FUNCTION
+            | INI_SET_FUNCTION
+            | INI_ALTER_FUNCTION
+            | INI_RESTORE_FUNCTION
+            | TIME_LIMIT_FUNCTION
+            | ERROR_REPORTING_FUNCTION
+            | PARSE_QUANTITY_FUNCTION
+            | MEMORY_USAGE_FUNCTION
+            | PEAK_USAGE_FUNCTION
+    )
+}
+
 /// Whether a function is one of `array_functions.rs`, which checks how
 /// many values it gets itself.
 #[inline]
@@ -4362,7 +5501,7 @@ pub fn is_array_function(function_number: i64) -> bool {
 /// Whether a function on arrays is one of the looks (`array_looks.rs`).
 #[inline(always)]
 pub const fn is_array_look(function_number: i64) -> bool {
-    matches!(function_number, LAST_ARRAY_FUNCTION..=PLAN_KEYS_LOOK)
+    matches!(function_number, JOINED_KEY_LOOK..=PLAN_KEYS_LOOK)
 }
 
 /// Whether a function on arrays gives a new array, which may take the block
@@ -4377,7 +5516,63 @@ pub const fn gives_new_array(function_number: i64) -> bool {
             | COLUMN_FUNCTION
             | PICK_KEYS_FUNCTION
             | RANGE_FUNCTION
+            | CHANGE_CASE_FUNCTION..=MERGE_FUNCTION
     )
+}
+
+/// Whether it is a join of an array with elements written in the call
+/// ([`MERGE_LISTED_JOIN`]).
+#[inline(always)]
+pub const fn is_written_join(function_number: i64) -> bool {
+    matches!(function_number, REPLACE_KEYED_JOIN..=MERGE_LISTED_JOIN)
+}
+
+/// Whether a function changes the array of the variable that is its first
+/// value (`array_push` and the others).
+#[inline(always)]
+pub const fn is_changing_function(function_number: i64) -> bool {
+    matches!(
+        function_number,
+        SPLICE_ARRAY_FUNCTION..=PUSH_VALUES_FUNCTION
+    )
+}
+
+/// Their names, in the order of their numbers, from
+/// [`PUSH_VALUES_FUNCTION`] down: one text, as a list of strings takes 16
+/// more bytes for each in the runtime every program carries.
+const CHANGING_NAME_TEXT: &str = "array_pusharray_poparray_shiftarray_unshiftarray_splice";
+
+/// Where each of them starts in that text, and where the last one ends.
+const CHANGING_NAME_STARTS: [u8; 6] = [0, 10, 19, 30, 43, 55];
+
+/// One of these names, by its place among them.
+fn find_changing_name(name_index: usize) -> Option<&'static str> {
+    let name_start = *CHANGING_NAME_STARTS.get(name_index)?;
+    let name_end = *CHANGING_NAME_STARTS.get(name_index + 1)?;
+    CHANGING_NAME_TEXT.get(usize::from(name_start)..usize::from(name_end))
+}
+
+/// The same by the function's name, in lower case.
+pub fn is_changing_name(lower_name: &str) -> bool {
+    (0..CHANGING_NAME_STARTS.len())
+        .any(|name_index| find_changing_name(name_index) == Some(lower_name))
+}
+
+/// PHP's Error for what is no variable, given to a function that takes one
+/// by reference.
+pub fn refuse_plain_value(function_number: i64) -> OperationFailure {
+    // The runtime every program carries has no other names of functions on
+    // arrays.
+    let changing_name = usize::try_from(PUSH_VALUES_FUNCTION - function_number)
+        .ok()
+        .and_then(find_changing_name);
+    OperationFailure::ValueByReference(ArgumentSpot {
+        function_name: changing_name
+            .or_else(|| find_own_name(function_number))
+            .unwrap_or("?"),
+        argument_number: 1,
+        parameter_name: "array",
+    })
 }
 
 /// The number of a function the script names itself where it calls it
@@ -4389,6 +5584,18 @@ pub fn find_named_number(function_number: i64, argument_count: u32) -> i64 {
         (GREATEST_FUNCTION, 2) => GREATEST_PAIR_FUNCTION,
         (HAS_KEY_FUNCTION, 2) => NAMED_KEY_FUNCTION,
         (IN_ARRAY_FUNCTION, 2 | 3) => NAMED_SEARCH_FUNCTION,
+        #[cfg(not(nphp_lacks_numbers))]
+        (TEXT_LENGTH_FUNCTION, 1)
+        | (CUT_TEXT_FUNCTION | FIND_TEXT_FUNCTION | CUT_FOUND_FUNCTION, 2 | 3)
+        | (HOLDS_TEXT_FUNCTION | STARTS_TEXT_FUNCTION, 2) => {
+            NAMED_TEXT_LENGTH_FUNCTION - (FIRST_PART_FUNCTION - function_number)
+        }
+        #[cfg(not(nphp_lacks_numbers))]
+        (TRIM_BOTH_FUNCTION | JOIN_ITEMS_FUNCTION, 1 | 2)
+        | (TRANSLATE_TEXT_FUNCTION, 2 | 3)
+        | (REPLACE_TEXTS_FUNCTION, 3) => {
+            NAMED_TRIM_BOTH_FUNCTION - (FIRST_CHANGE_FUNCTION - function_number)
+        }
         _ => function_number,
     }
 }
@@ -4401,7 +5608,15 @@ pub fn reads_values_late(function_number: i64) -> bool {
     matches!(
         function_number,
         LEAST_PAIR_FUNCTION | GREATEST_PAIR_FUNCTION | NAMED_KEY_FUNCTION | NAMED_SEARCH_FUNCTION
-    )
+    ) || is_named_part(function_number)
+}
+
+/// The number of one of nphp's own functions, by its name in lower case.
+pub fn find_own_number(lower_name: &str) -> Option<i64> {
+    OWN_FUNCTION_ITEMS
+        .iter()
+        .find(|(own_name, _)| *own_name == lower_name)
+        .map(|&(_, own_number)| own_number)
 }
 
 /// Whether PHP's stack traces show no call for a function's error or
@@ -4410,25 +5625,133 @@ pub fn reads_values_late(function_number: i64) -> bool {
 pub fn is_unshown_call(function_number: i64) -> bool {
     matches!(
         function_number,
-        NAMED_KEY_FUNCTION | UNSET_KEY_FUNCTION | UNSET_SEARCH_FUNCTION
+        NAMED_KEY_FUNCTION
+            | UNSET_KEY_FUNCTION
+            | UNSET_SEARCH_FUNCTION
+            | NAMED_TEXT_LENGTH_FUNCTION
+            | LAST_PART_FUNCTION..NAMED_REPLACE_TEXTS_FUNCTION
+    )
+}
+
+/// Whether a function gives a part of its first string, or a string that is
+/// often only cast or compared, as `(int) trim($text)`: compiled code does
+/// that with no string made of it (`runtime/texts_runtime.rs`).
+pub fn is_cut_part(function_number: i64) -> bool {
+    matches!(
+        find_part_number(function_number),
+        CUT_TEXT_FUNCTION
+            | CUT_FOUND_FUNCTION
+            | CUT_FOUND_ALIAS_FUNCTION
+            | CUT_ANY_CASE_FUNCTION
+            | CUT_LAST_FUNCTION
+            | CUT_AT_ANY_FUNCTION
+            | TRIM_BOTH_FUNCTION
+            | TRIM_START_FUNCTION
+            | TRIM_END_FUNCTION
+            | TRIM_END_ALIAS_FUNCTION
+            | REPLACE_TEXTS_FUNCTION
+            | PAD_TEXT_FUNCTION
+            | LOWER_TEXT_FUNCTION
+            | UPPER_TEXT_FUNCTION
+    )
+}
+
+/// Whether the function prints a value, formats one, or is one of
+/// `text_parts.rs`.
+#[inline]
+pub fn is_text_function(function_number: i64) -> bool {
+    (LAST_NAMED_FUNCTION..=FIRST_TEXT_FUNCTION).contains(&function_number)
+}
+
+/// Whether a function is one of `text_parts.rs`.
+#[inline(always)]
+pub const fn is_part_function(function_number: i64) -> bool {
+    matches!(function_number, LAST_PART_FUNCTION..=FIRST_PART_FUNCTION)
+}
+
+/// Whether it is one of them that the script names itself.
+#[inline(always)]
+pub const fn is_named_part(function_number: i64) -> bool {
+    matches!(
+        function_number,
+        LAST_PART_FUNCTION..=NAMED_TEXT_LENGTH_FUNCTION
+    )
+}
+
+/// The number of a call the script names, once a variable of it has no
+/// value.
+#[inline(always)]
+pub const fn find_unset_part(function_number: i64) -> i64 {
+    match function_number {
+        NAMED_REPLACE_TEXTS_FUNCTION..=NAMED_TEXT_LENGTH_FUNCTION => {
+            function_number - NAMED_PART_COUNT
+        }
+        _ => function_number,
+    }
+}
+
+/// The number of one of them that a name finds.
+#[inline(always)]
+pub const fn find_part_number(function_number: i64) -> i64 {
+    if !is_named_part(function_number) {
+        return function_number;
+    }
+    let named_index = (NAMED_TEXT_LENGTH_FUNCTION - function_number) % NAMED_PART_COUNT;
+    if named_index < NAMED_LOOK_COUNT {
+        FIRST_PART_FUNCTION - named_index
+    } else {
+        FIRST_CHANGE_FUNCTION - (named_index - NAMED_LOOK_COUNT)
+    }
+}
+
+/// Whether a function, by the number a name finds, is one of
+/// `text_changes.rs`.
+#[inline(always)]
+pub const fn is_change_function(part_number: i64) -> bool {
+    matches!(part_number, LAST_CHANGE_FUNCTION..=FIRST_CHANGE_FUNCTION)
+}
+
+/// The number of a function with a variable for a second result, for the one
+/// the script calls and how many values it gives; `None` for any other call.
+pub fn find_pair_number(function_number: i64, argument_count: usize) -> Option<i64> {
+    Some(match (function_number, argument_count) {
+        (REPLACE_TEXTS_FUNCTION, 4) => COUNT_REPLACED_FUNCTION,
+        (REPLACE_ANY_CASE_FUNCTION, 4) => COUNT_REPLACED_ANY_CASE_FUNCTION,
+        (COUNT_ALIKE_FUNCTION, 3) => MEASURE_ALIKE_FUNCTION,
+        _ => return None,
+    })
+}
+
+/// Whether a function is one a call has only by its number: it gives an
+/// array the call is taken apart from.
+#[inline(always)]
+pub const fn gives_results(function_number: i64) -> bool {
+    matches!(
+        function_number,
+        SCAN_VARIABLES_FUNCTION
+            | COUNT_REPLACED_FUNCTION
+            | COUNT_REPLACED_ANY_CASE_FUNCTION
+            | MEASURE_ALIKE_FUNCTION
     )
 }
 
 /// Whether a name in lower case is that of a function that checks how many
-/// values it gets itself: one on numbers or on arrays.
+/// values it gets itself: one on numbers, on arrays or that formats.
 pub fn is_checked_name(lower_name: &str) -> bool {
     lower_name == "rand"
         || OWN_FUNCTION_ITEMS.iter().any(|&(own_name, own_number)| {
             own_name == lower_name
-                && (is_number_function(own_number, 0) || is_array_function(own_number))
+                && (is_number_function(own_number, 0)
+                    || is_array_function(own_number)
+                    || is_text_function(own_number))
         })
 }
 
 /// What [`OWN_NAME_TEXT`] and [`OWN_NAME_STARTS`] are made from: the text's
 /// length, the text and the starts. A number with no function has an empty
 /// name.
-const fn join_own_names() -> (usize, [u8; 2048], [u16; OWN_START_COUNT]) {
-    let mut joined_bytes = [0; 2048];
+const fn join_own_names() -> (usize, [u8; 4096], [u16; OWN_START_COUNT]) {
+    let mut joined_bytes = [0; 4096];
     let mut name_starts = [0; OWN_START_COUNT];
     let mut text_length = 0;
     let mut name_index = 0;
@@ -4454,6 +5777,13 @@ const fn find_listed_name(function_number: i64) -> &'static str {
         GREATEST_PAIR_FUNCTION => return "max",
         NAMED_KEY_FUNCTION | UNSET_KEY_FUNCTION => return "array_key_exists",
         NAMED_SEARCH_FUNCTION | UNSET_SEARCH_FUNCTION => return "in_array",
+        SCAN_VARIABLES_FUNCTION => return "sscanf",
+        COUNT_REPLACED_FUNCTION => return "str_replace",
+        COUNT_REPLACED_ANY_CASE_FUNCTION => return "str_ireplace",
+        MEASURE_ALIKE_FUNCTION => return "similar_text",
+        _ if is_named_part(function_number) => {
+            return find_listed_name(find_part_number(function_number));
+        }
         _ => {}
     }
     // From the last one on: the last name listed for a number is its own.
@@ -4461,7 +5791,8 @@ const fn find_listed_name(function_number: i64) -> &'static str {
     while item_index > 0 {
         item_index -= 1;
         let (own_name, own_number) = OWN_FUNCTION_ITEMS[item_index];
-        assert!(own_number < 0 && own_number > -(OWN_START_COUNT as i64) + 1);
+        assert!(own_number < 0);
+        assert!(cfg!(nphp_lacks_numbers) || own_number >= LAST_NAMED_FUNCTION);
         if own_number == function_number {
             return own_name;
         }
@@ -4898,9 +6229,16 @@ pub enum FunctionFailure<'name> {
     /// A value of the right type that a number function refuses: what it
     /// must be.
     RefusedValue(ArgumentSpot, &'static str),
+    /// `strval` of an object.
+    ClosureText,
+    /// `settype` to "resource".
+    ResourceType,
     /// One of a function on arrays alone.
     #[cfg(not(nphp_lacks_arrays))]
     ArrayCall(ArrayCallFailure),
+    /// Of a function that formats a value.
+    #[cfg(not(nphp_lacks_texts))]
+    TextCall(TextCallFailure),
     /// `intdiv(PHP_INT_MIN, -1)`.
     WholeOverflow,
     /// `base_convert` of a number too large for a float: the new base.
@@ -4923,11 +6261,94 @@ pub enum FunctionFailure<'name> {
 /// Why a call of one of PHP's functions on arrays fails, but for what other
 /// functions' calls fail for too. The pieces of a compiled program that
 /// have none of these functions are built without it.
+/// The errors of PHP's functions that format a value (`text_functions.rs`).
+#[cfg(not(nphp_lacks_texts))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TextCallFailure {
+    /// ValueError with this message.
+    WrongFormat(&'static str),
+    /// `%y`, a letter PHP has no format for.
+    UnknownLetter(u8),
+    /// The same of `sscanf`.
+    UnknownConversion(u8),
+    /// The format asks for more values than the call has: how many of the
+    /// call's it needs, and how many there are.
+    MissingValues(i64, i64),
+    /// The same of an array's values.
+    ShortArray(i64, i64),
+    /// TypeError or ValueError with these words after the value's place.
+    TypeRule(ArgumentSpot, &'static str),
+    ValueRule(ArgumentSpot, &'static str),
+    /// `implode`, or `join`, of a string and no array: the function's name.
+    MissingArray(&'static str),
+    /// `str_decrement` of the first of its kind: the string.
+    BelowRange(&'static [u8]),
+}
+
+#[cfg(not(nphp_lacks_texts))]
+impl TextCallFailure {
+    #[cold]
+    fn write_message(self, message_writer: &mut impl Write) -> core::fmt::Result {
+        let (message_start, wrong_letter) = match self {
+            TextCallFailure::WrongFormat(error_message) => {
+                return message_writer.write_str(error_message);
+            }
+            TextCallFailure::MissingValues(needed_count, given_count) => {
+                return write!(
+                    message_writer,
+                    "{needed_count} arguments are required, {given_count} given"
+                );
+            }
+            TextCallFailure::ShortArray(needed_count, given_count) => {
+                return write!(
+                    message_writer,
+                    "The arguments array must contain {needed_count} items, {given_count} given"
+                );
+            }
+            TextCallFailure::TypeRule(argument_spot, rule_text)
+            | TextCallFailure::ValueRule(argument_spot, rule_text) => {
+                argument_spot.write_start(message_writer)?;
+                message_writer.write_str(" ")?;
+                return message_writer.write_str(rule_text);
+            }
+            TextCallFailure::MissingArray(function_name) => {
+                return write!(
+                    message_writer,
+                    "{function_name}(): If argument #1 ($separator) is of type string, \
+                     argument #2 ($array) must be of type array, null given"
+                );
+            }
+            TextCallFailure::BelowRange(text_bytes) => {
+                message_writer.write_str("str_decrement(): Argument #1 ($string) \"")?;
+                write_lossy_text(text_bytes, message_writer)?;
+                return message_writer.write_str("\" is out of decrement range");
+            }
+            TextCallFailure::UnknownLetter(wrong_letter) => {
+                ("Unknown format specifier \"", wrong_letter)
+            }
+            TextCallFailure::UnknownConversion(wrong_letter) => {
+                ("Bad scan conversion character \"", wrong_letter)
+            }
+        };
+        message_writer.write_str(message_start)?;
+        // PHP's message ends at a zero byte.
+        if wrong_letter != 0 {
+            write_lossy_text(&[wrong_letter], message_writer)?;
+            message_writer.write_str("\"")?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(not(nphp_lacks_arrays))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ArrayCallFailure {
-    /// `range($start, $end, 0)`: a value that can't be what is said.
-    ForbiddenValue(ArgumentSpot, &'static str),
+    /// A value refused for what the text says after the parameter:
+    /// `range($start, $end, 0)`.
+    RefusedArgument(ArgumentSpot, &'static str),
+    /// `array_merge_recursive` or `array_replace_recursive` came to an
+    /// array it is in.
+    FoundRecursion,
     /// A key of `array_key_exists` that is an array.
     InvalidKeyType(ArgumentSpot),
     /// `range` of more numbers than an array of PHP's has room for: the
@@ -4940,10 +6361,11 @@ pub enum ArrayCallFailure {
 impl ArrayCallFailure {
     fn write_text(self, message_writer: &mut impl Write) -> core::fmt::Result {
         match self {
-            ArrayCallFailure::ForbiddenValue(argument_spot, rule_text) => {
+            ArrayCallFailure::RefusedArgument(argument_spot, rule_text) => {
                 argument_spot.write_start(message_writer)?;
-                write!(message_writer, " cannot {rule_text}")
+                write!(message_writer, " {rule_text}")
             }
+            ArrayCallFailure::FoundRecursion => message_writer.write_str("Recursion detected"),
             ArrayCallFailure::InvalidKeyType(argument_spot) => {
                 argument_spot.write_start(message_writer)?;
                 message_writer.write_str(" must be a valid array offset type")
@@ -4985,6 +6407,7 @@ impl FunctionFailure<'_> {
             | FunctionFailure::ArrayCallback(FindKind::VariableCall, _)
             | FunctionFailure::UnknownParameter(_)
             | FunctionFailure::RepeatedParameter(_)
+            | FunctionFailure::ClosureText
             | FunctionFailure::ClassConstant(_) => Some(ThrownClass::Error),
             FunctionFailure::NoCallback(_)
             | FunctionFailure::ArrayCallback(..)
@@ -4995,11 +6418,25 @@ impl FunctionFailure<'_> {
                 Some(ThrownClass::TypeError)
             }
             #[cfg(not(nphp_lacks_arrays))]
-            FunctionFailure::ArrayCall(_) => Some(ThrownClass::ValueError),
-            FunctionFailure::WrongType(..) => Some(ThrownClass::TypeError),
-            FunctionFailure::RefusedValue(..) | FunctionFailure::InfiniteBase(_) => {
-                Some(ThrownClass::ValueError)
+            FunctionFailure::ArrayCall(ArrayCallFailure::FoundRecursion) => {
+                Some(ThrownClass::Error)
             }
+            #[cfg(not(nphp_lacks_arrays))]
+            FunctionFailure::ArrayCall(_) => Some(ThrownClass::ValueError),
+            #[cfg(not(nphp_lacks_texts))]
+            FunctionFailure::TextCall(
+                TextCallFailure::TypeRule(..) | TextCallFailure::MissingArray(_),
+            ) => Some(ThrownClass::TypeError),
+            #[cfg(not(nphp_lacks_texts))]
+            FunctionFailure::TextCall(TextCallFailure::MissingValues(..)) => {
+                Some(ThrownClass::ArgumentCountError)
+            }
+            #[cfg(not(nphp_lacks_texts))]
+            FunctionFailure::TextCall(_) => Some(ThrownClass::ValueError),
+            FunctionFailure::WrongType(..) => Some(ThrownClass::TypeError),
+            FunctionFailure::RefusedValue(..)
+            | FunctionFailure::ResourceType
+            | FunctionFailure::InfiniteBase(_) => Some(ThrownClass::ValueError),
             FunctionFailure::WholeOverflow => Some(ThrownClass::ArithmeticError),
             FunctionFailure::WrongCount(..)
             | FunctionFailure::ArgumentMissing(_)
@@ -5053,6 +6490,10 @@ impl FunctionFailure<'_> {
             FunctionFailure::NotCallable(value_type) => {
                 write!(message_writer, "Value of type {value_type} is not callable")
             }
+            FunctionFailure::ResourceType => {
+                message_writer.write_str("Cannot convert to resource type")
+            }
+            FunctionFailure::ClosureText => ValueNotice::ClosureText.write_message(message_writer),
             FunctionFailure::UndefinedFunction(function_name) => {
                 message_writer.write_str("Call to undefined function ")?;
                 write_function_name(function_name, message_writer)?;
@@ -5233,6 +6674,8 @@ impl FunctionFailure<'_> {
             }
             #[cfg(not(nphp_lacks_arrays))]
             FunctionFailure::ArrayCall(call_failure) => call_failure.write_text(message_writer),
+            #[cfg(not(nphp_lacks_texts))]
+            FunctionFailure::TextCall(call_failure) => call_failure.write_message(message_writer),
             FunctionFailure::WholeOverflow => {
                 message_writer.write_str("Division of PHP_INT_MIN by -1 is not an integer")
             }
@@ -5348,9 +6791,10 @@ pub fn convert_error_level(
         argument_number: 1,
         parameter_name: "error_level",
     };
-    // PHP keeps the level in a C `int`: its low 32 bits.
+    // Whole, as the setting takes it: the level PHP keeps is its low 32
+    // bits (`find_error_level`).
     convert_to_integer_argument(level_spot, level_view, notice_list)
-        .map(|error_level| Some(i64::from(error_level as i32)))
+        .map(Some)
         .map_err(FunctionFailure::OperationFailed)
 }
 
@@ -6520,6 +7964,63 @@ mod value_rules_tests {
         assert_eq!(seen_hashes.len(), 21 + (1..=20).sum::<usize>());
     }
 
+    /// Short numbers in strings are read as the longer ones are.
+    #[test]
+    fn reads_short_numbers() {
+        for number_text in [
+            "0",
+            "007",
+            "5.",
+            ".5",
+            "0.1",
+            "00.10",
+            "123456.789",
+            "0.00000000000001",
+            "99999999999999.9",
+            "999999999999999.",
+            ".999999999999999",
+            "9007199254.74099",
+            "123456789012345678",
+            "1234567890123.4567",
+        ] {
+            let short_number = read_short_number(number_text.as_bytes());
+            let expected_number = match number_text.contains('.') {
+                false => NumberValue::IntegerNumber(number_text.parse().unwrap()),
+                true => NumberValue::FloatNumber(number_text.parse().unwrap()),
+            };
+            if number_text.len() <= 16 || !number_text.contains('.') {
+                assert_eq!(short_number, Some(expected_number), "{number_text}");
+            }
+            assert_eq!(
+                parse_numeric_text(number_text.as_bytes()),
+                TextNumber::WholeText(expected_number),
+                "{number_text}"
+            );
+        }
+        let mut whole_digits: u64 = 7;
+        for _ in 0..100_000 {
+            whole_digits = whole_digits.wrapping_mul(6_364_136_223_846_793_005) + 1;
+            let mut number_text =
+                (whole_digits % 10u64.pow(whole_digits as u32 % 15 + 1)).to_string();
+            let point_index = whole_digits as usize / 7 % (number_text.len() + 1);
+            number_text.insert(point_index, '.');
+            assert_eq!(
+                read_short_number(number_text.as_bytes()),
+                Some(NumberValue::FloatNumber(number_text.parse().unwrap())),
+                "{number_text}"
+            );
+        }
+        for other_text in [
+            "", ".", "1.2.3", "1e5", " 1", "-1", "+1", "1 ", "a", "/", ":",
+        ] {
+            assert_eq!(
+                read_short_number(other_text.as_bytes()),
+                None,
+                "{other_text}"
+            );
+        }
+    }
+
     /// Names that differ only in their last byte take different places of
     /// a table of 32, which a table's place takes from the highest bits
     /// of their hashes: in the lowest, every byte past the fourth is lost.
@@ -6586,7 +8087,7 @@ mod value_rules_tests {
     /// bytes at a time as when it was made one byte at a time.
     #[test]
     fn find_every_own_name() {
-        for function_number in -200..=1 {
+        for function_number in -280..=1 {
             let listed_name = OWN_FUNCTION_ITEMS
                 .iter()
                 .rfind(|&&(_, own_number)| own_number == function_number)
@@ -6596,6 +8097,13 @@ mod value_rules_tests {
                 GREATEST_PAIR_FUNCTION => Some("max"),
                 NAMED_KEY_FUNCTION | UNSET_KEY_FUNCTION => Some("array_key_exists"),
                 NAMED_SEARCH_FUNCTION | UNSET_SEARCH_FUNCTION => Some("in_array"),
+                SCAN_VARIABLES_FUNCTION => Some("sscanf"),
+                COUNT_REPLACED_FUNCTION => Some("str_replace"),
+                COUNT_REPLACED_ANY_CASE_FUNCTION => Some("str_ireplace"),
+                MEASURE_ALIKE_FUNCTION => Some("similar_text"),
+                _ if is_named_part(function_number) => {
+                    find_own_name(find_part_number(function_number))
+                }
                 _ => listed_name,
             };
             assert_eq!(
@@ -6803,7 +8311,7 @@ mod value_rules_tests {
     }
 
     /// The digits a string starts with, as `(int)` reads them; `None` for
-    /// what the long way must read: a sign, a space, a float, 19 digits.
+    /// what the long way must read: a plus, a space, a float, 19 digits.
     #[test]
     fn reads_first_digits_alone() {
         for (read_text, expected_number) in [
@@ -6819,7 +8327,17 @@ mod value_rules_tests {
             ("1.5", None),
             ("1e3", None),
             ("1E3", None),
-            ("-5", None),
+            ("-5", Some(-5)),
+            ("-0", Some(0)),
+            ("-12 pieces", Some(-12)),
+            ("-999999999999999999", Some(-999_999_999_999_999_999)),
+            ("-1000000000000000000", None),
+            ("-1.5", None),
+            ("-1e3", None),
+            ("-", None),
+            ("--5", None),
+            ("- 5", None),
+            ("+5", None),
             (" 7", None),
             ("abc", None),
             ("", None),

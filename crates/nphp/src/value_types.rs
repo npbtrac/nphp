@@ -172,12 +172,13 @@ impl TypeSet {
     /// The types `(int)` and the other casts give.
     pub fn find_cast_types(cast_kind: CastKind) -> TypeSet {
         match cast_kind {
-            CastKind::IntegerNumber => TypeSet::INTEGER_TYPE,
+            CastKind::IntegerNumber | CastKind::TypeNumber => TypeSet::INTEGER_TYPE,
             CastKind::FloatNumber => TypeSet::FLOAT_TYPE,
             CastKind::TextBytes => TypeSet::TEXT_TYPE,
             CastKind::BooleanValue => TypeSet::BOOLEAN_TYPE,
             CastKind::ArrayItems => TypeSet::ARRAY_TYPE,
             CastKind::JoinedPart | CastKind::OwnKey => TypeSet::MIXED_TYPE,
+            _ => TypeSet::BOOLEAN_TYPE,
         }
     }
 

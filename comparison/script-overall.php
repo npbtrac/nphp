@@ -221,6 +221,20 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $math_check += ($math_number < 0 ? -$math_number : $math_number) + $math_number + $math_part;
     $math_total += round($math_part / 2) + sqrt($math_part * $math_part) + hexdec(dechex($math_part));
     $math_check += ($math_part + $math_part % 2) / 2 + $math_part * 2;
+    // What a value is, and a string made a number (epic 20, story 1).
+    $typed_value = $math_part > 5 ? "$math_number" : $math_number;
+    $math_total += (is_int($typed_value) ? 1 : 2) + intval($typed_value);
+    $math_check += ($math_part > 5 ? 2 : 1) + $math_number;
+    // A string formatted, and its number read again (epic 20, story 2).
+    $math_total += intval(sprintf('%d of %s', $math_part, $typed_value));
+    $math_check += $math_part;
+    // A string searched and cut (epic 20, story 3).
+    $part_text = "part=$math_part;$typed_value";
+    $math_total += strpos($part_text, ';') + (int) substr($part_text, 7);
+    $math_check += 6 + $math_number;
+    // A string changed (epic 20, story 4).
+    $math_total += (int) trim(str_replace('part=', ' ', "part=$math_part "));
+    $math_check += $math_part;
 
     // Epic 21: functions that look into an array: a value and a key that
     // are in it, its last key and value, and the sum of its values.
@@ -228,6 +242,15 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $look_total += in_array($step_number, $look_list) + array_key_exists($form_number % 3, $look_list);
     $look_total += array_key_last($look_list) + array_sum($look_list);
     $look_check += $math_part + $form_kind + $step_number + 4;
+
+    // Epic 21: functions that build an array and that change one: a list
+    // joined with another, its last two values, and one put after them and
+    // taken off again.
+    $joined_list = array_merge($look_list, [$math_number, $form_number]);
+    $last_values = array_slice($joined_list, 3);
+    $look_total += array_push($last_values, $math_part) + array_pop($last_values);
+    $look_total += $last_values[0] + $last_values[1] + count($joined_list);
+    $look_check += 3 + $math_part + $math_number + $form_number + 5;
 }
 
 function change_item($given_list, $new_number) {

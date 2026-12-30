@@ -266,11 +266,11 @@ fn stop_where_php_stops() {
         ),
         (
             "php-function",
-            "<?php\n$f = 'strlen';\necho $f('abc');",
+            "<?php\n$f = 'serialize';\necho $f('abc');",
             (
                 FAILURE_EXIT_CODE,
                 "",
-                "nphp: error: the function strlen() is not supported by nphp yet in main.php on line 3\n",
+                "nphp: error: the function serialize() is not supported by nphp yet in main.php on line 3\n",
             ),
         ),
         (
@@ -577,11 +577,11 @@ fn carry_the_piece_only_when_needed() {
     }
     let _ = std::fs::remove_dir_all(&test_folder);
     // The constant data of a piece and its code have a header each. The
-    // second program has the pieces for the functions on numbers and on
-    // arrays too, which a name may be of, and a name in a variable could
+    // second program has the pieces for the functions on numbers, on arrays
+    // and on strings too, which a name may be of, and a name in a variable could
     // be one of an extension's: here `Core`'s and `ctype`'s, whose pieces
     // come too (dev-docs/10-extensions.md).
-    assert_eq!(header_counts, [5, 11, 15]);
+    assert_eq!(header_counts, [5, 13, 17]);
 }
 
 /// Compiled programs keep the functions the last 8 calls by name found:

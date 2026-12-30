@@ -13,6 +13,7 @@ extern crate alloc;
 // Shared with the runtime, which uses other parts of it.
 #[allow(dead_code)]
 mod array_blocks;
+mod array_builders;
 mod array_functions;
 // As above.
 mod array_items;
@@ -60,6 +61,9 @@ mod php_messages;
 mod php_name_catalogue;
 mod php_settings;
 mod quick_arrays;
+mod quick_builds;
+mod quick_changes;
+mod quick_texts;
 mod random_source;
 mod request_protocol;
 mod scope_names;
@@ -72,6 +76,16 @@ mod script_memory;
 mod script_program;
 mod script_reader;
 mod script_server;
+mod text_changes;
+mod text_codes;
+mod text_formats;
+mod text_functions;
+mod text_lists;
+mod text_maker;
+mod text_parts;
+mod text_scans;
+mod text_searches;
+mod type_functions;
 // Strings, floats and the other types come with the next stories.
 mod script_allocator;
 #[allow(dead_code)]
@@ -93,7 +107,9 @@ mod source_words;
 #[cfg(test)]
 #[path = "../runtime/text_heap.rs"]
 mod text_heap;
+mod value_printers;
 mod value_rules;
+mod value_sorts;
 mod value_types;
 mod walk_records;
 mod whole_loops;

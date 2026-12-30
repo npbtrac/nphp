@@ -3,7 +3,8 @@ release build of nphp.
 
 The first lists the functions of nphp that running scripts takes: those
 of the script nearest to its memory limit (NEAREST_SCRIPT) first, then
-those most scripts take; the second, those of the runtime's pieces that
+those of the script that has every epic's lines (WHOLE_SCRIPT), then those
+most scripts take; the second, those of the runtime's pieces that
 compiled programs take, in two parts: after the line RARE_LINE, those
 that of the measured scripts only NEAREST_SCRIPT takes (it has no loop: each
 runs a few times, and its limit is the memory), those that only the scripts
@@ -58,6 +59,9 @@ FAR_LINE = "# far: the script nearest to its limit takes none from here on."
 # The script with the least room under its memory limit: what it takes
 # stands together, before what only others take.
 NEAREST_SCRIPT = "script-epic-12-include.php"
+# Runs the most of nphp in one run. It runs with all its turns here: some of
+# its lines only have a turn in a thousand.
+WHOLE_SCRIPT = "script-overall.php"
 # Parts with loops whose steps no whole script has.
 MEASURED_PARTS = (COMPARISON_FOLDER / "parts-epic-19/links-in-eval.php",)
 
@@ -208,8 +212,8 @@ def read_part_names(list_path):
 
 def write_list(list_path, function_items, use_counts, is_in_parts=False, keeps_parts=False):
     """Writes the names of the functions used: what NEAREST_SCRIPT takes
-    first, then what most measured scripts take, what only another takes
-    last. When the list `is_in_parts`, those no loop takes come after
+    first, then what WHOLE_SCRIPT takes, then what most measured scripts
+    take, what only another takes last. When the list `is_in_parts`, those no loop takes come after
     RARE_LINE, and those nothing takes too. When it `keeps_parts`, those
     before that line are the ones that are there now, and no name is lost."""
     header_lines = [
@@ -217,7 +221,7 @@ def write_list(list_path, function_items, use_counts, is_in_parts=False, keeps_p
         for list_line in list_path.read_text().splitlines()
         if list_line.startswith("#") and not list_line.startswith(("# rare", "# far"))
     ]
-    nearest_counts, measured_counts, other_counts = use_counts
+    nearest_counts, measured_counts, other_counts, whole_counts = use_counts
     # Those a loop takes: any measured script but NEAREST_SCRIPT.
     looped_items = {
         file_address
@@ -233,10 +237,11 @@ def write_list(list_path, function_items, use_counts, is_in_parts=False, keeps_p
             if function_items[file_address] in name_items
         }
     used_items = sorted(
-        set(measured_counts) | set(other_counts),
+        set(measured_counts) | set(other_counts) | set(whole_counts),
         key=lambda file_address: (
             is_in_parts and file_address not in looped_items,
             -nearest_counts[file_address],
+            -whole_counts[file_address],
             -measured_counts[file_address],
             -other_counts[file_address],
             function_items[file_address],
@@ -278,8 +283,8 @@ def write_used_functions(binary_path, keeps_parts):
     binary_path = str(pathlib.Path(binary_path).resolve())
     function_items = read_function_items(binary_path)
     piece_functions = find_piece_functions(binary_path)
-    use_counts = [collections.Counter() for _ in range(3)]
-    piece_counts = [collections.Counter() for _ in range(3)]
+    use_counts = [collections.Counter() for _ in range(4)]
+    piece_counts = [collections.Counter() for _ in range(4)]
     with tempfile.TemporaryDirectory() as folder_name:
         script_groups = copy_scripts(pathlib.Path(folder_name))
         program_path = pathlib.Path(folder_name) / "compiled_program"
@@ -306,6 +311,10 @@ def write_used_functions(binary_path, keeps_parts):
                 )
                 for group_number in group_numbers:
                     piece_counts[group_number].update(reached_items)
+    whole_path = COMPARISON_FOLDER / WHOLE_SCRIPT
+    # Only the interpreter's list needs it: the runtime's has parts of its own.
+    run_arguments = [binary_path, "-n", str(whole_path)]
+    use_counts[3].update(find_reached_items(run_arguments, function_items, COMPARISON_FOLDER))
     write_list(LIST_PATH, function_items, use_counts)
     write_list(RUNTIME_LIST_PATH, piece_functions, piece_counts, True, keeps_parts)
 

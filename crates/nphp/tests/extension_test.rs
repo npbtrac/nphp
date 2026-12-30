@@ -545,7 +545,7 @@ fn carries_needed_extensions() {
         let program_bytes = std::fs::read(program_path).expect("the program");
         let run_bytes = read_run_bytes(&program_bytes);
         for (extension_name, known_text) in [
-            ("probe", "must be between 0 and "),
+            ("probe", "must be from 0 to "),
             ("Test twins", "clear_realpath_cache"),
         ] {
             // The script may name it too.

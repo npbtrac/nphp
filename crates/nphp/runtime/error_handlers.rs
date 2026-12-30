@@ -44,6 +44,9 @@ pub const DECLINED_LEVEL_FLAG: i64 = 1 << 40;
 /// gave the ones before it gives: its cell's address, then the value, a
 /// cell. It is put there once they are shown.
 pub const LATE_VALUE_FLAG: i64 = 1 << 41;
+/// The level of what is no message: bytes a function prints once the
+/// messages before them are (`text_cells.rs`).
+pub const LATE_OUTPUT_FLAG: i64 = 1 << 42;
 
 /// The routine that calls the handler (`error_level`, the bytes and the
 /// length of the entry the runtime kept, the record of the error's
@@ -791,7 +794,11 @@ pub unsafe fn call_level_handler(
     let kept_part = (!handler_state.path_part.is_null()).then(|| unsafe {
         core::slice::from_raw_parts(handler_state.path_part, handler_state.path_part_length as usize)
     });
-    let is_kept_path = !place_record.is_null() && kept_part == Some(place_part);
+    let is_kept_path = !place_record.is_null()
+        && kept_part.is_some_and(|kept_part| {
+            // The same bytes of the program most often: nothing to compare.
+            core::ptr::eq(kept_part, place_part) || kept_part == place_part
+        });
     if !is_kept_path {
         let mut path_length = 0;
         visit_path(&mut |path_piece| path_length += path_piece.len());

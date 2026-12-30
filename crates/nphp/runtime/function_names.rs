@@ -40,7 +40,7 @@ use crate::native_layout::{FUNCTION_ENTRIES_START, FUNCTION_ENTRY_SIZE, FUNCTION
 use crate::native_layout::{CALL_RULE_ADDRESS, SHARED_PARAMETER_FLAG, SHARED_REST_FLAG, SHARED_RESULT_FLAG, 
     ARRAY_TAG, ERROR_LEVEL_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_PLACE_ADDRESS, FAILED_CALL_TAG, FALSE_TAG, INTEGER_TAG,
     PENDING_ADDRESS,
-    NULL_TAG, ARRAY_CALL_ADDRESS, NUMBER_CALL_ADDRESS, SCRATCH_ADDRESS, STORE_TAG, TEXT_TAG, TRUE_TAG, UNSET_TAG,
+    NULL_TAG, ARRAY_CALL_ADDRESS, TEXT_CALL_ADDRESS, NUMBER_CALL_ADDRESS, SCRATCH_ADDRESS, STORE_TAG, TEXT_TAG, TRUE_TAG, UNSET_TAG,
 };
 use crate::php_messages::{
     E_ALL, E_DEPRECATED, E_USER_DEPRECATED, E_USER_ERROR, E_USER_NOTICE, E_USER_WARNING, E_WARNING, NoticeList, write_log_message,
@@ -56,11 +56,11 @@ use crate::program_settings::{
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
     FATAL_KIND, UserCall, ValueCell, allocate_uncounted, append_call_frame, copy_cell, find_heap_state, find_held_cell, find_stop_kind,
-    keep_message, keep_message_bytes, keep_notices, read_tag, release_uncounted, release_value, view_cell, write_exit_call,
+    keep_message, keep_message_bytes, keep_notices, read_cell_words, read_tag, release_uncounted, release_value, view_cell, write_exit_call,
     write_failure, write_stop,
 };
 use crate::value_rules::{
-    ARRAY_CALL_FUNCTION, ArgumentSpot, CALLABLE_FUNCTION, CONFIG_VALUE_FUNCTION, CONSTANT_FUNCTION, COUNT_FUNCTION, CallFailure, DEFINED_CONSTANTS_FUNCTION, DEFINED_FUNCTION, DEFINED_FUNCTIONS_FUNCTION, DEFINE_FUNCTION, DIE_FUNCTION, ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION, EVAL_FUNCTION_BASE, EXISTS_FUNCTION, EXIT_FUNCTION, ExitRequest, FindKind, FunctionFailure, GET_HANDLER_FUNCTION, GIVEN_VALUE, INCLUDED_FILES_FUNCTION, INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, LOADED_FILE_FUNCTION, MEMORY_USAGE_FUNCTION, MISSING_FUNCTION, NAMED_ARGUMENT_FAILURE, NameFilter, OWN_FUNCTION_ITEMS, OWN_NAME_FILTER, OperationFailure, PARSE_QUANTITY_FUNCTION, PEAK_USAGE_FUNCTION, PointerUse, RAND_FUNCTION, REGISTER_SHUTDOWN_FUNCTION, REQUIRED_FILES_FUNCTION, RESET_PEAK_FUNCTION, RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION, SIZE_FUNCTION, SPREAD_ARRAY_CALL, SPREAD_CALL, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView, check_argument_position, check_own_count, convert_error_level, convert_exit_argument, convert_time_limit, convert_to_integer_argument, convert_to_text_argument, count_items, find_log_target, find_named_function, find_own_name, find_usage_value, find_user_level, format_integer, format_value, has_php_function, is_array_function, is_number_function, is_same_function_name, refuse_call_values, refuse_own_argument,
+    ARRAY_CALL_FUNCTION, ArgumentSpot, CALLABLE_FUNCTION, CONFIG_VALUE_FUNCTION, CONSTANT_FUNCTION, COUNT_FUNCTION, CallFailure, DEFINED_CONSTANTS_FUNCTION, DEFINED_FUNCTION, DEFINED_FUNCTIONS_FUNCTION, DEFINE_FUNCTION, DIE_FUNCTION, ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION, EVAL_FUNCTION_BASE, EXISTS_FUNCTION, EXIT_FUNCTION, ExitRequest, FindKind, FunctionFailure, GET_HANDLER_FUNCTION, GIVEN_VALUE, INCLUDED_FILES_FUNCTION, INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, LOADED_FILE_FUNCTION, MEMORY_USAGE_FUNCTION, MISSING_FUNCTION, NAMED_ARGUMENT_FAILURE, NameFilter, OWN_FUNCTION_ITEMS, OWN_NAME_FILTER, OperationFailure, PARSE_QUANTITY_FUNCTION, PEAK_USAGE_FUNCTION, PointerUse, RAND_FUNCTION, REGISTER_SHUTDOWN_FUNCTION, REQUIRED_FILES_FUNCTION, RESET_PEAK_FUNCTION, RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION, SIZE_FUNCTION, SPREAD_ARRAY_CALL, SPREAD_CALL, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView, check_argument_position, check_own_count, convert_error_level, convert_exit_argument, convert_time_limit, convert_to_integer_argument, convert_to_text_argument, count_items, find_dynamic_refusal, find_log_target, find_named_function, find_own_name, find_usage_value, find_user_level, format_integer, format_value, has_php_function, is_number_function, is_same_function_name, refuse_call_values, refuse_own_argument, is_array_function, is_text_function,
 };
 
 /// More bytes than the longest name of PHP's functions has.
@@ -685,6 +685,27 @@ pub unsafe extern "C" fn nphp_call_known(
     constant_cell: *mut ValueCell,
     function_number: i64,
 ) -> NumberPair {
+    // Those with a quick way, each with its number a constant.
+    macro_rules! call_quickly {
+        ($($known_number:ident),*) => {
+            match function_number {
+                $($known_number => {
+                    // Safety: as this function's contract.
+                    return unsafe {
+                        call_known_function(
+                            $known_number,
+                            (argument_cells, argument_count),
+                            function_table,
+                            switch_base,
+                            constant_cell,
+                        )
+                    };
+                })*
+                _ => {}
+            }
+        };
+    }
+    call_quickly!(INI_ALTER_FUNCTION, MEMORY_USAGE_FUNCTION, PEAK_USAGE_FUNCTION);
     let mut call_state = CallState {
         function_number,
         argument_cells: argument_cells as u64,
@@ -1044,17 +1065,22 @@ unsafe fn resolve_own_call(
 ) -> u64 {
     let argument_cells = call_state.argument_cells as *const ValueCell;
     let is_array = is_array_function(call_state.function_number);
-    if is_array || is_number_function(call_state.function_number, call_state.argument_count as u32)
+    let is_text = is_text_function(call_state.function_number);
+    if is_array || is_text || is_number_function(call_state.function_number, call_state.argument_count as u32)
     {
         // PHP's warnings of finding the function come first.
         keep_notices(notice_list);
         // Safety: a program that can call a function by a name the script
-        // works out carries the piece for numbers and the one for arrays,
+        // works out carries the pieces for numbers, arrays and formats,
         // whose routines it put in these fields when it started; the cells
         // are the call's.
         let given_pair = unsafe {
             let call_routine: NumberCallRoutine =
-                core::mem::transmute(*(if is_array { ARRAY_CALL_ADDRESS } else { NUMBER_CALL_ADDRESS } as *const u64));
+                core::mem::transmute(*(match (is_array, is_text) {
+                    (true, _) => ARRAY_CALL_ADDRESS,
+                    (_, true) => TEXT_CALL_ADDRESS,
+                    _ => NUMBER_CALL_ADDRESS,
+                } as *const u64));
             call_routine(argument_cells, call_state.argument_count, call_state.function_number)
         };
         if given_pair.second_number as u8 == FAILED_CALL_TAG {
@@ -1284,7 +1310,7 @@ unsafe fn resolve_own_call(
                     Ok(Some(new_level)) if new_level != old_level => {
                         // The setting `error_reporting` takes the number.
                         if !write_level_value(new_level) {
-                            write_error_level(new_level);
+                            write_error_level(i64::from(new_level as i32));
                         }
                     }
                     Ok(Some(_)) => {}
@@ -1970,7 +1996,22 @@ pub unsafe extern "C" fn nphp_pass_arguments(
 ) -> u64 {
     for argument_index in 0..argument_count.min(parameter_count) as usize {
         // Safety: the index stays below both the frame's parameters and the call's values.
-        unsafe { copy_cell(frame_cells.add(argument_index), argument_cells.add(argument_index)) };
+        let (frame_cell, argument_cell) =
+            unsafe { (frame_cells.add(argument_index), argument_cells.add(argument_index)) };
+        let argument_tag = read_tag(argument_cell);
+        // The frame's cell is unset: a string (one use more) or a value
+        // that holds no memory takes its place at once.
+        // Safety: as above; a cell tagged as a string holds a live one.
+        unsafe {
+            if argument_tag == TEXT_TAG {
+                text_heap::retain_text((*argument_cell).cell_payload as *mut TextBlock);
+                *frame_cell = read_cell_words(argument_cell);
+            } else if argument_tag < TEXT_TAG {
+                *frame_cell = read_cell_words(argument_cell);
+            } else {
+                copy_cell(frame_cell, argument_cell);
+            }
+        }
     }
     if count_slot == u64::from(u32::MAX) {
         return 0;
@@ -2579,13 +2620,9 @@ unsafe fn find_looked_function(
         notice_list,
     )
     .and_then(|found_number| {
-        match found_number.and_then(PointerUse::find_use) {
-            Some(pointer_use)
-                if find_kind == FindKind::VariableCall && pointer_use.is_moving() =>
-            {
-                Err(pointer_use.refuse_dynamic_call())
-            }
-            _ => Ok(found_number),
+        match found_number.and_then(|found_number| find_dynamic_refusal(found_number, find_kind)) {
+            Some(function_failure) => Err(function_failure),
+            None => Ok(found_number),
         }
     })
     .map_err(|function_failure| {
@@ -3153,6 +3190,23 @@ unsafe fn resolve_quick_call(
         }
         ERROR_REPORTING_FUNCTION if argument_count == 0 => {
             give_value(call_state, read_error_level() as u64, INTEGER_TAG);
+            Some(0)
+        }
+        ERROR_REPORTING_FUNCTION if argument_count == 1 && read_tag(argument_cells) == INTEGER_TAG => {
+            // Safety: a whole number's cell.
+            let new_level = unsafe { (*argument_cells).cell_payload } as i64;
+            let old_level = read_error_level();
+            // The setting `error_reporting` takes the number.
+            if new_level != old_level && !write_level_value(new_level) {
+                return None;
+            }
+            give_value(call_state, old_level as u64, INTEGER_TAG);
+            Some(0)
+        }
+        MEMORY_USAGE_FUNCTION | PEAK_USAGE_FUNCTION if argument_count == 0 => {
+            let usage_value =
+                find_usage_value(call_state.function_number, None, &NoticeList::default());
+            give_value(call_state, usage_value as u64, INTEGER_TAG);
             Some(0)
         }
         INI_GET_FUNCTION if argument_count == 1 => {

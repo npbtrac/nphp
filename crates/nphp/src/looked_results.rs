@@ -185,7 +185,7 @@ fn find_key_test(script_expression: &ScriptExpression) -> Option<[&ScriptExpress
 
 /// The two sides of `'<text>' . $variable`, when the text is one that
 /// [`JOINED_KEY_LOOK`] takes.
-fn find_joined_parts(script_expression: &ScriptExpression) -> Option<[&ScriptExpression; 2]> {
+pub fn find_joined_parts(script_expression: &ScriptExpression) -> Option<[&ScriptExpression; 2]> {
     let ScriptExpression::JoinValues {
         left_value,
         right_value,
@@ -345,6 +345,10 @@ impl LookSearch {
                 let Some((function_number, argument_items)) = find_call(script_expression) else {
                     return false;
                 };
+                // Of the variable, or of what the result is worked out from.
+                if is_changing_function(function_number) {
+                    return false;
+                }
                 if let [argument_value] = argument_items
                     && self.is_variable(argument_value)
                 {

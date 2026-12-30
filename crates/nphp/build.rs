@@ -36,6 +36,8 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(nphp_takes_spares)");
     println!("cargo::rustc-check-cfg=cfg(nphp_shares_writers)");
     println!("cargo::rustc-check-cfg=cfg(nphp_lacks_arrays)");
+    println!("cargo::rustc-check-cfg=cfg(nphp_lacks_numbers)");
+    println!("cargo::rustc-check-cfg=cfg(nphp_lacks_texts)");
     println!("cargo::rerun-if-changed=used_runtime_functions.txt");
     println!("cargo::rerun-if-changed=runtime_profile.profdata");
     println!("cargo::rerun-if-changed=hot_runtime_functions.txt");
@@ -73,6 +75,11 @@ fn main() {
         (
             "arrays_runtime",
             native_layout::ARRAYS_RUNTIME_ADDRESS,
+            &[][..],
+        ),
+        (
+            "texts_runtime",
+            native_layout::TEXTS_RUNTIME_ADDRESS,
             &[][..],
         ),
         (
@@ -144,9 +151,20 @@ fn build_runtime_piece(
                 "--cfg",
                 "nphp_shares_writers",
             ][..],
-            "arrays_runtime" => &["--cfg", "nphp_takes_spares"],
-            // The other pieces have none of PHP's functions on arrays.
-            _ => &["--cfg", "nphp_lacks_arrays"],
+            "arrays_runtime" => &["--cfg", "nphp_takes_spares", "--cfg", "nphp_lacks_texts"],
+            "texts_runtime" => &["--cfg", "nphp_lacks_arrays"],
+            // The other pieces have none of PHP's functions on arrays, nor
+            // of those that print or format, and this one has none on
+            // numbers either.
+            "native_runtime" => &[
+                "--cfg",
+                "nphp_lacks_arrays",
+                "--cfg",
+                "nphp_lacks_numbers",
+                "--cfg",
+                "nphp_lacks_texts",
+            ],
+            _ => &["--cfg", "nphp_lacks_arrays", "--cfg", "nphp_lacks_texts"],
         })
         .arg(format!("runtime/{source_name}.rs"))
         .arg(format!("--emit=link={}", library_path.display()))
@@ -178,7 +196,22 @@ fn build_runtime_piece(
             };
             format!("{symbol_name},{attribute_name}\n")
         });
-        let size_lines: String = rare_lines.chain(measured_lines).collect();
+        // Nor are rare functions copied into others, unless that is no larger
+        // than the call: 50 KiB less in the piece for `eval`.
+        let copied_lines = list_used_functions(rare_text)
+            .filter(|_| piece_name == "eval_runtime")
+            .filter(|symbol_name| {
+                !COPIED_NAMES
+                    .iter()
+                    .any(|copied_name| symbol_name.contains(copied_name))
+            })
+            .map(|symbol_name| {
+                format!("{symbol_name},function-inline-threshold={RARE_COPY_COST}\n")
+            });
+        let size_lines: String = rare_lines
+            .chain(measured_lines)
+            .chain(copied_lines)
+            .collect();
         std::fs::write(&size_path, size_lines).expect("OUT_DIR is writable");
         library_command.arg("-C").arg(format!(
             "llvm-args=-forceattrs-csv-path={}",
@@ -213,6 +246,9 @@ fn build_runtime_piece(
         "native_runtime" | "types_runtime" | "eval_runtime" | "names_runtime"
     ) {
         library_command.args(SMALL_PIECE_FLAGS);
+    }
+    if piece_name == "native_runtime" {
+        library_command.arg(FEWER_TABLES_FLAG);
     }
     library_builds::add_linked_libraries(&mut library_command, linked_items);
     run_tool(&mut library_command);
@@ -307,6 +343,26 @@ fn watch_source_files(source_list_path: &Path, output_folder: &Path) {
     }
 }
 
+/// The parts of the names of the functions that only PHP's functions on
+/// strings take, and those that build or change an array: late code of the
+/// piece for `eval` ([`create_late_section`]).
+const LATE_NAMES: [&str; 14] = [
+    "14array_builders",
+    "11value_sorts",
+    "14text_functions",
+    "12text_formats",
+    "10text_scans",
+    "14value_printers",
+    "10text_maker",
+    "10text_cells",
+    "10text_parts",
+    "12text_changes",
+    "10text_codes",
+    "10text_lists",
+    "13text_searches",
+    "15give_text_value",
+];
+
 /// The modules and functions of the piece for `eval` that read and compile
 /// code, as the names in the compiled code have them.
 const READING_NAMES: [&str; 24] = [
@@ -358,6 +414,28 @@ const SMALL_PIECE_FLAGS: [&str; 4] = [
     "-Cllvm-args=-align-loops=1",
 ];
 
+/// For the piece every program has: a choice of four ways is made with
+/// compares, and no table of 32 bytes in the program's constant data, of
+/// which there were 25.
+const FEWER_TABLES_FLAG: &str = "-Cllvm-args=-min-jump-table-entries=5";
+
+/// The most a rare function may cost, as the compiler counts it, to be
+/// copied into another function of the piece for `eval`: its own limit where
+/// it makes code small, which `-inline-threshold` puts out of use.
+const RARE_COPY_COST: u32 = 5;
+
+/// The small functions that count as rare only because the measured loops
+/// have copies of them, as the names in the compiled code have them: an
+/// `eval` of new code takes 8% longer when it calls them.
+const COPIED_NAMES: [&str; 6] = [
+    "15try_allocate_in",
+    "7dealloc",
+    "9view_cell",
+    "7RefCell",
+    "9drop_glue",
+    "20copy_from_slice_impl",
+];
+
 /// Set for a build whose compiled programs count how often each branch of
 /// the runtime is taken, for `write_runtime_profile.py`: only that script
 /// can run them, which gives them the memory for the counts.
@@ -366,12 +444,13 @@ const COUNTING_VARIABLE: &str = "NPHP_COUNTS_RUNTIME";
 /// The pieces built with a profile, in the order of their counts in memory.
 /// Not the one for `eval`, which is made small: with a profile the compiler
 /// took 14 GiB of memory for it.
-const PROFILED_PIECES: [&str; 5] = [
+const PROFILED_PIECES: [&str; 6] = [
     "native_runtime",
     "names_runtime",
     "numbers_runtime",
     "arrays_runtime",
     "types_runtime",
+    "texts_runtime",
 ];
 
 /// How the pieces with a profile are compiled, and those that count for it.
@@ -527,6 +606,13 @@ fn create_linker_script(
             )
         }
     };
+    let (late_section, late_rule) = match piece_name {
+        "eval_runtime" => (
+            create_late_section(),
+            "NOCROSSREFS_TO(.late_text .used_text .reading_text .shared_text .rare_text .text)\n",
+        ),
+        _ => (String::new(), ""),
+    };
     // The piece for `eval` has many functions, whose ends would leave
     // 9 KiB empty among those an included file takes.
     let function_unit = if piece_name == "eval_runtime" { 32 } else { 64 };
@@ -535,7 +621,7 @@ fn create_linker_script(
 SECTIONS {{
   . = {piece_address:#x};
   .rodata : {{ {value_tables}*(.rodata .rodata.*) *(.far_rodata .far_rodata.*) *(.data.rel.ro .data.rel.ro.*) *(.got) *(.got.plt) }}
-  {VALUES_END_NAME} = .;
+{late_section}  {VALUES_END_NAME} = .;
   . = ALIGN(4096);
   {CODE_START_NAME} = .;
   .used_text : SUBALIGN({function_unit}) {{ {used_sections}}}
@@ -543,9 +629,28 @@ SECTIONS {{
   .reading_text : SUBALIGN(1) {{ {reading_sections}}}
   .shared_text : SUBALIGN(1) {{ *(.text.OUTLINED_FUNCTION_*) }}
   .rare_text ALIGN(64) : SUBALIGN(1) {{ {new_sections}{rare_sections}}}
+  .gate_text : {{ *(.gate_text) }}
   .text : {{ *(.text .text.*) }}
   /DISCARD/ : {{ *(.data .data.*) *(.bss .bss.*) *(COMMON) *(.eh_frame*) *(.gcc_except_table*) *(.comment) *(.note*) *(.debug*) }}
 }}
+{late_rule}"
+    )
+}
+
+/// The part of the linker script of the piece for `eval` that puts the code
+/// of [`LATE_NAMES`] at the end of its constant data, which a program can't
+/// run until `runtime/late_code.rs` opens it. A call of it from code that
+/// doesn't is an error of the linker.
+fn create_late_section() -> String {
+    let late_sections: String = LATE_NAMES
+        .iter()
+        .map(|module_name| format!("*(.text.*{module_name}* .text.unlikely.*{module_name}*) "))
+        .collect();
+    format!(
+        "  nphp_late_start = . & ~4095;
+  .late_text : SUBALIGN(1) {{ {late_sections}}}
+  . = ALIGN(4096);
+  nphp_late_end = .;
 "
     )
 }

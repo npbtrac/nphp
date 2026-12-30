@@ -51,6 +51,44 @@ pub enum ScriptValue {
     ClosureItem(ClosureValue) = 8,
 }
 
+/// A bit for each type a [`ScriptValue`] has.
+pub mod type_bits {
+    pub const MISSING_BIT: u16 = 1 << 0;
+    pub const NULL_BIT: u16 = 1 << 1;
+    pub const BOOLEAN_BIT: u16 = 1 << 2;
+    pub const INTEGER_BIT: u16 = 1 << 3;
+    pub const FLOAT_BIT: u16 = 1 << 4;
+    pub const TEXT_BIT: u16 = 1 << 5;
+    pub const ARRAY_BIT: u16 = 1 << 6;
+    pub const SHARED_BIT: u16 = 1 << 7;
+    pub const CLOSURE_BIT: u16 = 1 << 8;
+}
+
+impl ScriptValue {
+    /// The bit of its type in a set of them ([`type_bits`]).
+    #[inline(always)]
+    pub fn find_type_bit(&self) -> u16 {
+        1 << self.find_type_index()
+    }
+
+    /// The number of its type.
+    #[inline(always)]
+    pub fn find_type_index(&self) -> usize {
+        // The numbers of the types: this is a load of the first byte.
+        match self {
+            ScriptValue::NoValue => 0,
+            ScriptValue::NullValue => 1,
+            ScriptValue::BooleanValue(_) => 2,
+            ScriptValue::IntegerNumber(_) => 3,
+            ScriptValue::FloatNumber(_) => 4,
+            ScriptValue::TextString(_) => 5,
+            ScriptValue::ArrayItems(_) => 6,
+            ScriptValue::SharedValue(_) => 7,
+            ScriptValue::ClosureItem(_) => 8,
+        }
+    }
+}
+
 impl Clone for ScriptValue {
     /// The value's two halves, each loaded alone. Put together again of
     /// its type and what it holds, a value was often written to the stack
@@ -477,11 +515,18 @@ fn find_text_layout(block_size: usize) -> Layout {
 /// form written and all the bytes of a string that is not long 0.
 #[inline(always)]
 fn take_text_block(text_length: usize) -> NonNull<TextHead> {
+    match try_text_block(text_length) {
+        Some(text_head) => text_head,
+        None => handle_alloc_error(find_text_layout(find_text_size(text_length))),
+    }
+}
+
+/// [`take_text_block`]; `None` when the system has no memory for it.
+#[inline(always)]
+fn try_text_block(text_length: usize) -> Option<NonNull<TextHead>> {
     let block_layout = find_text_layout(find_text_size(text_length));
     // Safety: the size isn't 0.
-    let Some(text_head) = NonNull::new(unsafe { alloc(block_layout) } as *mut TextHead) else {
-        handle_alloc_error(block_layout);
-    };
+    let text_head = NonNull::new(unsafe { alloc(block_layout) } as *mut TextHead)?;
     let is_long = text_length > SHORT_TEXT_SIZE;
     // Safety: the block was just given, is on 8 bytes, and has a head;
     // one of a short string has as many bytes again.
@@ -499,7 +544,7 @@ fn take_text_block(text_length: usize) -> NonNull<TextHead> {
             text_head.add(1).cast::<[u64; 2]>().write([0; 2]);
         }
     }
-    text_head
+    Some(text_head)
 }
 
 impl TextValue {
@@ -645,6 +690,14 @@ impl Clone for TextValue {
 }
 
 impl TextValue {
+    /// So many uses more, or less, of the string: one stays at least.
+    #[inline(always)]
+    pub fn count_uses(&self, added_count: i32) {
+        // Safety: the block is live while this uses it.
+        let use_count = unsafe { &self.0.as_ref().use_count };
+        use_count.set(use_count.get().wrapping_add_signed(added_count));
+    }
+
     /// Ends this use of the string when it is not the last one: `false`,
     /// with nothing done, when it is. This is then no string any more, and
     /// is not dropped.
@@ -987,7 +1040,7 @@ pub struct PackedText {
 }
 
 impl PackedText {
-    const MOST_BYTES: usize = 16;
+    pub const MOST_BYTES: usize = 16;
 
     /// Adds a string: `false`, with nothing done, when it has no room.
     #[inline(always)]
@@ -1050,6 +1103,15 @@ impl PackedText {
     #[inline(always)]
     pub fn read_bytes(self) -> ([u8; PackedText::MOST_BYTES], usize) {
         (self.packed_bytes.to_le_bytes(), self.text_length)
+    }
+
+    /// Its word as a key a table keeps in itself, when it is a short string
+    /// that begins as no whole number does.
+    #[inline(always)]
+    pub fn find_key_word(self) -> Option<u64> {
+        let first_word = self.packed_bytes as u64;
+        (self.text_length <= crate::key_texts::MOST_PACKED_KEY && first_word as u8 > b'9')
+            .then(|| crate::key_texts::join_key_word(first_word, self.text_length))
     }
 
     /// The string as one of its own; `None` past a memory limit.
@@ -1339,6 +1401,28 @@ impl TextValue {
         THREAD_TEXT_BYTES
             .with(|thread_bytes| thread_bytes.set(thread_bytes.get() + text_length as u64));
         Some(TextValue(take_text_block(text_length)))
+    }
+
+    /// A string of `text_length` bytes, all of which `write_bytes` writes;
+    /// `None` past a memory limit.
+    #[inline(always)]
+    pub fn create_exact(
+        text_length: usize,
+        write_bytes: impl FnOnce(&mut [u8]),
+    ) -> Option<TextValue> {
+        if !reserve_text_bytes(text_length as u64) {
+            return None;
+        }
+        let Some(text_head) = try_text_block(text_length) else {
+            release_text_bytes(text_length as u64);
+            return None;
+        };
+        #[cfg(test)]
+        THREAD_TEXT_BYTES
+            .with(|thread_bytes| thread_bytes.set(thread_bytes.get() + text_length as u64));
+        let mut text_value = TextValue(text_head);
+        write_bytes(text_value.find_own_bytes()?);
+        Some(text_value)
     }
 
     /// The string `left_bytes` then `right_bytes`, built in place: no

@@ -84,7 +84,7 @@ fn repeat_text(mut function_call: FunctionCall<'_, ProbeState>) -> FunctionResul
         return Err(function_call.refuse_argument(
             StopKind::ValueError,
             1,
-            format_args!("must be between 0 and {MOST_TIMES}"),
+            format_args!("must be from 0 to {MOST_TIMES}"),
         ));
     }
     keep_given_text(&mut function_call)?;
