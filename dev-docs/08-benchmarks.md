@@ -4487,6 +4487,49 @@ ones, which are built small: that script has no loop, and takes 12% of
 PHP's time where 30% is allowed. Read whole it holds 2,274 KiB, 2,366
 before `ctype` and 2,384 with it before this.
 
+### Epic 33: `script-overall.php` against a PHP that waits less
+
+Read through a pipe, PHP writes each `echo` by itself unless its output
+is buffered, as a web server's always is. With `output_buffering=65536`
+PHP is faster on the scripts that print much, and `script-overall.php`
+compiled no longer kept its limit of 25%. Its loop prints, raises
+messages for a handler, and has a `$$name` in the same frame as its
+sums.
+
+An Intel Xeon at 2.60 GHz, 2026-12-30; the middle of 15 rounds in turn,
+read through a pipe; peak memory from `compare_parts.py`.
+
+| Script | PHP | interpreter before | interpreter now | compiled before | compiled now |
+|---|---|---|---|---|---|
+| `script-overall.php` | 6,586 ms | 3,182 ms (48.3%), 4,244 KiB | 3,030 ms (46.0%), 4,028 KiB | 1,657 ms (25.2%), 1,808 KiB | 1,478 ms (22.4%), 1,784 KiB |
+| `script-epic-16.php` | 3,012 ms | 1,765 ms (58.6%), 3,732 KiB | 1,457 ms (48.4%), 3,448 KiB | 847 ms (28.1%), 700 KiB | 756 ms (**25.1%**), 700 KiB |
+| `script-epic-20.php` | 2,500 ms | 1,139 ms (45.6%), 4,120 KiB | 1,112 ms (44.5%), 3,844 KiB | 575 ms (23.0%), 896 KiB | 573 ms (22.9%), 908 KiB |
+
+`script-epic-16.php` compiled is still just over its limit on this
+processor. CI's took it in 18.1% of PHP's time before this, with PHP
+buffered. The times of the other epics' scripts are the same as before
+within the spread. Interpreted, every script holds 5 to 9% less memory;
+compiled, 12 KiB less to 44 KiB more (`script-epic-12-include.php`, 1,616
+to 1,660 KiB, 6.9% of PHP's).
+
+What brought them down:
+
+- **types beside a variable found by its name**, compiled: one `$$name`
+  in a function or file made the compiler forget the type of every
+  variable and temporary value there. Now it forgets the variables' types
+  only, and only after an instruction that may write one behind its name
+  (12,690 to 11,650 instructions a turn of the overall script, and its
+  compiled program is 33 KB smaller);
+- **a message for a handler**, in interpreter mode: the handler's values
+  go straight into its frame, and `trigger_error` with a string goes to it
+  with no list of messages between; a copy of a variable that has no
+  value warns and goes on without the general way;
+- **short outputs**, in interpreter mode: what `echo` prints waits in
+  4,096 bytes, which go out when the next don't fit and at the end;
+- **`error_reporting`, `memory_get_usage` and `memory_get_peak_usage`**,
+  compiled, have quick ways as `ini_get` has, and a string given to a
+  function of the script takes its place in the frame at once.
+
 ## What to look at next
 
 Ordered by how far each part is from its goal, or by how much it would

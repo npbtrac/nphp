@@ -5467,6 +5467,30 @@ pub fn is_number_function(function_number: i64, argument_count: u32) -> bool {
         || (function_number == RAND_FUNCTION && argument_count != 2)
 }
 
+/// Whether a function is one for the handler of messages, or for
+/// settings, limits and memory in use, which interpreter mode does in a
+/// few steps.
+#[inline(always)]
+pub const fn is_handler_function(function_number: i64) -> bool {
+    matches!(
+        function_number,
+        SET_HANDLER_FUNCTION
+            | GET_HANDLER_FUNCTION
+            | RESTORE_HANDLER_FUNCTION
+            | TRIGGER_ERROR_FUNCTION
+            | USER_ERROR_FUNCTION
+            | INI_GET_FUNCTION
+            | INI_SET_FUNCTION
+            | INI_ALTER_FUNCTION
+            | INI_RESTORE_FUNCTION
+            | TIME_LIMIT_FUNCTION
+            | ERROR_REPORTING_FUNCTION
+            | PARSE_QUANTITY_FUNCTION
+            | MEMORY_USAGE_FUNCTION
+            | PEAK_USAGE_FUNCTION
+    )
+}
+
 /// Whether a function is one of `array_functions.rs`, which checks how
 /// many values it gets itself.
 #[inline]
@@ -6767,9 +6791,10 @@ pub fn convert_error_level(
         argument_number: 1,
         parameter_name: "error_level",
     };
-    // PHP keeps the level in a C `int`: its low 32 bits.
+    // Whole, as the setting takes it: the level PHP keeps is its low 32
+    // bits (`find_error_level`).
     convert_to_integer_argument(level_spot, level_view, notice_list)
-        .map(|error_level| Some(i64::from(error_level as i32)))
+        .map(Some)
         .map_err(FunctionFailure::OperationFailed)
 }
 

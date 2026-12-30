@@ -14,8 +14,12 @@
 //!
 //! As in [`crate::whole_loops`], a function has one way to the slots of
 //! another frame, `$GLOBALS`: nothing is known of the script's variables
-//! that one writes ([`BytecodeProgram::outside_slot_items`]), and in a
-//! frame where variables are found by name nothing is known of any.
+//! that one writes ([`BytecodeProgram::outside_slot_items`]) once an
+//! instruction ran that may call a function ([`is_quiet_instruction`]).
+//! An instruction that writes a variable found by its name leaves nothing
+//! known of the frame's variables, but what is in its temporary slots
+//! stays known. Only in a frame that runs code which arrives nothing is
+//! known of any slot.
 
 use crate::extension_registry::find_entry;
 use crate::native_compiler::list_read_slots;
@@ -28,7 +32,7 @@ use crate::value_rules::{
     ABSOLUTE_FUNCTION, ArithmeticOperator, CONVERT_BASE_FUNCTION, CastKind, ComparisonOperator,
     DIVIDE_WHOLE_FUNCTION, FIRST_ARRAY_FUNCTION, GREATEST_PAIR_FUNCTION, IS_FINITE_FUNCTION,
     IS_INFINITE_FUNCTION, IS_NAN_FUNCTION, LEAST_PAIR_FUNCTION, MERSENNE_RAND_FUNCTION,
-    RAISE_FUNCTION, READ_BINARY_FUNCTION, READ_HEX_FUNCTION, READ_OCTAL_FUNCTION,
+    RAISE_FUNCTION, READ_BINARY_FUNCTION, READ_HEX_FUNCTION, READ_OCTAL_FUNCTION, ScopeUse,
     WRITE_BINARY_FUNCTION, WRITE_HEX_FUNCTION, WRITE_OCTAL_FUNCTION,
 };
 use crate::value_types::TypeSet;
@@ -208,6 +212,11 @@ pub struct SlotTypes {
     /// The slots a function may write while an instruction of the block
     /// runs, a call or one that warns ([`list_outside_slots`]).
     outside_slots: Vec<u32>,
+    /// The frame's variables: its first slots.
+    variable_count: u32,
+    /// Whether each instruction surely runs no function; empty when the
+    /// facts are not known.
+    quiet_items: Vec<bool>,
 }
 
 impl SlotTypes {
@@ -233,7 +242,8 @@ impl SlotTypes {
         let mut slot_types = SlotTypes {
             live_slots: LiveSlots::find_live_slots(bytecode_program, block_index),
             slot_set_items,
-            outside_slots: list_outside_slots(bytecode_program, block_index).unwrap_or_default(),
+            outside_slots: list_outside_slots(bytecode_program, block_index),
+            variable_count: find_variable_count(bytecode_program, block_index),
             ..SlotTypes::default()
         };
         if !slot_types.slot_set_items.is_empty() {
@@ -269,6 +279,18 @@ impl SlotTypes {
                 SlotFact::create_fact(self.find_slot_set(slot_index)),
                 |&(_, slot_fact)| slot_fact,
             )
+    }
+
+    /// Whether the variable `slot_index`, which the instruction writes,
+    /// surely holds no string or array when it does.
+    pub fn is_plain_before(&self, instruction_index: usize, slot_index: u32) -> bool {
+        slot_index < self.variable_count
+            && (self.quiet_items.get(instruction_index) == Some(&true)
+                || !self.outside_slots.contains(&slot_index))
+            && !self
+                .find_slot_fact(instruction_index, slot_index)
+                .type_set
+                .may_be(SlotKinds::COUNTED_VALUE)
     }
 
     /// Whether the division at `instruction_index` gives a float even where
@@ -383,8 +405,13 @@ impl SlotTypes {
                 slot_facts.clone_from(&head_facts[instruction_index]);
             }
             let Some(known_facts) = &mut slot_facts else {
+                self.quiet_items.push(false);
                 continue;
             };
+            self.quiet_items
+                .push(is_quiet_instruction(code_instruction, &|value_operand| {
+                    read_operand(bytecode_program, known_facts, value_operand)
+                }));
             for slot_index in list_touched_slots(bytecode_program, code_instruction) {
                 if let Some(&slot_fact) = known_facts.get(slot_index as usize) {
                     self.fact_items.push((slot_index, slot_fact));
@@ -422,6 +449,7 @@ impl SlotTypes {
     ) -> Option<Vec<SlotFact>> {
         let code_instruction = instruction_items[instruction_index];
         let read_fact = |value_operand| read_operand(bytecode_program, slot_facts, value_operand);
+        let is_quiet = is_quiet_instruction(code_instruction, &read_fact);
         let mut given_fact = find_given_fact(
             code_instruction,
             &read_fact,
@@ -457,9 +485,15 @@ impl SlotTypes {
             } => (comparison_operator, left_operand, right_operand, jump_when),
             _ => {
                 self.write_facts(bytecode_program, code_instruction, given_fact, slot_facts);
+                if !is_quiet {
+                    forget_slots(self.outside_slots.iter().copied(), slot_facts);
+                }
                 return None;
             }
         };
+        if !is_quiet {
+            forget_slots(self.outside_slots.iter().copied(), slot_facts);
+        }
         let (ValueOperand::SlotValue(left_slot), ValueOperand::ConstantValue(right_number)) =
             (left_operand, right_operand)
         else {
@@ -523,8 +557,9 @@ impl SlotTypes {
             }
             return;
         }
-        let written_slots = list_written_slots(bytecode_program, code_instruction);
-        for slot_index in written_slots.unwrap_or_default() {
+        let (written_slots, is_any_variable) =
+            list_block_writes(bytecode_program, code_instruction).unwrap_or_default();
+        for slot_index in written_slots {
             let slot_set = self.find_slot_set(slot_index);
             if let Some(slot_fact) = slot_facts.get_mut(slot_index as usize) {
                 *slot_fact = match given_fact {
@@ -539,10 +574,8 @@ impl SlotTypes {
                 };
             }
         }
-        for &slot_index in &self.outside_slots {
-            if let Some(slot_fact) = slot_facts.get_mut(slot_index as usize) {
-                *slot_fact = SlotFact::ANY_VALUE;
-            }
+        if is_any_variable {
+            forget_slots(0..self.variable_count, slot_facts);
         }
     }
 
@@ -733,22 +766,183 @@ fn join_head(head_facts: &mut Option<Vec<SlotFact>>, slot_facts: &[SlotFact]) ->
     is_changed
 }
 
+fn forget_slots(slot_items: impl Iterator<Item = u32>, slot_facts: &mut [SlotFact]) {
+    for slot_index in slot_items {
+        if let Some(slot_fact) = slot_facts.get_mut(slot_index as usize) {
+            *slot_fact = SlotFact::ANY_VALUE;
+        }
+    }
+}
+
+fn find_variable_count(bytecode_program: &BytecodeProgram, block_index: usize) -> u32 {
+    bytecode_program.frame_items[bytecode_program.block_items[block_index].frame_index]
+        .variable_count
+}
+
 /// The slots of the block's frame that a function may write through
-/// `$GLOBALS`; `None` when it may write any of them.
-fn list_outside_slots(bytecode_program: &BytecodeProgram, block_index: usize) -> Option<Vec<u32>> {
+/// `$GLOBALS`: all variables when it finds them by name.
+fn list_outside_slots(bytecode_program: &BytecodeProgram, block_index: usize) -> Vec<u32> {
     let frame_index = bytecode_program.block_items[block_index].frame_index;
     if bytecode_program.frame_items[frame_index]
         .function_index
         .is_some()
     {
-        return Some(Vec::new());
+        return Vec::new();
     }
-    bytecode_program.outside_slot_items.clone()
+    match &bytecode_program.outside_slot_items {
+        Some(outside_slots) => outside_slots.clone(),
+        None => (0..find_variable_count(bytecode_program, block_index)).collect(),
+    }
+}
+
+/// The slots an instruction writes in the frame it runs in, and whether it
+/// may write any of the frame's variables beside them, found by name.
+/// `None` for one that runs code that arrives.
+fn list_block_writes(
+    bytecode_program: &BytecodeProgram,
+    code_instruction: CodeInstruction,
+) -> Option<(Vec<u32>, bool)> {
+    let is_found = |slot_index: &u32| *slot_index != NO_RESULT_SLOT;
+    Some(match code_instruction {
+        CodeInstruction::ReadByName {
+            target_slot,
+            is_taken: true,
+            ..
+        }
+        | CodeInstruction::UseScope {
+            target_slot,
+            scope_use: ScopeUse::ExtractArray,
+            ..
+        }
+        | CodeInstruction::AskParameter { target_slot, .. } => (vec![target_slot], true),
+        CodeInstruction::WriteByName { .. } | CodeInstruction::UnsetByName { .. } => {
+            (Vec::new(), true)
+        }
+        CodeInstruction::LinkByName {
+            linked_slot,
+            checked_slot,
+            ..
+        } => (
+            [linked_slot, checked_slot]
+                .into_iter()
+                .filter(is_found)
+                .collect(),
+            true,
+        ),
+        CodeInstruction::DeclareFunction { .. } => (Vec::new(), false),
+        CodeInstruction::StartSharedWalk {
+            list_slot,
+            walked_slot,
+        } => (vec![list_slot, list_slot + 1, walked_slot], true),
+        CodeInstruction::WalkShared {
+            list_slot,
+            walked_slot,
+            value_slot,
+            key_slot,
+            ..
+        } => (
+            [list_slot, list_slot + 1, walked_slot, value_slot, key_slot]
+                .into_iter()
+                .filter(is_found)
+                .collect(),
+            true,
+        ),
+        CodeInstruction::EndSharedWalk { list_slot } => (vec![list_slot, list_slot + 1], true),
+        _ => (
+            list_written_slots(bytecode_program, code_instruction)?,
+            false,
+        ),
+    })
+}
+
+/// Whether an instruction surely runs no function, for what its operands
+/// hold: it calls none, and gives no warning, which the script's error
+/// handler would take. What ends the script may be neither.
+fn is_quiet_instruction(
+    code_instruction: CodeInstruction,
+    read_fact: &dyn Fn(ValueOperand) -> SlotFact,
+) -> bool {
+    let is_number = |value_operand| read_fact(value_operand).is_number();
+    let is_set = |value_operand| {
+        !read_fact(value_operand)
+            .type_set
+            .may_be(SlotKinds::UNSET_SLOT)
+    };
+    // PHP warns of a NAN used as a condition.
+    let is_plain_condition = |value_operand| {
+        is_set(value_operand)
+            && !read_fact(value_operand)
+                .type_set
+                .may_be(SlotKinds::FLOAT_NUMBER)
+    };
+    match code_instruction {
+        CodeInstruction::JumpTo { .. }
+        | CodeInstruction::PathKey { .. }
+        | CodeInstruction::PrintText { .. }
+        | CodeInstruction::RandomInto { .. }
+        | CodeInstruction::JumpIfPresent { .. }
+        | CodeInstruction::StartArray { .. }
+        | CodeInstruction::MoveValue { .. }
+        | CodeInstruction::UnsetSlot { .. } => true,
+        CodeInstruction::CopyValue { source_operand, .. } => is_set(source_operand),
+        CodeInstruction::EchoValue { echo_operand } => is_number(echo_operand),
+        CodeInstruction::ArithmeticValue {
+            arithmetic_operator,
+            left_operand,
+            right_operand,
+            ..
+        } => match arithmetic_operator {
+            ArithmeticOperator::AddOperator
+            | ArithmeticOperator::SubtractOperator
+            | ArithmeticOperator::MultiplyOperator
+            | ArithmeticOperator::DivideOperator
+            | ArithmeticOperator::OrderOperator => {
+                is_number(left_operand) && is_number(right_operand)
+            }
+            // PHP warns of a power of 0 below 0.
+            ArithmeticOperator::PowerOperator => false,
+            _ => read_fact(left_operand).is_whole() && read_fact(right_operand).is_whole(),
+        },
+        CodeInstruction::CompareValues {
+            left_operand,
+            right_operand,
+            ..
+        }
+        | CodeInstruction::JumpIfLess {
+            left_operand,
+            right_operand,
+            ..
+        }
+        | CodeInstruction::JumpIfCompare {
+            left_operand,
+            right_operand,
+            ..
+        } => is_number(left_operand) && is_number(right_operand),
+        CodeInstruction::JumpIfValue {
+            condition_operand, ..
+        } => is_plain_condition(condition_operand),
+        CodeInstruction::NotValue { source_operand, .. } => is_plain_condition(source_operand),
+        CodeInstruction::CastValue {
+            cast_kind,
+            source_operand,
+            ..
+        } => {
+            let type_set = read_fact(source_operand).type_set;
+            type_set.is_only(SlotKinds::WHOLE_NUMBER.join_set(SlotKinds::BOOLEAN_VALUE))
+                || (cast_kind.is_type_test() && is_set(source_operand))
+        }
+        CodeInstruction::StepSlot { variable_slot, .. }
+        | CodeInstruction::StepInto { variable_slot, .. } => {
+            is_number(ValueOperand::SlotValue(variable_slot))
+        }
+        _ => false,
+    }
 }
 
 /// What each slot of the block's frame can hold, from every instruction of
 /// the frame's blocks: the types each gives, for the types its operands
-/// can have, until nothing is added. Empty when one may write any slot.
+/// can have, until nothing is added. Empty when one runs code that
+/// arrives.
 fn find_slot_sets(
     bytecode_program: &BytecodeProgram,
     (block_index, parameter_count): (usize, u32),
@@ -778,10 +972,7 @@ fn find_slot_sets(
             })
         })
         .collect();
-    let Some(outside_slots) = list_outside_slots(bytecode_program, block_index) else {
-        return Vec::new();
-    };
-    for slot_index in outside_slots {
+    for slot_index in list_outside_slots(bytecode_program, block_index) {
         if let Some(slot_fact) = slot_facts.get_mut(slot_index as usize) {
             slot_fact.type_set = SlotKinds::ANY_TYPE;
         }
@@ -794,9 +985,14 @@ fn find_slot_sets(
         for (instruction_index, &code_instruction) in
             code_block.instruction_items.iter().enumerate()
         {
-            let Some(written_slots) = list_written_slots(bytecode_program, code_instruction) else {
+            let Some((written_slots, is_any_variable)) =
+                list_block_writes(bytecode_program, code_instruction)
+            else {
                 return Vec::new();
             };
+            if is_any_variable {
+                forget_slots(0..frame_layout.variable_count, &mut slot_facts);
+            }
             if let Some((moved_slot, left_set)) = find_moved_slot(code_instruction) {
                 let type_set = &mut slot_facts[moved_slot as usize].type_set;
                 *type_set = type_set.join_set(left_set);

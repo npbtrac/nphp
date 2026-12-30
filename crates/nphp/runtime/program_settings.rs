@@ -323,8 +323,9 @@ pub fn write_level_value(error_level: i64) -> bool {
     }
     settings_state.value_blocks[own_index] = level_block;
     settings_state.changed_bits |= 1 << own_index;
+    // PHP keeps the level in a C `int`: its low 32 bits.
     // Safety: a fixed field of the program's memory.
-    unsafe { *(ERROR_LEVEL_ADDRESS as *mut i64) = error_level ^ E_ALL };
+    unsafe { *(ERROR_LEVEL_ADDRESS as *mut i64) = i64::from(error_level as i32) ^ E_ALL };
     true
 }
 

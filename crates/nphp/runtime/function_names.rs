@@ -56,7 +56,7 @@ use crate::program_settings::{
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
     FATAL_KIND, UserCall, ValueCell, allocate_uncounted, append_call_frame, copy_cell, find_heap_state, find_held_cell, find_stop_kind,
-    keep_message, keep_message_bytes, keep_notices, read_tag, release_uncounted, release_value, view_cell, write_exit_call,
+    keep_message, keep_message_bytes, keep_notices, read_cell_words, read_tag, release_uncounted, release_value, view_cell, write_exit_call,
     write_failure, write_stop,
 };
 use crate::value_rules::{
@@ -685,6 +685,27 @@ pub unsafe extern "C" fn nphp_call_known(
     constant_cell: *mut ValueCell,
     function_number: i64,
 ) -> NumberPair {
+    // Those with a quick way, each with its number a constant.
+    macro_rules! call_quickly {
+        ($($known_number:ident),*) => {
+            match function_number {
+                $($known_number => {
+                    // Safety: as this function's contract.
+                    return unsafe {
+                        call_known_function(
+                            $known_number,
+                            (argument_cells, argument_count),
+                            function_table,
+                            switch_base,
+                            constant_cell,
+                        )
+                    };
+                })*
+                _ => {}
+            }
+        };
+    }
+    call_quickly!(INI_ALTER_FUNCTION, MEMORY_USAGE_FUNCTION, PEAK_USAGE_FUNCTION);
     let mut call_state = CallState {
         function_number,
         argument_cells: argument_cells as u64,
@@ -1289,7 +1310,7 @@ unsafe fn resolve_own_call(
                     Ok(Some(new_level)) if new_level != old_level => {
                         // The setting `error_reporting` takes the number.
                         if !write_level_value(new_level) {
-                            write_error_level(new_level);
+                            write_error_level(i64::from(new_level as i32));
                         }
                     }
                     Ok(Some(_)) => {}
@@ -1975,7 +1996,22 @@ pub unsafe extern "C" fn nphp_pass_arguments(
 ) -> u64 {
     for argument_index in 0..argument_count.min(parameter_count) as usize {
         // Safety: the index stays below both the frame's parameters and the call's values.
-        unsafe { copy_cell(frame_cells.add(argument_index), argument_cells.add(argument_index)) };
+        let (frame_cell, argument_cell) =
+            unsafe { (frame_cells.add(argument_index), argument_cells.add(argument_index)) };
+        let argument_tag = read_tag(argument_cell);
+        // The frame's cell is unset: a string (one use more) or a value
+        // that holds no memory takes its place at once.
+        // Safety: as above; a cell tagged as a string holds a live one.
+        unsafe {
+            if argument_tag == TEXT_TAG {
+                text_heap::retain_text((*argument_cell).cell_payload as *mut TextBlock);
+                *frame_cell = read_cell_words(argument_cell);
+            } else if argument_tag < TEXT_TAG {
+                *frame_cell = read_cell_words(argument_cell);
+            } else {
+                copy_cell(frame_cell, argument_cell);
+            }
+        }
     }
     if count_slot == u64::from(u32::MAX) {
         return 0;
@@ -3154,6 +3190,23 @@ unsafe fn resolve_quick_call(
         }
         ERROR_REPORTING_FUNCTION if argument_count == 0 => {
             give_value(call_state, read_error_level() as u64, INTEGER_TAG);
+            Some(0)
+        }
+        ERROR_REPORTING_FUNCTION if argument_count == 1 && read_tag(argument_cells) == INTEGER_TAG => {
+            // Safety: a whole number's cell.
+            let new_level = unsafe { (*argument_cells).cell_payload } as i64;
+            let old_level = read_error_level();
+            // The setting `error_reporting` takes the number.
+            if new_level != old_level && !write_level_value(new_level) {
+                return None;
+            }
+            give_value(call_state, old_level as u64, INTEGER_TAG);
+            Some(0)
+        }
+        MEMORY_USAGE_FUNCTION | PEAK_USAGE_FUNCTION if argument_count == 0 => {
+            let usage_value =
+                find_usage_value(call_state.function_number, None, &NoticeList::default());
+            give_value(call_state, usage_value as u64, INTEGER_TAG);
             Some(0)
         }
         INI_GET_FUNCTION if argument_count == 1 => {
