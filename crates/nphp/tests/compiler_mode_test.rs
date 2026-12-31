@@ -1035,7 +1035,12 @@ fn keep_small_program() {
         // the tables by which code goes on for a value's kind (3 KB, which
         // takes the constant data to one more page; 249.9 KB in all). The
         // code itself is 2 KB smaller.
-        program_bytes.len() < 251 * 1024,
+        // Epic 33 puts the rare part of what programs call most in
+        // functions of their own, so that the usual part saves no
+        // registers, and gives short lists and tables shorter ways: about
+        // 2 KB, which takes the code to one more page (253.9 KB in all).
+        // This script itself runs in one page more (152 KiB).
+        program_bytes.len() < 254 * 1024,
         "the file is {} bytes",
         program_bytes.len()
     );
@@ -1092,8 +1097,9 @@ fn keep_small_program() {
         // memory, the 32 recent places of large tables, the strings of
         // short keys and the last missed key (0.5 KB; 373.1 KB in all).
         // Epic 19, story 3 adds its code named above (393 KB in all),
-        // and story 5 the page of its tables (396.4 KB in all).
-        memory_total < 398 * 1024,
+        // and story 5 the page of its tables (396.4 KB in all). Epic 33
+        // adds the page of code named above (401.4 KB in all).
+        memory_total < 402 * 1024,
         "the program asks for {memory_total} bytes"
     );
 }

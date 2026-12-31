@@ -1132,9 +1132,12 @@ The numbers that count come from the test of story 8
 (`crates/nphp/tests/php_comparison_test.rs`), which CI runs in the
 [comparison image](01-comparison-image.md) on every pull request: 3
 rounds per script and mode, PHP then nphp in each round, on the same
-machine. It prints every round's time and memory for PHP and nphp, the
-averages, and whether each limit is met. By hand, on any Linux machine
-with PHP:
+machine. PHP runs with its output buffered (`-d output_buffering=65536`),
+as nphp buffers its own: with none, PHP writes each `echo` with a system
+call of its own, and its time says how often a script prints
+([08-benchmarks.md](08-benchmarks.md#phps-output-buffered-dec-29-2026)). It prints every round's
+time and memory for PHP and nphp, the averages, and whether each limit is
+met. By hand, on any Linux machine with PHP:
 
 ```bash
 cargo test --release --test php_comparison_test -- --ignored --nocapture
@@ -2257,7 +2260,8 @@ choosing and the words `and`, `or` and `xor`,
 every cast of every kind of value, `isset`, `empty` and `unset` (story 6:
 `casts.php` and `variable_checks.php`), the other statements (story 7:
 `statements.php` and `jumps.php`), arrays (epic 18, story 2:
-`array_values.php`, `array_loops.php` and `array_missed_keys.php`;
+`array_values.php`, `array_loops.php`, `array_missed_keys.php` and
+`array_quick_ends.php`;
 story 3: `array_compare.php`,
 `array_copies.php`, under a memory limit no needless copy fits in,
 `changed_copies.php` for the copies written over the array a variable
@@ -2349,6 +2353,14 @@ have no value; `array_looked_results.php` for results that are only looked
 into, and those that have to be made after all; `array_key_tests.php` for
 joined keys and for tables with an element taken out; `array_missed_keys.php`
 for keys looked for, then added after other elements came or went;
+`array_quick_ends.php` for `[]` after keys, the next key and sums with
+`null` and booleans; `steps_between_numbers.php` for loops of many whole
+numbers with `echo`, `@`, short calls, `ctype` functions and variables and
+functions by a worked-out name between them;
+`light_calls_with_more.php` for calls by such a name with more values than
+the function has parameters; `short_text_compare.php` for strings compared with
+short ones written in the script; `many_random_places.php` and
+`many_seeded_places.php` for ten places with `rand` in one loop;
 `list_remade_references.php` for lists given `[]` after a `foreach` by
 reference; `reference_sums.php` for sums of references;
 `array_index_numbers.php` for ranges from `-0.0` and columns whose index

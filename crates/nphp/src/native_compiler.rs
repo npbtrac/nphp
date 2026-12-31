@@ -11724,6 +11724,14 @@ impl NativeCompiler<'_> {
         let done_label = self.code_assembler.create_label();
         let has_constant_item = matches!(left_operand, ValueOperand::ConstantItem(_))
             || matches!(right_operand, ValueOperand::ConstantItem(_));
+        let is_short_text = self.emit_short_compare(
+            bytecode_program,
+            (comparison_operator, left_operand, right_operand),
+            general_label,
+        );
+        if is_short_text {
+            self.code_assembler.begin_cold_code();
+        }
         if !has_constant_item {
             self.emit_integer_check(left_operand, general_label);
             self.emit_integer_check(right_operand, general_label);
@@ -11766,11 +11774,60 @@ impl NativeCompiler<'_> {
         if is_opposite {
             assembler.emit_bytes(&[0x48, 0x83, 0xF0, 0x01]); // xor rax, 1
         }
-        if !has_constant_item {
+        if !has_constant_item || is_short_text {
             assembler.emit_jump(done_label);
             assembler.end_cold_code();
         }
         assembler.place_label(done_label);
+    }
+
+    /// `$slot === '<string>'` and `!==`, of [`Self::emit_compare`], for a
+    /// string of up to 8 bytes: rax = 1 or 0 for a slot that holds a
+    /// string, its bytes compared as one word; on to `general_label` for
+    /// any other value. `false`, with nothing written, for any other
+    /// comparison, and for code that runs once, where the call is shorter.
+    fn emit_short_compare(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        (comparison_operator, left_operand, right_operand): (
+            ComparisonOperator,
+            ValueOperand,
+            ValueOperand,
+        ),
+        general_label: CodeLabel,
+    ) -> bool {
+        let is_identical = match comparison_operator {
+            ComparisonOperator::IsIdentical => true,
+            ComparisonOperator::NotIdentical => false,
+            _ => return false,
+        };
+        let ValueOperand::SlotValue(tested_slot) = left_operand else {
+            return false;
+        };
+        let Some(text_bytes) = find_short_text(bytecode_program, right_operand) else {
+            return false;
+        };
+        if !self.is_repeated() {
+            return false;
+        }
+        let slot_base = self.slot_base;
+        let assembler = &mut self.code_assembler;
+        let ended_label = assembler.create_label();
+        assembler.emit_compare_byte(find_tag_field(slot_base, tested_slot), TEXT_TAG);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+        assembler.emit_load_memory(RDX_REGISTER, find_cell_field(slot_base, tested_slot));
+        // The answer for a string of another length.
+        assembler.emit_load_constant(RAX_REGISTER, i64::from(!is_identical));
+        emit_length_compare(assembler, text_bytes.len());
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, ended_label);
+        emit_bytes_compare(assembler, text_bytes);
+        assembler.emit_set_if(if is_identical {
+            EQUAL_CONDITION
+        } else {
+            NOT_EQUAL_CONDITION
+        });
+        assembler.place_label(ended_label);
+        true
     }
 
     /// Jumps to `target_label` when `left <operator> right` is
@@ -11949,6 +12006,7 @@ impl NativeCompiler<'_> {
             return None;
         };
         let cell_offset = self.find_constant_cell(script_constant);
+        let short_text = find_short_text(bytecode_program, right_operand);
         let (same_label, other_label) = if jump_when == is_identical {
             (target_label, done_label)
         } else {
@@ -11964,6 +12022,16 @@ impl NativeCompiler<'_> {
         assembler.emit_jump_if(EQUAL_CONDITION, other_label);
         assembler.emit_jump(general_label);
         assembler.place_label(text_label);
+        if let Some(text_bytes) = short_text {
+            // All its bytes are one word: nothing is left for the runtime.
+            assembler.emit_load_memory(RDX_REGISTER, find_cell_field(slot_base, tested_slot));
+            emit_length_compare(assembler, text_bytes.len());
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
+            emit_bytes_compare(assembler, text_bytes);
+            assembler.emit_jump_if(EQUAL_CONDITION, same_label);
+            assembler.emit_jump(other_label);
+            return Some(general_label);
+        }
         assembler.emit_load_memory(RAX_REGISTER, find_cell_field(slot_base, tested_slot));
         assembler.emit_load_address(RCX_REGISTER, cell_offset);
         assembler.emit_base_operation(native_arrays::LOAD_WORD, RCX_REGISTER, RCX_REGISTER, 0);
@@ -16551,6 +16619,60 @@ fn find_frame_size(bytecode_program: &BytecodeProgram, function_index: u32) -> O
     let function_block = bytecode_program.function_block_items[function_index as usize]?;
     let frame_index = bytecode_program.block_items[function_block].frame_index;
     Some(CELL_SIZE * bytecode_program.frame_items[frame_index].slot_count)
+}
+
+/// The bytes of a string written in the script that a register has room
+/// for: 1 to 8.
+fn find_short_text(
+    bytecode_program: &BytecodeProgram,
+    value_operand: ValueOperand,
+) -> Option<&[u8]> {
+    let ValueOperand::ConstantItem(constant_index) = value_operand else {
+        return None;
+    };
+    match bytecode_program
+        .constant_items
+        .get(constant_index as usize)?
+    {
+        ScriptConstant::TextBytes(text_bytes) if matches!(text_bytes.len(), 1..=8) => {
+            Some(text_bytes)
+        }
+        _ => None,
+    }
+}
+
+/// Compares the length of the string whose block is at rdx.
+fn emit_length_compare(assembler: &mut CodeAssembler, text_length: usize) {
+    const LENGTH_OFFSET: u8 = TEXT_LENGTH_OFFSET as u8;
+    // cmp dword [rdx + disp8], imm8
+    assembler.emit_bytes(&[0x83, 0x7A, LENGTH_OFFSET, text_length as u8]);
+}
+
+/// Compares the bytes of the string whose block is at rdx with
+/// `text_bytes`, as many, 1 to 8: a block has room for 8 when it has one.
+/// What is past the string is shifted out. rcx is used, and rdx.
+fn emit_bytes_compare(assembler: &mut CodeAssembler, text_bytes: &[u8]) {
+    const BYTES_OFFSET: u8 = TEXT_HEADER_SIZE as u8;
+    let mut word_bytes = [0; 8];
+    word_bytes[8 - text_bytes.len()..].copy_from_slice(text_bytes);
+    let shifted_word = u64::from_le_bytes(word_bytes);
+    if text_bytes.len() <= 4 {
+        assembler.emit_bytes(&[0x8B, 0x4A, BYTES_OFFSET]); // mov ecx, [rdx + disp8]
+        if text_bytes.len() < 4 {
+            let past_bits = 8 * (4 - text_bytes.len()) as u8;
+            assembler.emit_bytes(&[0xC1, 0xE1, past_bits]); // shl ecx, imm8
+        }
+        assembler.emit_bytes(&[0x81, 0xF9]); // cmp ecx, imm32
+        assembler.emit_bytes(&((shifted_word >> 32) as u32).to_le_bytes());
+        return;
+    }
+    assembler.emit_bytes(&[0x48, 0x8B, 0x4A, BYTES_OFFSET]); // mov rcx, [rdx + disp8]
+    if text_bytes.len() < 8 {
+        let past_bits = 8 * (8 - text_bytes.len()) as u8;
+        assembler.emit_bytes(&[0x48, 0xC1, 0xE1, past_bits]); // shl rcx, imm8
+    }
+    assembler.emit_load_constant(RDX_REGISTER, shifted_word as i64);
+    assembler.emit_register_operation(CMP_OPCODE, RCX_REGISTER, RDX_REGISTER);
 }
 
 /// The runtime's routine for a comparison by the rules, and whether what

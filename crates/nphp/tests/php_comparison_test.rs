@@ -47,6 +47,13 @@
 //! resident memory (`VmHWM`, read just before it exits). Both are
 //! measured from outside the process, the same way for PHP and nphp.
 //!
+//! PHP's command line writes each `echo` with a system call of its own,
+//! unless its output is buffered: with none, the comparison would measure
+//! how often a script prints, and what reads it, more than what it does.
+//! So PHP runs with a buffer for its output ([`PHP_ARGUMENTS`]), as nphp
+//! has one of its own, and each of its runs is checked to have written no
+//! more often than its buffer was full ([`check_write_count`]).
+//!
 //! It times programs, so it runs only when asked, in the comparison image
 //! (CI does this on every pull request) or on any Linux machine with PHP:
 //!
@@ -81,6 +88,12 @@ const INCLUDE_LIMITS: ScriptLimits = ScriptLimits {
     ..SCRIPT_LIMITS
 };
 
+/// PHP's buffer for its output, in bytes: it writes when this is full, and
+/// at its end.
+const PHP_BUFFER_SIZE: usize = 65536;
+/// How PHP runs a script: with no `php.ini`, and with its output buffered.
+const PHP_ARGUMENTS: [&str; 3] = ["-n", "-d", "output_buffering=65536"];
+
 unsafe extern "C" {
     fn ptrace(trace_request: i32, ...) -> i64;
     fn waitpid(process_id: i32, wait_status: *mut i32, wait_options: i32) -> i32;
@@ -100,10 +113,12 @@ const PTRACE_O_TRACEEXIT: i64 = 0x40;
 const PTRACE_EVENT_EXIT: i32 = 6;
 const SIGTRAP_SIGNAL: i32 = 5;
 
-/// One run: its time, its peak memory in KiB, what it printed.
+/// One run: its time, its peak memory in KiB, how many system calls it
+/// wrote with, what it printed.
 struct RunMeasure {
     run_time: Duration,
     peak_memory: i64,
+    write_count: usize,
     run_output: Vec<u8>,
 }
 
@@ -166,6 +181,7 @@ fn measure_run(program_path: &Path, argument_items: &[&str], working_folder: &Pa
         }
     };
     let mut peak_memory = None;
+    let mut write_count = 0;
     let exit_status = loop {
         let mut wait_status = 0;
         let waited_id = unsafe { waitpid(process_id, &mut wait_status, 0) };
@@ -183,6 +199,7 @@ fn measure_run(program_path: &Path, argument_items: &[&str], working_folder: &Pa
         let mut resume_signal = 0;
         if stop_signal == SIGTRAP_SIGNAL && wait_status >> 16 == PTRACE_EVENT_EXIT {
             peak_memory = Some(read_peak_memory(process_id));
+            write_count = read_write_count(process_id);
         } else if stop_signal == SIGTRAP_SIGNAL && peak_memory.is_none() {
             // The stop at exec: ask for the stop at exit too.
             check_trace(
@@ -216,6 +233,7 @@ fn measure_run(program_path: &Path, argument_items: &[&str], working_folder: &Pa
     RunMeasure {
         run_time,
         peak_memory: peak_memory.expect("the stop at exit"),
+        write_count,
         run_output,
     }
 }
@@ -229,6 +247,27 @@ fn read_peak_memory(process_id: i32) -> i64 {
         .find_map(|status_line| status_line.strip_prefix("VmHWM:"))
         .and_then(|value_text| value_text.trim().trim_end_matches("kB").trim().parse().ok())
         .expect("VmHWM")
+}
+
+/// How many system calls a living process has written with (`syscw`).
+fn read_write_count(process_id: i32) -> usize {
+    let count_text =
+        std::fs::read_to_string(format!("/proc/{process_id}/io")).expect("its reads and writes");
+    count_text
+        .lines()
+        .find_map(|count_line| count_line.strip_prefix("syscw:"))
+        .and_then(|value_text| value_text.trim().parse().ok())
+        .expect("syscw")
+}
+
+/// Checks that PHP wrote only when its buffer was full, and once at its
+/// end: its time then doesn't depend on how often the script prints.
+fn check_write_count(script_label: &str, write_count: usize, output_size: usize) {
+    let most_writes = output_size / PHP_BUFFER_SIZE + 1;
+    assert!(
+        write_count <= most_writes,
+        "{script_label}: PHP wrote {output_size} bytes with {write_count} system calls, not at most {most_writes}: its output is not buffered"
+    );
 }
 
 /// How many turns the loop of each script has.
@@ -356,12 +395,14 @@ fn compare_script(
     mode_items: &[ComparedMode],
 ) -> Vec<String> {
     let php_binary = find_php_binary();
+    let php_arguments = [&PHP_ARGUMENTS[..], &[script_name]].concat();
     let mut php_measures = Vec::new();
     let mut mode_measures: Vec<Vec<RunMeasure>> = mode_items.iter().map(|_| Vec::new()).collect();
     println!("{script_label}:");
     for round_number in 1..=ROUND_COUNT {
-        let mut php_measure = measure_run(&php_binary, &["-n", script_name], script_folder);
+        let mut php_measure = measure_run(&php_binary, &php_arguments, script_folder);
         let php_output = core::mem::take(&mut php_measure.run_output);
+        check_write_count(script_label, php_measure.write_count, php_output.len());
         let (php_lines, php_end) = check_totals("php -n", &php_output, expected_count);
         drop(php_output);
         let mut round_text = format!(
@@ -440,8 +481,9 @@ fn compare_scripts_with_php() {
         .output_within_limit()
         .expect("PHP runs");
     println!(
-        "PHP {} (php -n: no OPcache, no JIT)",
-        String::from_utf8_lossy(&php_version.stdout)
+        "PHP {} (php {}: no OPcache, no JIT)",
+        String::from_utf8_lossy(&php_version.stdout),
+        PHP_ARGUMENTS.join(" ")
     );
     // The shares differ from one processor to another: the log names it.
     let processor_name = std::fs::read_to_string("/proc/cpuinfo")

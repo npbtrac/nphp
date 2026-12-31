@@ -1131,6 +1131,10 @@ fn prepare_bytecode(
                     variable_count,
                     &joined_range,
                 );
+                #[cfg(not(nphp_runtime))]
+                if code_block.body_function.is_none() {
+                    find_own_globals(&mut run_instruction_items);
+                }
                 // Once each step is what it stays.
                 mark_number_loops(&mut run_instruction_items, &joined_range);
             }
@@ -1369,6 +1373,8 @@ fn create_interpreter<'run>(
         direct_call_items: &prepared_program.direct_call_items,
         light_program: prepared_program.light_program.as_deref(),
         handed_place: (0, 0),
+        #[cfg(not(nphp_runtime))]
+        host_left: HostLeft::StepsLeft,
         slot_cells,
         constant_values,
         random_source,
@@ -2429,6 +2435,25 @@ impl<'run> OutputTarget<'run> {
             return Ok(());
         }
         self.write_long_output(output_bytes)
+    }
+
+    /// [`Self::write_output`] for bytes that only wait: `false`, with
+    /// nothing done, when they have to go out, which may fail.
+    #[cfg(not(nphp_runtime))]
+    #[inline(always)]
+    fn write_waiting(&mut self, output_bytes: &[u8]) -> bool {
+        match self {
+            OutputTarget::OutputSink(_, waiting_bytes) => {
+                if output_bytes.len() > waiting_bytes.capacity() - waiting_bytes.len() {
+                    return false;
+                }
+                waiting_bytes.extend_from_slice(output_bytes);
+            }
+            OutputTarget::OutputBuffer(output_buffer) => {
+                output_buffer.extend_from_slice(output_bytes);
+            }
+        }
+        true
     }
 
     /// Sends the bytes that wait to the script's own output.
@@ -4032,6 +4057,18 @@ enum RunInstruction {
         is_named: bool,
         target_index: u32,
     },
+    /// [`CodeInstruction::ReadGlobal`] in the script's own code, whose
+    /// slots are those it reads ([`find_own_globals`]).
+    #[cfg(not(nphp_runtime))]
+    ReadOwnGlobal {
+        target_slot: u32,
+        global_slot: u32,
+        is_quiet: bool,
+    },
+    /// [`RunInstruction::JumpAlways`] to many steps of
+    /// [`run_number_steps`]'s kinds: the run goes on there
+    /// ([`mark_number_loops`]).
+    JumpThenTurn { target_index: u32 },
     /// A key of the path of the step before it, a string written in the
     /// script.
     KnownPathKey(KnownKey),
@@ -6398,6 +6435,9 @@ struct ScriptInterpreter<'run> {
     /// Where the usual loop goes on after light calls were handed back
     /// to it ([`LightExit::HandedBack`]): a block, and an index there.
     handed_place: (usize, usize),
+    /// What is left of the step that left the loop of numbers.
+    #[cfg(not(nphp_runtime))]
+    host_left: HostLeft,
     /// The value of each variable and temporary value, by slot.
     slot_cells: Vec<ScriptValue>,
     /// The values written in the script, by constant index.
@@ -7957,13 +7997,17 @@ impl<'run> ScriptInterpreter<'run> {
     ) -> LightExit {
         let argument_count = argument_range.len() as u32;
         let mut light_cells = [LightCell::NO_VALUE; SLOT_COUNT];
-        for (light_cell, argument_value) in
-            light_cells.iter_mut().zip(&self.slot_cells[argument_range])
-        {
+        let parameter_count = found_entry.parameter_count as usize;
+        for (argument_index, argument_value) in self.slot_cells[argument_range].iter().enumerate() {
             let Some(argument_cell) = LightCell::find_cell(argument_value) else {
                 return LightExit::NotStarted;
             };
-            *light_cell = argument_cell;
+            // One past the parameters is dropped.
+            if argument_index < parameter_count
+                && let Some(light_cell) = light_cells.get_mut(argument_index)
+            {
+                *light_cell = argument_cell;
+            }
         }
         found_entry.keep_count(&mut light_cells, argument_count);
         self.run_light_cells(
@@ -8203,29 +8247,287 @@ impl<'run> ScriptInterpreter<'run> {
     }
 
     /// [`run_number_steps`], from a loop's end: out of the interpreter's
-    /// loop, whose code has one call for each kind of end.
+    /// loop, whose code has one call for each kind of end. Gives the steps
+    /// to go on with, of the block that runs then ([`Self::running_block`]:
+    /// a light call that stopped has entered another), or how a failed
+    /// step ends this one.
     #[inline(never)]
     fn run_number_turns(
         &mut self,
         block_index: usize,
         step_items: &'run [RunInstruction],
         start_index: u32,
-    ) -> &'run [RunInstruction] {
+    ) -> Result<&'run [RunInstruction], Result<BlockExit, RunStop>> {
+        self.running_block = block_index;
         // The script's own variables by their names, when these slots are
         // the script's.
         let script_program = self.script_program;
-        let global_names = (self.is_script_scope
-            && self.call_record_items.is_empty()
-            && script_program.shared_slot_items.is_none())
-        .then_some(&script_program.variable_names);
-        run_number_steps(
-            &mut self.slot_cells,
-            self.random_source,
-            (self.number_program_list, block_index),
-            (step_items, self.constant_values, &self.constant_cache_items),
-            (&self.function_switch_items, global_names),
-            start_index,
-        )
+        let is_script_frame = self.is_script_scope && self.call_record_items.is_empty();
+        let global_names = (is_script_frame && script_program.shared_slot_items.is_none())
+            .then_some(&script_program.variable_names);
+        #[cfg(nphp_runtime)]
+        // Safety: only the loop uses the slots until it ends.
+        return Ok(unsafe {
+            run_number_steps(
+                &raw mut *self.slot_cells,
+                self.random_source,
+                (self.number_program_list, block_index),
+                (step_items, self.constant_values, &self.constant_cache_items),
+                (&self.function_switch_items, global_names, is_script_frame),
+                start_index,
+            )
+        });
+        #[cfg(not(nphp_runtime))]
+        {
+            let host_pointer = &raw mut *self;
+            // Safety: the loop gives this pointer to [`run_host_step`]
+            // alone, which the loop calls with none of its own places in
+            // use: it takes the slots' place again after it. What is
+            // borrowed here (the constants read before, the functions that
+            // are on, the random numbers) no such step changes. All of it
+            // comes from the one pointer.
+            let left_items = unsafe {
+                let slot_pointer = core::ptr::slice_from_raw_parts_mut(
+                    (*host_pointer).slot_cells.as_mut_ptr(),
+                    (*host_pointer).slot_cells.len(),
+                );
+                run_number_steps(
+                    slot_pointer,
+                    &mut *(*host_pointer).random_source,
+                    ((*host_pointer).number_program_list, block_index),
+                    (
+                        step_items,
+                        (*host_pointer).constant_values,
+                        &(*host_pointer).constant_cache_items,
+                    ),
+                    (
+                        &(*host_pointer).function_switch_items,
+                        global_names,
+                        is_script_frame,
+                    ),
+                    start_index,
+                    host_pointer.cast::<()>(),
+                )
+            };
+            if matches!(self.host_left, HostLeft::StepsLeft) {
+                Ok(left_items)
+            } else {
+                self.finish_host_step(block_index, step_items, left_items)
+            }
+        }
+    }
+
+    /// The rest of a step of [`run_host_step`] that left the loop of
+    /// numbers: where to go on, or how the step ends the block.
+    #[cfg(not(nphp_runtime))]
+    #[inline(never)]
+    fn finish_host_step(
+        &mut self,
+        block_index: usize,
+        step_items: &'run [RunInstruction],
+        left_items: &'run [RunInstruction],
+    ) -> Result<&'run [RunInstruction], Result<BlockExit, RunStop>> {
+        let step_index = step_items.len() - left_items.len();
+        match core::mem::replace(&mut self.host_left, HostLeft::StepsLeft) {
+            HostLeft::StepsLeft => Ok(left_items),
+            HostLeft::HandedBack => {
+                let (handed_block, handed_index) = self.handed_place;
+                self.running_block = handed_block;
+                Ok(&self.run_block_items[handed_block][handed_index..])
+            }
+            HostLeft::ExtensionEnded(given_value, call_failure) => {
+                let Some(RunInstruction::CallExtensionJump(extension_step)) = left_items.first()
+                else {
+                    unreachable!("only such a step leaves so");
+                };
+                let end_result =
+                    self.finish_extension_call(extension_step, given_value, call_failure);
+                let next_index = match end_result {
+                    Ok(()) => step_index + 1,
+                    Err(instruction_failure) => self.handle_failure(
+                        (block_index, step_items, step_index + 1),
+                        *instruction_failure,
+                    )?,
+                };
+                Ok(&step_items[next_index.min(step_items.len())..])
+            }
+        }
+    }
+
+    /// Runs a step of [`is_host_step`] the quick way: the index of the
+    /// step after it. `None` leaves the loop of numbers: with nothing done,
+    /// for the interpreter's loop, or with [`Self::host_left`] saying what
+    /// is left. No code of the script runs here but a light call's, which
+    /// has only numbers.
+    #[cfg(not(nphp_runtime))]
+    #[inline(always)]
+    fn run_host_step(
+        &mut self,
+        run_instruction: &RunInstruction,
+        step_index: usize,
+    ) -> Option<u32> {
+        let next_index = step_index as u32 + 1;
+        let is_done = match *run_instruction {
+            RunInstruction::PrintText { text_index, .. } => {
+                let text_items = &self.bytecode_program.text_items;
+                let text_bytes = match (text_index as usize).checked_sub(text_items.len()) {
+                    None => &text_items[text_index as usize],
+                    Some(constant_index) => match &self.constant_values[constant_index] {
+                        ScriptValue::TextString(constant_text) => constant_text.find_bytes(),
+                        _ => return None,
+                    },
+                };
+                self.output_target.write_waiting(text_bytes)
+            }
+            RunInstruction::EchoSlot { slot_index } => {
+                match &self.slot_cells[slot_index as usize] {
+                    &ScriptValue::IntegerNumber(echo_number) => {
+                        let mut integer_buffer = [0; 20];
+                        self.output_target
+                            .write_waiting(format_integer(echo_number, &mut integer_buffer))
+                    }
+                    ScriptValue::TextString(echo_text) => {
+                        self.output_target.write_waiting(echo_text.find_bytes())
+                    }
+                    _ => false,
+                }
+            }
+            RunInstruction::ReadByName {
+                target_slot,
+                name_operand: ValueOperand::SlotValue(name_slot),
+                frame_index,
+                is_taken: false,
+                place_index,
+                ..
+            } => self.read_named_quickly(target_slot, name_slot, frame_index, place_index),
+            RunInstruction::WriteByName {
+                name_operand: ValueOperand::SlotValue(name_slot),
+                source_operand: ValueOperand::SlotValue(source_slot),
+                frame_index,
+                place_index,
+            } => self.write_named_quickly([name_slot, source_slot, frame_index, place_index]),
+            RunInstruction::FindFunctionNamed {
+                target_slot,
+                name_operand: ValueOperand::SlotValue(name_slot),
+                place_index,
+                ..
+            } => match self.find_placed_function(name_slot, place_index) {
+                Some(function_number) => {
+                    self.write_integer(target_slot, function_number);
+                    true
+                }
+                None => false,
+            },
+            RunInstruction::ChangeNamed {
+                arithmetic_operator,
+                linked_slot,
+                name_slot,
+                frame_index,
+                place_index,
+                right_slot,
+                after_index,
+                right_number,
+                ..
+            } => {
+                if self.change_named_quickly(
+                    arithmetic_operator,
+                    [linked_slot, name_slot, frame_index, place_index],
+                    (right_slot, right_number),
+                ) {
+                    return Some(after_index);
+                }
+                false
+            }
+            RunInstruction::GeneralStep(CodeInstruction::SilenceStart { saved_slot }) => {
+                self.start_silence(saved_slot);
+                true
+            }
+            RunInstruction::GeneralStep(CodeInstruction::SilenceEnd { saved_slot }) => {
+                self.end_silence(saved_slot);
+                true
+            }
+            RunInstruction::CallExtensionJump(ref extension_step) => {
+                return match self.start_extension_call(extension_step)? {
+                    ExtensionEnd::JumpTruth(is_true)
+                        if is_true as u8 == extension_step.next_jump as u8 =>
+                    {
+                        Some(extension_step.target_index)
+                    }
+                    // Past the jump, which this step has done.
+                    ExtensionEnd::JumpTruth(_) => Some(next_index + 1),
+                    ExtensionEnd::ValueWritten => Some(next_index),
+                    ExtensionEnd::MessagesWait(given_value, call_failure) => {
+                        self.host_left = HostLeft::ExtensionEnded(given_value, call_failure);
+                        None
+                    }
+                };
+            }
+            RunInstruction::CallLight { finish_index, .. } => {
+                let run_block_items = self.run_block_items;
+                let light_exit = self.run_light_call(
+                    run_instruction,
+                    self.running_block,
+                    &run_block_items[self.running_block],
+                    finish_index as usize + 1,
+                );
+                return self.leave_light_call(light_exit, finish_index + 1);
+            }
+            RunInstruction::CallFoundSlots {
+                target_slot,
+                callee_slot,
+                argument_slot,
+                argument_count,
+                ..
+            } => {
+                let run_block_items = self.run_block_items;
+                let light_exit = self.run_light_found_call(
+                    (target_slot, callee_slot, argument_slot, argument_count),
+                    (
+                        self.running_block,
+                        &run_block_items[self.running_block],
+                        next_index as usize,
+                    ),
+                );
+                return self.leave_light_call(light_exit, next_index);
+            }
+            _ => false,
+        };
+        is_done.then_some(next_index)
+    }
+
+    /// Where a light call of [`Self::run_host_step`] goes on.
+    #[cfg(not(nphp_runtime))]
+    #[inline(always)]
+    fn leave_light_call(&mut self, light_exit: LightExit, return_index: u32) -> Option<u32> {
+        match light_exit {
+            LightExit::CallReturned => Some(return_index),
+            LightExit::NotStarted => None,
+            LightExit::HandedBack => {
+                self.host_left = HostLeft::HandedBack;
+                None
+            }
+        }
+    }
+
+    /// `@`: the messages it silences are off, and the level before is in
+    /// the slot.
+    fn start_silence(&mut self, saved_slot: u32) {
+        let mut shared_world = self.shared_world.borrow_mut();
+        let error_level = shared_world.read_error_level();
+        shared_world.write_error_level(error_level & SILENCE_MASK);
+        drop(shared_world);
+        self.write_integer(saved_slot, error_level);
+    }
+
+    /// The end of what `@` is before: the level comes back unless the code
+    /// inside set one that reports more (PHP's `ZEND_END_SILENCE`).
+    fn end_silence(&mut self, saved_slot: u32) {
+        if let ScriptValue::IntegerNumber(saved_level) = self.slot_cells[saved_slot as usize] {
+            let mut shared_world = self.shared_world.borrow_mut();
+            if shared_world.read_error_level() & !SILENCE_MASK == 0 {
+                shared_world.write_error_level(saved_level);
+            }
+        }
     }
 
     /// Runs a block's instructions from `instruction_index` to its end,
@@ -8325,12 +8627,22 @@ impl<'run> ScriptInterpreter<'run> {
             /// the turn starts with many of them.
             macro_rules! turn_loop {
                 ($start_index:expr, $turns_numbers:expr) => {{
-                    step_items = if $turns_numbers {
-                        self.run_number_turns(block_index, run_instruction_items, $start_index)
-                            .iter()
-                    } else {
-                        run_instruction_items[$start_index as usize..].iter()
-                    };
+                    if !$turns_numbers {
+                        step_items = run_instruction_items[$start_index as usize..].iter();
+                        continue 'step_loop;
+                    }
+                    let turn_exit =
+                        self.run_number_turns(block_index, run_instruction_items, $start_index);
+                    match turn_exit {
+                        Ok(left_items) => step_items = left_items.iter(),
+                        Err(block_exit) => return block_exit,
+                    }
+                    // A light call there may have stopped in its function.
+                    #[cfg(not(nphp_runtime))]
+                    if self.running_block != block_index {
+                        block_index = self.running_block;
+                        run_instruction_items = &self.run_block_items[block_index];
+                    }
                     continue 'step_loop;
                 }};
             }
@@ -8358,6 +8670,17 @@ impl<'run> ScriptInterpreter<'run> {
                     if turns_numbers {
                         turn_loop!(find_next_index!() as u32, true);
                     }
+                    go_next!()
+                }
+                RunInstruction::AddSlots {
+                    target_slot,
+                    left_slot,
+                    right_slot,
+                } if add_whole_slots(
+                    &mut self.slot_cells,
+                    [target_slot, left_slot, right_slot],
+                ) =>
+                {
                     go_next!()
                 }
                 RunInstruction::AddSlots {
@@ -8827,6 +9150,9 @@ impl<'run> ScriptInterpreter<'run> {
                 },
                 RunInstruction::JumpAlways { target_index } => {
                     go_to!(target_index)
+                }
+                RunInstruction::JumpThenTurn { target_index } => {
+                    turn_loop!(target_index, true)
                 }
                 RunInstruction::ModuloNumber {
                     target_slot,
@@ -10925,6 +11251,28 @@ impl<'run> ScriptInterpreter<'run> {
                     self.write_slot(target_slot, found_value);
                     go_next!()
                 }
+                #[cfg(not(nphp_runtime))]
+                RunInstruction::ReadOwnGlobal {
+                    target_slot,
+                    global_slot,
+                    is_quiet,
+                } => {
+                    if let Ok(Some(found_value)) =
+                        copy_or_take(&mut self.find_script_cells()[global_slot as usize], false)
+                    {
+                        self.write_slot(target_slot, found_value);
+                        go_next!()
+                    }
+                    go_to_found!(self.run_general_step(
+                        CodeInstruction::ReadGlobal {
+                            target_slot,
+                            global_slot,
+                            is_quiet,
+                            is_taken: false,
+                        },
+                        find_next_index!(),
+                    ))
+                }
                 RunInstruction::GeneralStep(CodeInstruction::WriteGlobal {
                     global_slot,
                     source_operand: ValueOperand::SlotValue(source_slot),
@@ -11449,24 +11797,11 @@ impl<'run> ScriptInterpreter<'run> {
         let instruction_index = &mut next_index;
         let step_result = match code_instruction {
             CodeInstruction::SilenceStart { saved_slot } => {
-                let mut shared_world = self.shared_world.borrow_mut();
-                let error_level = shared_world.read_error_level();
-                shared_world.write_error_level(error_level & SILENCE_MASK);
-                drop(shared_world);
-                self.write_integer(saved_slot, error_level);
+                self.start_silence(saved_slot);
                 Ok(())
             }
             CodeInstruction::SilenceEnd { saved_slot } => {
-                // The level comes back unless the code inside set one
-                // that reports more (PHP's `ZEND_END_SILENCE`).
-                if let ScriptValue::IntegerNumber(saved_level) =
-                    self.slot_cells[saved_slot as usize]
-                {
-                    let mut shared_world = self.shared_world.borrow_mut();
-                    if shared_world.read_error_level() & !SILENCE_MASK == 0 {
-                        shared_world.write_error_level(saved_level);
-                    }
-                }
+                self.end_silence(saved_slot);
                 Ok(())
             }
             CodeInstruction::ArithmeticValue {
@@ -14545,10 +14880,7 @@ impl<'run> ScriptInterpreter<'run> {
         let Some(place_key) = place_key else {
             return self.find_function(name_operand, find_kind);
         };
-        if let Some(kept_places) = &self.kept_places
-            && let Some(function_number) =
-                kept_places.found_place_items[place_index as usize].find_function(place_key)
-        {
+        if let Some(function_number) = self.find_kept_place_function(place_key, place_index) {
             return Ok(function_number);
         }
         let function_number = self.find_function(name_operand, find_kind)?;
@@ -14557,6 +14889,24 @@ impl<'run> ScriptInterpreter<'run> {
                 .keep_function(place_key, function_number);
         }
         Ok(function_number)
+    }
+
+    /// The function the step with the [`FoundPlaceList`] at `place_index`
+    /// found for this name before.
+    #[inline(always)]
+    fn find_kept_place_function(&self, place_key: PlaceKey, place_index: u32) -> Option<i64> {
+        self.kept_places.as_ref()?.found_place_items[place_index as usize].find_function(place_key)
+    }
+
+    /// [`Self::find_kept_place_function`] for the name in a slot.
+    #[cfg(not(nphp_runtime))]
+    #[inline(always)]
+    fn find_placed_function(&self, name_slot: u32, place_index: u32) -> Option<i64> {
+        let ScriptValue::TextString(name_text) = &self.slot_cells[name_slot as usize] else {
+            return None;
+        };
+        let place_key = PlaceKey::create_key(name_text.find_bytes())?;
+        self.find_kept_place_function(place_key, place_index)
     }
 
     /// [`RunInstruction::FindFunctionJoined`]: the index after the find
@@ -15792,12 +16142,27 @@ impl<'run> ScriptInterpreter<'run> {
         &mut self,
         extension_step: &ExtensionStep,
     ) -> Result<Option<bool>, Box<InstructionFailure>> {
+        match self.start_extension_call(extension_step) {
+            Some(ExtensionEnd::JumpTruth(is_true)) => Ok(Some(is_true)),
+            Some(ExtensionEnd::ValueWritten) => Ok(None),
+            Some(ExtensionEnd::MessagesWait(given_value, call_failure)) => self
+                .finish_extension_call(extension_step, given_value, call_failure)
+                .map(|()| None),
+            None => Err(Box::new(InstructionFailure::UnsetOperand(0))),
+        }
+    }
+
+    /// The call itself, up to where a message of it may run code of the
+    /// script. `None`, with nothing done, for a variable with no value.
+    #[cfg(not(nphp_runtime))]
+    #[inline(always)]
+    fn start_extension_call(&mut self, extension_step: &ExtensionStep) -> Option<ExtensionEnd> {
         let argument_operand = extension_step.argument_operand;
         let argument_cell = match argument_operand.find_slot() {
             Some(slot_index) => {
                 let slot_cell = &self.slot_cells[slot_index as usize];
                 if matches!(slot_cell, ScriptValue::NoValue) {
-                    return Err(Box::new(InstructionFailure::UnsetOperand(0)));
+                    return None;
                 }
                 &raw const *slot_cell
             }
@@ -15823,30 +16188,44 @@ impl<'run> ScriptInterpreter<'run> {
             release_given_value(&mut self.slot_cells[slot_index as usize]);
         }
         // Most give `true` or `false`, and warn of nothing.
-        if let ScriptValue::BooleanValue(is_true) = given_value
-            && self.pending_message_items.is_empty()
-            && !self.notice_list.has_notices()
-        {
-            core::mem::forget(call_place);
-            if extension_step.next_jump != NextJump::NoJump {
-                return Ok(Some(is_true));
+        if self.pending_message_items.is_empty() && !self.notice_list.has_notices() {
+            if let ScriptValue::BooleanValue(is_true) = given_value {
+                core::mem::forget(call_place);
+                if extension_step.next_jump != NextJump::NoJump {
+                    return Some(ExtensionEnd::JumpTruth(is_true));
+                }
+                self.write_boolean(extension_step.target_slot, is_true);
+                return Some(ExtensionEnd::ValueWritten);
             }
-            self.write_boolean(extension_step.target_slot, is_true);
-            return Ok(None);
+            if !matches!(given_value, ScriptValue::NoValue) {
+                self.write_slot(extension_step.target_slot, given_value);
+                return Some(ExtensionEnd::ValueWritten);
+            }
         }
         core::hint::cold_path();
+        Some(ExtensionEnd::MessagesWait(
+            given_value,
+            call_place.kept_failure.take().map(Box::new),
+        ))
+    }
+
+    /// The end of a call [`ExtensionEnd::MessagesWait`] is of: its messages
+    /// shown, its value in its slot; or why it stops the script.
+    #[cfg(not(nphp_runtime))]
+    #[cold]
+    #[inline(never)]
+    fn finish_extension_call(
+        &mut self,
+        extension_step: &ExtensionStep,
+        given_value: ScriptValue,
+        call_failure: Option<Box<InstructionFailure>>,
+    ) -> Result<(), Box<InstructionFailure>> {
         // A call that stops the script gives no value.
         if matches!(given_value, ScriptValue::NoValue) {
-            let instruction_failure = call_place.kept_failure.take();
-            return Err(Box::new(
-                instruction_failure.expect("the function says why"),
-            ));
+            return Err(call_failure.expect("the function says why"));
         }
         self.write_slot(extension_step.target_slot, given_value);
-        match self.check_messages() {
-            Ok(()) => Ok(None),
-            Err(instruction_failure) => Err(Box::new(instruction_failure)),
-        }
+        self.check_messages().map_err(Box::new)
     }
 
     /// Calls a function of an extension with values looked at where they
@@ -23438,14 +23817,16 @@ struct FoundEntry {
 }
 
 impl FoundEntry {
-    /// Whether a call with this many values has one for each parameter,
-    /// or for each that needs one when the function keeps how many there
-    /// were.
+    /// Whether a call with this many values has one for each parameter:
+    /// those past them are dropped. A function that keeps how many there
+    /// were takes fewer, down to those that need one, and no more.
     #[inline(always)]
     fn takes_count(&self, argument_count: u32) -> bool {
-        argument_count == self.parameter_count
-            || (self.count_slot != u32::MAX
-                && (self.required_count..self.parameter_count).contains(&argument_count))
+        if self.count_slot == u32::MAX {
+            argument_count >= self.parameter_count
+        } else {
+            (self.required_count..=self.parameter_count).contains(&argument_count)
+        }
     }
 
     /// Writes how many values the call has where the function keeps it.
@@ -23712,6 +24093,70 @@ struct HandedFrame {
     light_cells: [LightCell; LIGHT_SLOT_COUNT],
     step_index: u32,
     target_slot: u32,
+}
+
+/// What is left of the step that left the loop of numbers.
+#[cfg(not(nphp_runtime))]
+enum HostLeft {
+    /// The step itself, with nothing done, if it is the interpreter's.
+    StepsLeft,
+    /// A light call stopped: on at [`ScriptInterpreter::handed_place`].
+    HandedBack,
+    /// A function of an extension gave this value, or failed, and its
+    /// messages wait: a handler of the script's may run for them.
+    ExtensionEnded(ScriptValue, Option<Box<InstructionFailure>>),
+}
+
+/// How a function of an extension ended
+/// ([`ScriptInterpreter::start_extension_call`]).
+#[cfg(not(nphp_runtime))]
+enum ExtensionEnd {
+    /// `true` or `false`, for the jump the step has.
+    JumpTruth(bool),
+    /// Its value is in its slot.
+    ValueWritten,
+    /// It gave this value, or failed, and there are messages to look at.
+    MessagesWait(ScriptValue, Option<Box<InstructionFailure>>),
+}
+
+/// [`ScriptInterpreter::run_host_step`] for the loop of numbers, which has
+/// the interpreter as a pointer.
+///
+/// # Safety
+/// `host_pointer` is the interpreter whose loop calls, and no place of its
+/// slots is in use.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+unsafe fn run_host_step(
+    host_pointer: *mut (),
+    run_instruction: &RunInstruction,
+    step_index: usize,
+) -> Option<u32> {
+    // Safety: the caller's promise.
+    let script_interpreter = unsafe { &mut *host_pointer.cast::<ScriptInterpreter<'_>>() };
+    script_interpreter.run_host_step(run_instruction, step_index)
+}
+
+/// Whether [`ScriptInterpreter::run_host_step`] knows a step: one that
+/// needs the interpreter, and no more than a moment of it.
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn is_host_step(run_instruction: &RunInstruction) -> bool {
+    matches!(
+        run_instruction,
+        RunInstruction::PrintText { .. }
+            | RunInstruction::EchoSlot { .. }
+            | RunInstruction::ReadByName { .. }
+            | RunInstruction::WriteByName { .. }
+            | RunInstruction::FindFunctionNamed { .. }
+            | RunInstruction::ChangeNamed { .. }
+            | RunInstruction::CallExtensionJump(_)
+            | RunInstruction::CallLight { .. }
+            | RunInstruction::CallFoundSlots { .. }
+            | RunInstruction::GeneralStep(
+                CodeInstruction::SilenceStart { .. } | CodeInstruction::SilenceEnd { .. }
+            )
+    )
 }
 
 /// How a light call ([`ScriptInterpreter::run_light_call`]) ended.
@@ -25754,6 +26199,43 @@ fn find_loop_test(
         )),
         _ => None,
     }
+}
+
+/// Marks the reads of `$GLOBALS['name']` in a block of the script's own
+/// code: the loop of number steps has them.
+#[cfg(not(nphp_runtime))]
+fn find_own_globals(run_instruction_items: &mut [RunInstruction]) {
+    for run_instruction in run_instruction_items {
+        if let RunInstruction::GeneralStep(CodeInstruction::ReadGlobal {
+            target_slot,
+            global_slot,
+            is_quiet,
+            is_taken: false,
+        }) = *run_instruction
+        {
+            *run_instruction = RunInstruction::ReadOwnGlobal {
+                target_slot,
+                global_slot,
+                is_quiet,
+            };
+        }
+    }
+}
+
+/// Adds two slots' whole numbers into a third, which has one too, as most
+/// sums do: `false`, with nothing done, for any other values.
+#[inline(always)]
+fn add_whole_slots(slot_cells: &mut [ScriptValue], slot_items: [u32; 3]) -> bool {
+    let [target_slot, left_slot, right_slot] = slot_items.map(|slot_index| slot_index as usize);
+    if let Some(&ScriptValue::IntegerNumber(left_number)) = slot_cells.get(left_slot)
+        && let Some(&ScriptValue::IntegerNumber(right_number)) = slot_cells.get(right_slot)
+        && let Some(sum_number) = left_number.checked_add(right_number)
+        && let Some(ScriptValue::IntegerNumber(target_number)) = slot_cells.get_mut(target_slot)
+    {
+        *target_number = sum_number;
+        return true;
+    }
+    false
 }
 
 /// The sum of these slots, from the first on, when they are whole numbers

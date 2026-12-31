@@ -139,21 +139,37 @@ pub unsafe extern "C" fn nphp_find_function(
     switch_base: *const u8,
     find_kind: u64,
 ) -> NumberPair {
-    // Can't fail: the emitted code passes the number of a `FindKind`, a constant.
-    let find_kind = FindKind::find_kind_of(find_kind as u8).expect("nphp passes a kind");
     // Most calls by name are of a function found before.
     // Safety: the emitted code passes a cell with a value, and the
     // program's switches, which the found names are just before.
-    if find_kind == FindKind::VariableCall
+    if find_kind == FindKind::VariableCall as u64
         && read_tag(name_cell) == TEXT_TAG
         && let crate::value_rules::ValueView::TextBytes(name_bytes) = unsafe { view_cell(name_cell) }
-        && let Some(function_number) = unsafe { find_kept_name(name_bytes, find_kind, switch_base) }
+        && let Some(function_number) =
+            unsafe { find_kept_name(name_bytes, FindKind::VariableCall, switch_base) }
     {
         return NumberPair {
             first_number: 0,
             second_number: function_number as u64,
         };
     }
+    // Safety: the caller's promise.
+    unsafe { find_any_function(name_cell, function_table, switch_base, find_kind) }
+}
+
+/// [`nphp_find_function`] for the rest.
+///
+/// # Safety
+/// As [`nphp_find_function`].
+#[inline(never)]
+unsafe fn find_any_function(
+    name_cell: *const ValueCell,
+    function_table: *const u8,
+    switch_base: *const u8,
+    find_kind: u64,
+) -> NumberPair {
+    // Can't fail: the emitted code passes the number of a `FindKind`, a constant.
+    let find_kind = FindKind::find_kind_of(find_kind as u8).expect("nphp passes a kind");
     let notice_list = NoticeList::default();
     if find_kind == FindKind::ExistsCheck && read_tag(name_cell) != TEXT_TAG {
         // It is no string: PHP's error, if it is one, with the call's frame.
@@ -839,6 +855,31 @@ pub unsafe extern "C" fn nphp_call_set_handler(
 /// As [`call_known_function`]'s.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nphp_call_error_reporting(
+    argument_cells: *const ValueCell,
+    argument_count: u64,
+    function_table: *const u8,
+    switch_base: *const u8,
+    constant_cell: *mut ValueCell,
+) -> NumberPair {
+    // The level read, as a handler does.
+    if argument_count == 0 && !is_call_strict() {
+        return NumberPair {
+            first_number: read_error_level() as u64,
+            second_number: u64::from(INTEGER_TAG),
+        };
+    }
+    // Safety: as this function's contract.
+    unsafe {
+        change_error_level(argument_cells, argument_count, function_table, switch_base, constant_cell)
+    }
+}
+
+/// [`nphp_call_error_reporting`] for the rest.
+///
+/// # Safety
+/// As [`call_known_function`]'s.
+#[inline(never)]
+unsafe fn change_error_level(
     argument_cells: *const ValueCell,
     argument_count: u64,
     function_table: *const u8,
@@ -1994,7 +2035,8 @@ pub unsafe extern "C" fn nphp_pass_arguments(
     count_slot: u64,
     extra_room: u64,
 ) -> u64 {
-    for argument_index in 0..argument_count.min(parameter_count) as usize {
+    let passed_count = argument_count.min(parameter_count) as usize;
+    for argument_index in 0..passed_count {
         // Safety: the index stays below both the frame's parameters and the call's values.
         let (frame_cell, argument_cell) =
             unsafe { (frame_cells.add(argument_index), argument_cells.add(argument_index)) };
@@ -2009,13 +2051,59 @@ pub unsafe extern "C" fn nphp_pass_arguments(
             } else if argument_tag < TEXT_TAG {
                 *frame_cell = read_cell_words(argument_cell);
             } else {
-                copy_cell(frame_cell, argument_cell);
+                // An array or a closure: this value and those after it.
+                copy_arguments(frame_cell, argument_cell, passed_count - argument_index);
+                break;
             }
         }
     }
     if count_slot == u64::from(u32::MAX) {
         return 0;
     }
+    // Safety: the caller's promise.
+    unsafe {
+        pass_other_arguments(
+            frame_cells,
+            argument_cells,
+            argument_count,
+            parameter_count,
+            count_slot,
+            extra_room,
+        )
+    }
+}
+
+/// Copies so many of a call's values into the cells of its frame, which
+/// are unset.
+///
+/// # Safety
+/// So many cells follow both; the call's have values.
+#[inline(never)]
+unsafe fn copy_arguments(
+    frame_cells: *mut ValueCell,
+    argument_cells: *const ValueCell,
+    copied_count: usize,
+) {
+    for argument_index in 0..copied_count {
+        // Safety: the index stays below the count of cells.
+        unsafe { copy_cell(frame_cells.add(argument_index), argument_cells.add(argument_index)) };
+    }
+}
+
+/// [`nphp_pass_arguments`] for a function that asks for its call's
+/// values: how many there are, and those past the parameters.
+///
+/// # Safety
+/// As [`nphp_pass_arguments`]; `count_slot` is the function's.
+#[inline(never)]
+unsafe fn pass_other_arguments(
+    frame_cells: *mut ValueCell,
+    argument_cells: *const ValueCell,
+    argument_count: u64,
+    parameter_count: u64,
+    count_slot: u64,
+    extra_room: u64,
+) -> u64 {
     // Safety: the frame has the count slot the compiler gave this function (it is not `u32::MAX` here).
     unsafe {
         *frame_cells.add(count_slot as usize) = ValueCell {
@@ -2477,7 +2565,7 @@ unsafe fn find_kept_name(name_bytes: &[u8], find_kind: FindKind, switch_base: *c
     // program's memory.
     unsafe {
         let found_store = switch_base.sub(crate::native_layout::FOUND_NAMES_SIZE as usize);
-        find_kept_function(found_store, name_bytes, find_kind)
+        search_kept_functions(found_store, name_bytes, find_kind)
     }
 }
 
@@ -2535,6 +2623,20 @@ unsafe fn find_kept_function(
     name_bytes: &[u8],
     find_kind: FindKind,
 ) -> Option<i64> {
+    // Safety: the caller's promise.
+    unsafe { search_kept_functions(found_store, name_bytes, find_kind) }
+}
+
+/// [`find_kept_function`] in the caller's own code, for a call by name.
+///
+/// # Safety
+/// As [`find_kept_function`].
+#[inline(always)]
+unsafe fn search_kept_functions(
+    found_store: *const u8,
+    name_bytes: &[u8],
+    find_kind: FindKind,
+) -> Option<i64> {
     use crate::native_layout::{FOUND_ENTRY_SIZE, FOUND_NAME_COUNT};
     // The length and the kind, as the first two bytes of an entry hold them.
     let entry_head = name_bytes.len() as u16 | (u16::from(find_kind as u8) << 8);
@@ -2548,7 +2650,7 @@ unsafe fn find_kept_function(
             if core::ptr::read_unaligned(found_entry as *const u16) == entry_head
                 && read_last_piece(core::slice::from_raw_parts(found_entry.add(16), name_bytes.len()))
                     == last_piece
-                && crate::value_rules::is_same_name(
+                && crate::value_rules::compare_name_bytes(
                     core::slice::from_raw_parts(found_entry.add(16), name_bytes.len()),
                     name_bytes,
                 )
